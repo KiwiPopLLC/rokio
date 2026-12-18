@@ -1,0 +1,92 @@
+use super::{AsyncRead, AsyncWrite, AsyncReadExt, AsyncWriteExt};
+
+#[derive(Drop)]
+pub struct ReadExact<'a, R, const N: usize> {
+    pub(crate) reader: &'a mut R,
+    pub(crate) buf: &'a mut [u8; N],
+    pub(crate) filled: usize,
+}
+
+impl<'a, R: AsyncRead, const N: usize> Future for ReadExact<'a, R, N> {
+    type Output = Result<usize, isize>;
+
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if self.filled == N { return Poll::Ready(Ok(N)); }
+        let left = N - self.filled;
+        match self.reader.poll_read_range(cx, &mut *self.buf, self.filled, left) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(0)) => return Poll::Ready(Err(-61)),
+            Poll::Ready(Ok(n)) => {
+                if n > left { return Poll::Ready(Err(-22)); }
+                self.filled += n;
+            }
+        }
+        if self.filled == N { return Poll::Ready(Ok(N)); }
+        cx.wake_by_ref();
+        Poll::Pending
+    }
+    fn finish(pin self) {}
+}
+
+#[derive(Drop)]
+pub struct Write<'a, W, const N: usize> {
+    pub(crate) writer: &'a mut W,
+    pub(crate) buf: &'a [u8; N],
+    pub(crate) len: usize,
+}
+
+impl<'a, W: AsyncWrite, const N: usize> Future for Write<'a, W, N> {
+    type Output = Result<usize, isize>;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if self.len > N { return Poll::Ready(Err(-22)); }
+        if self.len == 0 { return Poll::Ready(Ok(0)); }
+        match self.writer.poll_write(cx, self.buf, 0, self.len) {
+            Poll::Ready(Ok(n)) => {
+                if n > self.len { return Poll::Ready(Err(-22)); }
+                Poll::Ready(Ok(n))
+            }
+            other => other,
+        }
+    }
+    fn finish(pin self) {}
+}
+
+#[derive(Drop)]
+pub struct Flush<'a, W> { pub(crate) writer: &'a mut W }
+
+impl<'a, W: AsyncWrite> Future for Flush<'a, W> {
+    type Output = Result<(), isize>;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.writer.poll_flush(cx)
+    }
+    fn finish(pin self) {}
+}
+
+#[derive(Drop)]
+pub struct Shutdown<'a, W> { pub(crate) writer: &'a mut W }
+
+impl<'a, W: AsyncWrite> Future for Shutdown<'a, W> {
+    type Output = Result<(), isize>;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.writer.poll_shutdown(cx)
+    }
+    fn finish(pin self) {}
+}
+
+/// Flush on EOF. Cancellation can discard bytes already read but not sent.
+pub async fn copy<R: AsyncRead, W: AsyncWrite>(reader: &mut R, writer: &mut W) -> Result<u64, isize> {
+    let mut buf = [0u8; 8192];
+    let mut total = 0u64;
+    loop {
+        let n = match reader.read(&mut buf).await { Ok(n) => n, Err(e) => return Err(e) };
+        if n == 0 { break; }
+        if n > 8192 { return Err(-22); }
+        if total > 18446744073709551615u64 - n as u64 { return Err(-75); }
+        if let Err(e) = writer.write_all(&buf, n).await { return Err(e); }
+        total += n as u64;
+        crate::task::yield_now().await;
+    }
+    if let Err(e) = writer.flush().await { return Err(e); }
+    Ok(total)
+}

@@ -264,7 +264,7 @@ impl TcpStream {
     }
 
     pub async fn shutdown(&mut self) -> Result<(), isize> {
-        unit(unsafe { os::shutdown(self.socket.fd, 1) })
+        AsyncWriteExt::shutdown(self).await
     }
 
     // Keep existing callers working without an extension trait import.
@@ -283,9 +283,16 @@ pub type WriteAll<'a, const N: usize> = crate::io::WriteAll<'a, TcpStream, N>;
 impl AsyncRead for TcpStream {
     fn poll_read<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; N])
         -> Poll<Result<usize, isize>> {
+        self.poll_read_range(cx, buf, 0, N)
+    }
+
+    fn poll_read_range<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; N],
+                                       offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+        if offset > N || len > N - offset { return Poll::Ready(Err(-22)); }
+        if len == 0 { return Poll::Ready(Ok(0)); }
         let fd = self.socket.fd;
-        // N is the buffer's capacity, and the borrow covers the syscall.
-        let n = unsafe { os::read(fd, &raw mut *buf as *mut u8, N) };
+        // Only the checked subrange is written during this borrow.
+        let n = unsafe { os::read(fd, &raw mut buf[offset], len) };
         if n >= 0 { return Poll::Ready(Ok(n as usize)); }
         if n == -11 { *cx.0 = Wait::Io(fd, READABLE); }
         else if n == -4 { cx.wake_by_ref(); }
@@ -295,6 +302,13 @@ impl AsyncRead for TcpStream {
 }
 
 impl AsyncWrite for TcpStream {
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        // The stream owns this live descriptor. Only close its write half.
+        let n = unsafe { os::shutdown(self.socket.fd, 1) };
+        if n == -4 { cx.wake_by_ref(); return Poll::Pending; }
+        Poll::Ready(unit(n))
+    }
+
     fn poll_write<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &[u8; N],
                                   offset: usize, len: usize) -> Poll<Result<usize, isize>> {
         if offset > N || len > N - offset { return Poll::Ready(Err(-22)); }

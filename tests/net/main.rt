@@ -43,6 +43,23 @@ async fn exchange() -> u8 {
     if sent != 0 { return sent; }
     let received = receive(&mut receiver).await;
     if received != 0 { return received; }
+    // A capped range must leave the following byte for the next read.
+    let mut capped = receiver.take(2);
+    let mut buf = [0u8; 3];
+    if let Err(_) = sender.write_all(b"abc", 3).await { return 19; }
+    if let Err(_) = sender.flush().await { return 20; }
+    if let Err(_) = AsyncWriteExt::shutdown(&mut sender).await { return 21; }
+    let mut pair = [0u8; 2];
+    match capped.read_exact(&mut pair).await { Ok(2) => {}, _ => return 22 }
+    if pair[0] != 97 || pair[1] != 98 { return 23; }
+    match capped.read(&mut buf).await { Ok(0) => {}, _ => return 24 }
+    let mut remaining = capped.into_inner();
+    match remaining.read_exact(&mut buf).await { Err(-61) => {}, _ => return 25 }
+    if buf[0] != b'c' { return 26; }
+    // The peer can still write a reply after observing EOF.
+    match remaining.write(b"xy", 1).await { Ok(1) => {}, _ => return 27 }
+    match sender.read(&mut buf).await { Ok(1) => {}, _ => return 28 }
+    if buf[0] != b'x' { return 29; }
     // Port zero cannot be a listening port. Validate asynchronous refusal.
     match TcpStream::connect_loopback(0).await {
         Ok(_) => 10,

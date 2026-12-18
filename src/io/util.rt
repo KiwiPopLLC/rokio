@@ -1,0 +1,92 @@
+use super::{AsyncRead, AsyncWrite};
+
+#[derive(Drop)]
+pub struct Empty {}
+pub fn empty() -> Empty { Empty {} }
+impl AsyncRead for Empty {
+    fn poll_read<const N: usize>(&mut self, _cx: &mut Context<'_>, _buf: &mut [u8; N])
+        -> Poll<Result<usize, isize>> { Poll::Ready(Ok(0)) }
+}
+
+#[derive(Drop)]
+pub struct Sink {}
+pub fn sink() -> Sink { Sink {} }
+impl AsyncWrite for Sink {
+    fn poll_write<const N: usize>(&mut self, _cx: &mut Context<'_>, _buf: &[u8; N],
+                                  offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+        if offset > N || len > N - offset { return Poll::Ready(Err(-22)); }
+        Poll::Ready(Ok(len))
+    }
+}
+
+#[derive(Drop)]
+pub struct Repeat { byte: u8 }
+pub fn repeat(byte: u8) -> Repeat { Repeat { byte } }
+impl AsyncRead for Repeat {
+    fn poll_read<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; N])
+        -> Poll<Result<usize, isize>> {
+        self.poll_read_range(cx, buf, 0, N)
+    }
+    fn poll_read_range<const N: usize>(&mut self, _cx: &mut Context<'_>, buf: &mut [u8; N],
+                                       offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+        if offset > N || len > N - offset { return Poll::Ready(Err(-22)); }
+        let mut i = 0usize;
+        while i < len { buf[offset+i] = self.byte; i += 1; }
+        Poll::Ready(Ok(len))
+    }
+}
+
+#[derive(Drop)]
+pub struct Take<R> { pub(crate) inner: R, pub(crate) left: u64 }
+impl<R> Take<R> {
+    pub fn limit(&self) -> u64 { self.left }
+    pub fn set_limit(&mut self, limit: u64) { self.left = limit; }
+    pub fn get_ref(&self) -> &R { &self.inner }
+    pub fn get_mut(&mut self) -> &mut R { &mut self.inner }
+    pub fn into_inner(self) -> R { self.inner }
+}
+impl<R: AsyncRead> AsyncRead for Take<R> {
+    fn poll_read<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; N])
+        -> Poll<Result<usize, isize>> {
+        self.poll_read_range(cx, buf, 0, N)
+    }
+    fn poll_read_range<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; N],
+                                       offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+        if offset > N || len > N - offset { return Poll::Ready(Err(-22)); }
+        if len == 0 || self.left == 0 { return Poll::Ready(Ok(0)); }
+        let max = if self.left < len as u64 { self.left as usize } else { len };
+        match self.inner.poll_read_range(cx, buf, offset, max) {
+            Poll::Ready(Ok(n)) => {
+                if n > max { return Poll::Ready(Err(-22)); }
+                self.left -= n as u64;
+                Poll::Ready(Ok(n))
+            }
+            other => other,
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct Chain<A, B> { pub(crate) first: A, pub(crate) second: B, pub(crate) done: bool }
+impl<A, B> Chain<A, B> {
+    pub fn get_ref(&self) -> (&A, &B) { (&self.first, &self.second) }
+    pub fn into_inner(self) -> (A, B) { (self.first, self.second) }
+}
+impl<A: AsyncRead, B: AsyncRead> AsyncRead for Chain<A, B> {
+    fn poll_read<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; N])
+        -> Poll<Result<usize, isize>> {
+        self.poll_read_range(cx, buf, 0, N)
+    }
+    fn poll_read_range<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; N],
+                                       offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+        if offset > N || len > N - offset { return Poll::Ready(Err(-22)); }
+        if len == 0 { return Poll::Ready(Ok(0)); }
+        if !self.done {
+            match self.first.poll_read_range(cx, buf, offset, len) {
+                Poll::Ready(Ok(0)) => self.done = true,
+                other => return other,
+            }
+        }
+        self.second.poll_read_range(cx, buf, offset, len)
+    }
+}
