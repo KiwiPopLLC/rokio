@@ -213,7 +213,7 @@ head, permit accounting, mutual exclusion across yields and writer order.
 
 ### Channels
 
-Use caller-owned storage for all four channel families. A channel borrows
+Use `channel` for caller-owned storage in all four channel families. A channel borrows
 the storage exclusively until all endpoints are dropped. Storage can
 then be reused. Constructors return `Result` because each channel needs
 nonblocking event descriptors. See the [multi-producer](tests/channels/main.rt)
@@ -244,6 +244,42 @@ async fn deliver() -> bool {
   synchronously. Await the receiver directly, or use `try_recv`. The
   sender can await `closed()` or call `is_closed()`. Closing the receiver
   preserves a previously sent message. Dropping it releases unread data.
+
+### Channels for spawned tasks
+
+Pass owned endpoints into `rokio::spawn` or `JoinSet::spawn` using the
+same sender and receiver methods as scoped channels.
+
+```rattle
+use rokio::sync::oneshot;
+
+async fn answer(tx: oneshot::Sender<'static, u32>) {
+    tx.send(42);
+}
+
+async fn request() -> bool {
+    let (tx, rx) = match oneshot::owned_channel::<u32>() {
+        Ok(pair) => pair, Err(_) => return false,
+    };
+    let task = rokio::spawn(answer(tx));
+    match rx.await { Ok(42) => true, _ => false }
+}
+```
+
+The four constructors are `oneshot::owned_channel::<T>()`,
+`mpsc::owned_channel::<T, N>()`, `watch::owned_channel(initial)` and
+`broadcast::owned_channel::<T, N>()`. Their endpoints can outlive the
+creator and require `'static` payloads. All operations stay on the one
+driver thread. The channel occupies one page-rounded mapping in addition
+to the event descriptors. Clones share the allocation. A weak broadcast
+sender retains that mapping without keeping the sending side open. The
+last handle drops the contents and releases the mapping. Allocation
+errors include `-12` for unavailable memory and `-75` for unsupported
+alignment or size.
+
+The [owned channel tests](tests/owned/main.rt) move endpoints across
+spawned tasks, cancel suspended receivers, drop nested unread messages
+and exercise weak handles after all senders close.
 
 ### Watch and broadcast
 
@@ -431,6 +467,7 @@ Use each manifest in place of `crates` with a fresh work directory.
 | [crates-inputs](crates-inputs) | Loader block bounds. Also run with `ROKIO_CHECK=one=two` and arguments `"two words" "" end` |
 | [crates-spawn](crates-spawn) | Nested spawning, detachment, result ownership, abort and shutdown |
 | [crates-time](crates-time) | Intervals, nested deadlines and shared acceptors |
+| [crates-owned](crates-owned) | Spawned producers and consumers, shutdown and owned channel cleanup |
 | [crates-channels](crates-channels) | Bounded queues, one-shot ownership, watch updates, broadcast lag and closure |
 | [crates-sync](crates-sync) | Semaphore queues and scoped lock guards |
 | [crates-join](crates-join) | Inline joins, error propagation, polling order and owned result cleanup |
