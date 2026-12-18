@@ -1,4 +1,5 @@
-//! One owned message in borrowed storage. Waiting never borrows the payload.
+//! One owned message in borrowed or owned storage. Waiting never borrows the payload.
+use super::shared::Shared;
 use super::Signal;
 use core::UnsafeCell;
 
@@ -23,18 +24,30 @@ impl<T> Storage<T> {
     pub fn new() -> Storage<T> { Storage { channel: Err(()) } }
 }
 
-pub struct Sender<'a, T> { channel: &'a Channel<T> }
-pub struct Receiver<'a, T: Drop> { channel: &'a Channel<T> }
+pub struct Sender<'a, T> { channel: Shared<'a, Channel<T>> }
+pub struct Receiver<'a, T: Drop> { channel: Shared<'a, Channel<T>> }
 
 pub fn channel<'a, T: Drop>(storage: &'a mut Storage<T>)
     -> Result<(Sender<'a, T>, Receiver<'a, T>), isize> {
-    let signal = match Signal::new() { Ok(s) => s, Err(e) => return Err(e) };
-    let state = UnsafeCell::new(State { value: Err(()), sending: true, receiving: true });
-    storage.channel = Ok(Channel { state, signal });
+    storage.channel = match create::<T>() { Ok(c) => Ok(c), Err(e) => return Err(e) };
     match &storage.channel {
-        Ok(channel) => Ok((Sender { channel }, Receiver { channel })),
+        Ok(c) => Ok((Sender { channel: Shared::borrowed(c) }, Receiver { channel: Shared::borrowed(c) })),
         Err(_) => Err(-22),
     }
+}
+
+fn create<T: Drop>() -> Result<Channel<T>, isize> {
+    let signal = match Signal::new() { Ok(s) => s, Err(e) => return Err(e) };
+    let state = UnsafeCell::new(State { value: Err(()), sending: true, receiving: true });
+    Ok(Channel { state, signal })
+}
+
+/// A shared allocation keeps the channel alive across spawned tasks.
+pub fn owned_channel<T: Drop + 'static>()
+    -> Result<(Sender<'static, T>, Receiver<'static, T>), isize> {
+    let inner = match create::<T>() { Ok(v) => v, Err(e) => return Err(e) };
+    let channel = match Shared::owned(inner) { Ok(c) => c, Err(e) => return Err(e) };
+    Ok((Sender { channel: channel.clone() }, Receiver { channel }))
 }
 
 // Each access is synchronous and ends before invoking a payload destructor.
@@ -49,7 +62,7 @@ impl<'a, T> Sender<'a, T> {
         Ok(())
     }
 
-    pub fn closed(&mut self) -> Closed<'_, T> { Closed { channel: self.channel } }
+    pub fn closed(&mut self) -> Closed<'_, T> { Closed { channel: &*self.channel } }
 }
 
 impl<'a, T> Drop for Sender<'a, T> {

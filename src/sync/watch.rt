@@ -1,4 +1,5 @@
 //! A latest-value channel. Each receiver tracks its own seen bit.
+use super::shared::Shared;
 use super::subscribers::Subscribers;
 pub use super::subscribers::Closed;
 use core::{Copy, UnsafeCell, mem};
@@ -22,8 +23,8 @@ impl<T> Storage<T> {
     pub fn new() -> Self { Storage { channel: Err(()) } }
 }
 
-pub struct Sender<'a, T> { channel: &'a Channel<T> }
-pub struct Receiver<'a, T> { channel: &'a Channel<T>, index: usize }
+pub struct Sender<'a, T> { channel: Shared<'a, Channel<T>> }
+pub struct Receiver<'a, T> { channel: Shared<'a, Channel<T>>, index: usize }
 
 /// A snapshot cannot block a writer or change across suspension.
 #[derive(Copy, Drop)]
@@ -43,6 +44,16 @@ pub fn channel<'a, T: Copy + Drop>(storage: &'a mut Storage<T>, initial: T)
     match tx.subscribe() { Ok(rx) => Ok((tx, rx)), Err(e) => Err(e) }
 }
 
+/// Endpoints own the channel and can be passed to task::spawn.
+pub fn owned_channel<T: Copy + Drop + 'static>(initial: T)
+    -> Result<(Sender<'static, T>, Receiver<'static, T>), isize> {
+    let subscribers = match Subscribers::new() { Ok(v) => v, Err(e) => return Err(e) };
+    let inner = Channel { value: UnsafeCell::new(initial), subscribers };
+    let channel = match Shared::owned(inner) { Ok(c) => c, Err(e) => return Err(e) };
+    let tx = Sender { channel };
+    match tx.subscribe() { Ok(rx) => Ok((tx, rx)), Err(e) => Err(e) }
+}
+
 impl<T: Copy> Channel<T> {
     // Only copy or replace a value during a synchronous step. Predicate
     // and modification callbacks use private copies outside this borrow.
@@ -59,13 +70,13 @@ impl<'a, T: Copy + Drop> Sender<'a, T> {
         let subscribers = match Subscribers::new() { Ok(v) => v, Err(e) => return Err(e) };
         storage.channel = Ok(Channel { value: UnsafeCell::new(initial), subscribers });
         match &storage.channel {
-            Ok(channel) => Ok(Sender { channel }), Err(_) => Err(-22),
+            Ok(channel) => Ok(Sender { channel: Shared::borrowed(channel) }), Err(_) => Err(-22),
         }
     }
 
     pub fn clone(&self) -> Sender<'a, T> {
         self.channel.subscribers.clone_sender();
-        Sender { channel: self.channel }
+        Sender { channel: self.channel.clone() }
     }
 
     pub fn same_channel(&self, other: &Sender<'_, T>) -> bool {
@@ -74,7 +85,7 @@ impl<'a, T: Copy + Drop> Sender<'a, T> {
 
     pub fn subscribe(&self) -> Result<Receiver<'a, T>, isize> {
         match self.channel.subscribers.subscribe(0) {
-            Ok(index) => Ok(Receiver { channel: self.channel, index }), Err(e) => Err(e),
+            Ok(index) => Ok(Receiver { channel: self.channel.clone(), index }), Err(e) => Err(e),
         }
     }
 
@@ -114,7 +125,7 @@ impl<'a, T: Copy + Drop> Receiver<'a, T> {
     pub fn clone(&self) -> Result<Receiver<'a, T>, isize> {
         let group = &self.channel.subscribers;
         match group.subscribe(group.unread(self.index)) {
-            Ok(index) => Ok(Receiver { channel: self.channel, index }), Err(e) => Err(e),
+            Ok(index) => Ok(Receiver { channel: self.channel.clone(), index }), Err(e) => Err(e),
         }
     }
 

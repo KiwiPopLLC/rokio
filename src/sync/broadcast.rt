@@ -1,5 +1,6 @@
 //! A bounded ring with an independent cursor per receiver.
 use core::{Copy, UnsafeCell, mem, Option};
+use super::shared::Shared;
 use super::subscribers::Subscribers;
 pub use super::subscribers::Closed;
 
@@ -27,9 +28,9 @@ impl<T, const N: usize> Storage<T, N> {
     pub fn new() -> Self { Storage { channel: Err(()) } }
 }
 
-pub struct Sender<'a, T, const N: usize> { channel: &'a Channel<T, N> }
-pub struct WeakSender<'a, T, const N: usize> { channel: &'a Channel<T, N> }
-pub struct Receiver<'a, T, const N: usize> { channel: &'a Channel<T, N>, index: usize }
+pub struct Sender<'a, T, const N: usize> { channel: Shared<'a, Channel<T, N>> }
+pub struct WeakSender<'a, T, const N: usize> { channel: Shared<'a, Channel<T, N>> }
+pub struct Receiver<'a, T, const N: usize> { channel: Shared<'a, Channel<T, N>>, index: usize }
 
 pub fn channel<'a, T: Copy + Drop, const N: usize>(storage: &'a mut Storage<T, N>)
     -> Result<(Sender<'a, T, N>, Receiver<'a, T, N>), isize> {
@@ -47,30 +48,43 @@ fn position(next: usize, unread: usize, capacity: usize) -> usize
     if next >= unread { next - unread } else { capacity - (unread - next) }
 }
 
-impl<T, const N: usize> Channel<T, N> {
+fn create<T: Copy + Drop, const N: usize>() -> Result<Channel<T, N>, isize> {
+    if N == 0 { return Err(-22); }
+    let subscribers = match Subscribers::new() { Ok(v) => v, Err(e) => return Err(e) };
+    let ring = UnsafeCell::new(Ring { entries: [Entry::Empty; N], next: 0 });
+    Ok(Channel { ring, subscribers, weak: UnsafeCell::new(0) })
+}
+
+/// Strong, weak and receiving handles all retain the allocation.
+pub fn owned_channel<T: Copy + Drop + 'static, const N: usize>()
+    -> Result<(Sender<'static, T, N>, Receiver<'static, T, N>), isize> {
+    let inner = match create::<T, N>() { Ok(v) => v, Err(e) => return Err(e) };
+    let channel = match Shared::owned(inner) { Ok(c) => c, Err(e) => return Err(e) };
+    let tx = Sender { channel };
+    match tx.subscribe() { Ok(rx) => Ok((tx, rx)), Err(e) => Err(e) }
+}
+
+impl<'a, T, const N: usize> Shared<'a, Channel<T, N>> {
     // Weak handles borrow storage, but do not keep the sending side open.
     // The counter is only accessed synchronously by the single driver.
-    fn downgrade(&self) -> WeakSender<'_, T, N> {
+    fn downgrade(&self) -> WeakSender<'a, T, N> {
         unsafe { *self.weak.get() += 1; }
-        WeakSender { channel: self }
+        WeakSender { channel: self.clone() }
     }
     fn weak_count(&self) -> usize { unsafe { *self.weak.get() } }
 
-    fn subscribe(&self) -> Result<Receiver<'_, T, N>, isize> {
+    fn subscribe(&self) -> Result<Receiver<'a, T, N>, isize> {
         match self.subscribers.subscribe(0) {
-            Ok(index) => Ok(Receiver { channel: self, index }), Err(e) => Err(e),
+            Ok(index) => Ok(Receiver { channel: self.clone(), index }), Err(e) => Err(e),
         }
     }
 }
 
 impl<'a, T: Copy + Drop, const N: usize> Sender<'a, T, N> {
     pub fn new(storage: &'a mut Storage<T, N>) -> Result<Sender<'a, T, N>, isize> {
-        if N == 0 { return Err(-22); }
-        let subscribers = match Subscribers::new() { Ok(v) => v, Err(e) => return Err(e) };
-        let ring = UnsafeCell::new(Ring { entries: [Entry::Empty; N], next: 0 });
-        storage.channel = Ok(Channel { ring, subscribers, weak: UnsafeCell::new(0) });
+        storage.channel = match create::<T, N>() { Ok(c) => Ok(c), Err(e) => return Err(e) };
         match &storage.channel {
-            Ok(channel) => Ok(Sender { channel }), Err(_) => Err(-22),
+            Ok(channel) => Ok(Sender { channel: Shared::borrowed(channel) }), Err(_) => Err(-22),
         }
     }
 
@@ -78,7 +92,7 @@ impl<'a, T: Copy + Drop, const N: usize> Sender<'a, T, N> {
     pub fn weak_count(&self) -> usize { self.channel.weak_count() }
     pub fn clone(&self) -> Sender<'a, T, N> {
         self.channel.subscribers.clone_sender();
-        Sender { channel: self.channel }
+        Sender { channel: self.channel.clone() }
     }
 
     pub fn same_channel(&self, other: &Sender<'_, T, N>) -> bool {
@@ -189,7 +203,7 @@ impl<'a, T, const N: usize> WeakSender<'a, T, N> {
     pub fn upgrade(&self) -> Option<Sender<'a, T, N>> {
         if self.strong_count() == 0 { return Option::None; }
         self.channel.subscribers.clone_sender();
-        Option::Some(Sender { channel: self.channel })
+        Option::Some(Sender { channel: self.channel.clone() })
     }
 }
 

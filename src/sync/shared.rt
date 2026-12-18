@@ -1,0 +1,84 @@
+//! Single-threaded ownership for endpoints that can move into spawned
+//! tasks. Scoped endpoints retain the caller's borrow without allocating.
+use core::mem;
+use core::ops::Deref;
+
+struct Block<T> {
+    refs: usize,
+    bytes: usize,
+    destroy: fn(*mut Block<T>),
+    value: T,
+}
+
+enum Location<'a, T> { Borrowed(&'a T), Owned(*mut Block<T>) }
+
+pub(super) struct Shared<'a, T> { location: Location<'a, T> }
+
+fn destroy<T: Drop>(ptr: *mut Block<T>) {
+    // Only the last reference runs this callback. The value has not moved
+    // since initialization. Run its destructor before releasing the mapping.
+    unsafe {
+        let bytes = (*ptr).bytes;
+        mem::drop_in_place(&raw mut (*ptr).value);
+        mem::unmap_pages(ptr as *mut u8, bytes);
+    }
+}
+
+impl<T: Drop + 'static> Shared<'static, T> {
+    pub(super) fn owned(value: T) -> Result<Self, isize> {
+        let size = mem::size_of::<Block<T>>();
+        if size > 18446744073709547520 || mem::align_of::<Block<T>>() > 4096 {
+            return Err(-75);
+        }
+        let bytes = ((size + 4095) / 4096) * 4096;
+        let ptr = unsafe { mem::map_pages(bytes) } as *mut Block<T>;
+        if mem::addr(ptr) == 0 { return Err(-12); }
+        // A fresh mapping aligned for this block, with a single owner.
+        let block = Block { refs: 1, bytes, destroy: destroy::<T>, value };
+        unsafe { mem::store(ptr, block); }
+        Ok(Shared { location: Location::Owned(ptr) })
+    }
+}
+
+impl<'a, T> Shared<'a, T> {
+    pub(super) fn borrowed(value: &'a T) -> Self {
+        Shared { location: Location::Borrowed(value) }
+    }
+
+    pub(super) fn clone(&self) -> Self {
+        match &self.location {
+            Location::Borrowed(value) => Shared::borrowed(*value),
+            Location::Owned(ptr) => {
+                // All reference-count updates are synchronous on one driver.
+                unsafe { (**ptr).refs += 1; }
+                Shared { location: Location::Owned(*ptr) }
+            }
+        }
+    }
+}
+
+impl<'a, T> Deref for Shared<'a, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        match &self.location {
+            Location::Borrowed(value) => *value,
+            // This handle keeps the allocation alive for the entire borrow.
+            Location::Owned(ptr) => unsafe { &(**ptr).value },
+        }
+    }
+}
+
+impl<'a, T> Drop for Shared<'a, T> {
+    fn drop(&mut self) {
+        if let Location::Owned(ptr) = &self.location {
+            // No borrow of the block spans the destruction of its payload.
+            unsafe {
+                (**ptr).refs -= 1;
+                if (**ptr).refs == 0 {
+                    let release = (**ptr).destroy;
+                    release(*ptr);
+                }
+            }
+        }
+    }
+}

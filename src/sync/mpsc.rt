@@ -1,5 +1,6 @@
-//! Scoped bounded multi-producer, single-consumer channels.
+//! Bounded multi-producer, single-consumer channels.
 use core::{UnsafeCell, Copy};
+use super::shared::Shared;
 use super::{Semaphore, SemaphorePermit, TryAcquireError, AcquireError};
 
 pub mod error {
@@ -40,22 +41,34 @@ impl<T, const N: usize> Storage<T, N> {
     pub fn new() -> Self { Storage { channel: Err(()) } }
 }
 
-pub struct Sender<'a, T, const N: usize> { channel: &'a Channel<T, N> }
-pub struct Receiver<'a, T, const N: usize> { channel: &'a Channel<T, N> }
+pub struct Sender<'a, T, const N: usize> { channel: Shared<'a, Channel<T, N>> }
+pub struct Receiver<'a, T, const N: usize> { channel: Shared<'a, Channel<T, N>> }
 
 /// The array and both event descriptors stay in storage until reuse or drop.
 /// The endpoint lifetimes prevent reinitialization while either is live.
 pub fn channel<'a, T: Copy + Drop, const N: usize>(storage: &'a mut Storage<T, N>)
     -> Result<(Sender<'a, T, N>, Receiver<'a, T, N>), isize> {
+    storage.channel = match create::<T, N>() { Ok(c) => Ok(c), Err(e) => return Err(e) };
+    match &storage.channel {
+        Ok(c) => Ok((Sender { channel: Shared::borrowed(c) }, Receiver { channel: Shared::borrowed(c) })),
+        Err(_) => Err(-22),
+    }
+}
+
+fn create<T: Copy + Drop, const N: usize>() -> Result<Channel<T, N>, isize> {
     if N == 0 { return Err(-22); }
     let spaces = match Semaphore::new(N) { Ok(s) => s, Err(e) => return Err(e) };
     let items = match Semaphore::new(0) { Ok(s) => s, Err(e) => return Err(e) };
     let ring = Ring { entries: [Entry::Empty; N], head: 0, len: 0, senders: 1, closed: false };
-    storage.channel = Ok(Channel { ring: UnsafeCell::new(ring), spaces, items });
-    match &storage.channel {
-        Ok(channel) => Ok((Sender { channel }, Receiver { channel })),
-        Err(_) => Err(-22),
-    }
+    Ok(Channel { ring: UnsafeCell::new(ring), spaces, items })
+}
+
+/// A shared allocation keeps the channel alive across spawned tasks.
+pub fn owned_channel<T: Copy + Drop + 'static, const N: usize>()
+    -> Result<(Sender<'static, T, N>, Receiver<'static, T, N>), isize> {
+    let inner = match create::<T, N>() { Ok(v) => v, Err(e) => return Err(e) };
+    let channel = match Shared::owned(inner) { Ok(c) => c, Err(e) => return Err(e) };
+    Ok((Sender { channel: channel.clone() }, Receiver { channel }))
 }
 
 // Ring accesses run synchronously on the one driver thread. They never
@@ -95,7 +108,7 @@ impl<'a, T, const N: usize> Sender<'a, T, N> {
     pub fn clone(&self) -> Sender<'a, T, N> {
         let ring = unsafe { &mut *self.channel.ring.get() };
         ring.senders += 1;
-        Sender { channel: self.channel }
+        Sender { channel: self.channel.clone() }
     }
 
     pub fn is_closed(&self) -> bool { self.channel.spaces.is_closed() }

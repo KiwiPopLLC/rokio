@@ -1,0 +1,124 @@
+//! Move all four channel types across dynamically spawned tasks.
+use core::Option;
+use rokio::sync::{watch, broadcast, oneshot, mpsc};
+use rokio::time::timeout;
+use rokio::task::yield_now;
+
+async fn publisher(tx: watch::Sender<'static, u32>) {
+    yield_now().await;
+    tx.send_replace(17);
+}
+
+async fn reader(mut rx: watch::Receiver<'static, u32>) -> u32 {
+    if let Err(_) = rx.changed().await { return 0; }
+    *rx.borrow()
+}
+
+async fn producer(tx: mpsc::Sender<'static, u32, 2>, base: u32) -> bool {
+    let mut i = 0u32;
+    while i < 40 {
+        if let Err(_) = tx.send(base + i).await { return false; }
+        i += 1;
+    }
+    true
+}
+
+async fn deliver(tx: oneshot::Sender<'static, u32>) {
+    yield_now().await;
+    tx.send(33);
+}
+
+async fn listen(mut rx: broadcast::Receiver<'static, u32, 2>) -> u32 {
+    match rx.recv().await { Ok(v) => v, Err(_) => 0 }
+}
+
+async fn check() -> u8 {
+    let (tx, a) = match watch::owned_channel(1u32) { Ok(p) => p, _ => return 1 };
+    let b = match tx.subscribe() { Ok(r) => r, _ => return 2 };
+    let c = match a.clone() { Ok(r) => r, _ => return 3 };
+    let first = rokio::spawn(reader(a));
+    let second = rokio::spawn(reader(b));
+    let third = rokio::spawn(reader(c));
+    let job = rokio::spawn(publisher(tx));
+    if let Err(_) = job.await { return 4; }
+    match first.await { Ok(17) => {}, _ => return 5 }
+    match second.await { Ok(17) => {}, _ => return 6 }
+    match third.await { Ok(17) => {}, _ => return 7 }
+
+    let (queue, mut rx) = match mpsc::owned_channel::<u32, 2>() { Ok(p) => p, _ => return 8 };
+    let a = rokio::spawn(producer(queue.clone(), 40));
+    let b = rokio::spawn(producer(queue, 0));
+    let mut received = [false; 80];
+    let mut i = 0usize;
+    while i < 80 {
+        let value = match rx.recv().await { Ok(v) => v as usize, _ => return 9 };
+        if value >= 80 || received[value] { return 10; }
+        received[value] = true;
+        i += 1;
+    }
+    match a.await { Ok(true) => {}, _ => return 11 }
+    match b.await { Ok(true) => {}, _ => return 12 }
+    if !rx.is_closed() { return 13; }
+
+    let (tx, rx) = match oneshot::owned_channel::<u32>() { Ok(p) => p, _ => return 14 };
+    let sent = rokio::spawn(deliver(tx));
+    match rx.await { Ok(33) => {}, _ => return 15 }
+    if let Err(_) = sent.await { return 16; }
+
+    let weak = {
+        let (tx, rx) = match broadcast::owned_channel::<u32, 2>() { Ok(p) => p, _ => return 17 };
+        let other = match rx.resubscribe() { Ok(r) => r, _ => return 18 };
+        let a = rokio::spawn(listen(rx));
+        let b = rokio::spawn(listen(other));
+        yield_now().await;
+        match tx.send(44) { Ok(2) => {}, _ => return 19 }
+        match a.await { Ok(44) => {}, _ => return 20 }
+        match b.await { Ok(44) => {}, _ => return 21 }
+        tx.closed().await;
+        tx.downgrade()
+    };
+    if let Option::Some(_) = weak.upgrade() { return 22; }
+    if weak.strong_count() != 0 || weak.weak_count() != 1 { return 23; }
+    0
+}
+
+async fn cancellation() -> u8 {
+    let mut i = 0usize;
+    while i < 64 {
+        let (tx, rx) = match watch::owned_channel(0u32) { Ok(c) => c, _ => return 24 };
+        let task = rokio::spawn(reader(rx));
+        yield_now().await;
+        task.abort();
+        match task.await { Err(e) => if !e.is_cancelled() { return 25; }, _ => return 26 }
+        tx.closed().await;
+        if !tx.is_closed() { return 27; }
+        i += 1;
+    }
+    0
+}
+
+// Dropping the outer receiver must release an unread, non-copyable sender.
+async fn nested() -> u8 {
+    let (tx, rx) = match oneshot::owned_channel::<u32>() { Ok(p) => p, _ => return 28 };
+    {
+        let pair = oneshot::owned_channel::<oneshot::Sender<'static, u32>>();
+        let (outer, unread) = match pair { Ok(p) => p, _ => return 29 };
+        if let Err(_) = outer.send(tx) { return 30; }
+        if unread.is_empty() { return 31; }
+    }
+    match rx.await { Err(_) => 0, _ => 32 }
+}
+
+async fn run() -> u8 {
+    if let Ok(_) = mpsc::owned_channel::<u32, 0>() { return 33; }
+    if let Ok(_) = broadcast::owned_channel::<u32, 0>() { return 34; }
+    let code = check().await;
+    if code != 0 { return code; }
+    let code = cancellation().await;
+    if code != 0 { return code; }
+    nested().await
+}
+
+fn main() -> u8 {
+    match rokio::block_on(timeout(3000, run())) { Ok(Ok(n)) => n, _ => 35 }
+}
