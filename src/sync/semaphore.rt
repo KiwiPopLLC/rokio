@@ -1,0 +1,184 @@
+//! Bounded FIFO. The event descriptor is readable exactly while the head
+//! waiter can advance, or while a closed semaphore still has waiters.
+use super::Signal;
+use core::UnsafeCell;
+
+#[derive(Copy, Drop)]
+pub enum AcquireError { Closed, Capacity, Io(isize) }
+#[derive(Copy, Drop)]
+pub enum TryAcquireError { Closed, NoPermits, Io(isize) }
+
+#[derive(Drop)]
+struct State {
+    available: usize,
+    held: usize,
+    closed: bool,
+    signaled: bool,
+    error: isize,
+    next: u64,
+    ids: [u64; 32],
+    need: [usize; 32],
+    len: usize,
+}
+
+impl State {
+    fn refresh(&mut self, signal: &Signal) {
+        let ready = self.len > 0 && (self.closed || self.available >= self.need[0]);
+        if ready == self.signaled { return; }
+        match signal.set(ready) {
+            Ok(()) => self.signaled = ready,
+            Err(e) => self.error = e,
+        }
+    }
+
+    fn remove(&mut self, ticket: u64) {
+        let mut i = 0usize;
+        while i < self.len && self.ids[i] != ticket { i += 1; }
+        if i == self.len { return; }
+        self.len -= 1;
+        while i < self.len {
+            self.ids[i] = self.ids[i+1];
+            self.need[i] = self.need[i+1];
+            i += 1;
+        }
+        if self.len == 0 { self.next = 1; }
+    }
+}
+
+// All accesses are synchronous on one thread. No reference to State is
+// exposed or held over a user callback, an await or a return from poll.
+#[derive(Drop)]
+pub struct Semaphore { state: UnsafeCell<State>, signal: Signal }
+
+impl Semaphore {
+    pub const MAX_PERMITS: usize = 2147483647;
+
+    pub fn new(permits: usize) -> Result<Semaphore, isize> {
+        if permits > Semaphore::MAX_PERMITS { return Err(-22); }
+        let signal = match Signal::new() { Ok(s) => s, Err(e) => return Err(e) };
+        let state = State { available: permits, held: 0, closed: false, signaled: false,
+            error: 0, next: 1, ids: [0u64; 32], need: [0usize; 32], len: 0 };
+        Ok(Semaphore { signal, state: UnsafeCell::new(state) })
+    }
+
+    pub fn available_permits(&self) -> usize { unsafe { (*self.state.get()).available } }
+    pub fn is_closed(&self) -> bool { unsafe { (*self.state.get()).closed } }
+
+    pub fn close(&self) {
+        let state = unsafe { &mut *self.state.get() };
+        state.closed = true;
+        state.refresh(&self.signal);
+    }
+
+    pub fn add_permits(&self, n: usize) -> Result<(), isize> {
+        let state = unsafe { &mut *self.state.get() };
+        if n > Semaphore::MAX_PERMITS - state.available - state.held { return Err(-75); }
+        state.available += n;
+        state.refresh(&self.signal);
+        if state.error != 0 { return Err(state.error); }
+        Ok(())
+    }
+
+    pub fn forget_permits(&self, n: usize) -> usize {
+        let state = unsafe { &mut *self.state.get() };
+        let amount = if n > state.available { state.available } else { n };
+        state.available -= amount;
+        state.refresh(&self.signal);
+        amount
+    }
+
+    pub fn try_acquire(&self) -> Result<SemaphorePermit<'_>, TryAcquireError> {
+        self.try_acquire_many(1)
+    }
+
+    pub fn try_acquire_many(&self, n: usize) -> Result<SemaphorePermit<'_>, TryAcquireError> {
+        let state = unsafe { &mut *self.state.get() };
+        if state.error != 0 { return Err(TryAcquireError::Io(state.error)); }
+        if state.closed { return Err(TryAcquireError::Closed); }
+        if n != 0 && (state.len != 0 || state.available < n) {
+            return Err(TryAcquireError::NoPermits);
+        }
+        state.available -= n;
+        state.held += n;
+        Ok(SemaphorePermit { semaphore: self, count: n })
+    }
+
+    pub fn acquire(&self) -> Acquire<'_> { self.acquire_many(1) }
+    pub fn acquire_many(&self, n: usize) -> Acquire<'_> {
+        Acquire { semaphore: self, count: n, ticket: 0 }
+    }
+}
+
+pub struct SemaphorePermit<'a> { semaphore: &'a Semaphore, count: usize }
+
+impl<'a> SemaphorePermit<'a> {
+    pub fn num_permits(&self) -> usize { self.count }
+
+    pub fn forget(mut self) {
+        let state = unsafe { &mut *self.semaphore.state.get() };
+        state.held -= self.count;
+        self.count = 0;
+    }
+
+    pub fn split(&mut self, n: usize) -> Result<SemaphorePermit<'a>, TryAcquireError> {
+        if n > self.count { return Err(TryAcquireError::NoPermits); }
+        self.count -= n;
+        Ok(SemaphorePermit { semaphore: self.semaphore, count: n })
+    }
+}
+
+impl<'a> Drop for SemaphorePermit<'a> {
+    fn drop(&mut self) {
+        if self.count == 0 { return; }
+        let state = unsafe { &mut *self.semaphore.state.get() };
+        state.held -= self.count;
+        state.available += self.count;
+        state.refresh(&self.semaphore.signal);
+    }
+}
+
+pub struct Acquire<'a> { semaphore: &'a Semaphore, count: usize, ticket: u64 }
+
+impl<'a> Drop for Acquire<'a> {
+    fn drop(&mut self) {
+        if self.ticket == 0 { return; }
+        let state = unsafe { &mut *self.semaphore.state.get() };
+        state.remove(self.ticket);
+        state.refresh(&self.semaphore.signal);
+    }
+}
+
+impl<'a> Future for Acquire<'a> {
+    type Output = Result<SemaphorePermit<'a>, AcquireError>;
+
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let state = unsafe { &mut *self.semaphore.state.get() };
+        if state.error != 0 { return Poll::Ready(Err(AcquireError::Io(state.error))); }
+        if state.closed { return Poll::Ready(Err(AcquireError::Closed)); }
+        if self.count > Semaphore::MAX_PERMITS { return Poll::Ready(Err(AcquireError::Capacity)); }
+        let first = if self.ticket == 0 { state.len == 0 } else { state.ids[0] == self.ticket };
+        if self.count == 0 || (first && state.available >= self.count) {
+            if self.ticket != 0 {
+                state.remove(self.ticket);
+                self.ticket = 0;
+            }
+            state.available -= self.count;
+            state.held += self.count;
+            state.refresh(&self.semaphore.signal);
+            return Poll::Ready(Ok(SemaphorePermit { semaphore: self.semaphore, count: self.count }));
+        }
+        if self.ticket == 0 {
+            if state.len >= 32 || state.next == 18446744073709551615 {
+                return Poll::Ready(Err(AcquireError::Capacity));
+            }
+            self.ticket = state.next;
+            state.next += 1;
+            state.ids[state.len] = self.ticket;
+            state.need[state.len] = self.count;
+            state.len += 1;
+        }
+        self.semaphore.signal.wait(cx);
+        Poll::Pending
+    }
+    fn finish(pin self) {}
+}

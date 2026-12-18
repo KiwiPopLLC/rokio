@@ -105,3 +105,29 @@ pub mod mem {
         old
     }
 }
+
+// The scoped runtime has one thread. Queue state is borrowed only during
+// synchronous steps. Access to protected data requires a live lock guard.
+#[lang = "unsafe_cell"]
+#[derive(Drop)]
+pub struct UnsafeCell<T>(T);
+
+impl<T> UnsafeCell<T> {
+    pub fn new(value: T) -> Self { UnsafeCell(value) }
+    pub fn get(&self) -> *mut T { (&raw const self.0) as *mut T }
+    pub fn get_mut(&mut self) -> &mut T { &mut self.0 }
+    pub fn into_inner(self) -> T { self.0 }
+}
+
+pub mod ops {
+    #[lang = "deref"]
+    pub trait Deref {
+        type Target;
+        fn deref(&self) -> &Self::Target;
+    }
+
+    #[lang = "deref_mut"]
+    pub trait DerefMut: Deref {
+        fn deref_mut(&mut self) -> &mut Self::Target;
+    }
+}

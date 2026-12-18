@@ -111,6 +111,39 @@ live deadline. Exceeding that limit returns `-28` from the runtime.
 Two-branch syntax, fixed join order and a single driver thread are current
 limits. Guards and refutable patterns are unsupported.
 
+### Synchronization
+
+```rattle
+use rokio::sync::Mutex;
+
+async fn increment(counter: &Mutex<u32>) -> bool {
+    let mut guard = match counter.lock().await { Ok(g) => g, Err(_) => return false };
+    *guard += 1;
+    true
+}
+```
+
+`sync::Semaphore` serves requests in FIFO order. Use `acquire`,
+`acquire_many`, `try_acquire`, or `try_acquire_many`. Dropping a permit
+returns its count. Use `split` to divide it or `forget` to retire it.
+`add_permits`, `forget_permits` and `available_permits` manage free
+capacity. `close` wakes waiters and rejects further acquisitions.
+Canceling a pending acquisition removes its queue entry.
+
+`sync::Mutex` exposes `lock` and `try_lock`. `sync::RwLock` exposes
+`read`, `write`, `try_read`, `try_write` and `with_max_readers`. A writer
+waits for every permit. Subsequent readers queue behind it. Guards borrow
+the lock, dereference to the protected value and release on drop. Exclusive
+access to a lock also supports `get_mut` and `into_inner`.
+
+Use these types only on the single driver thread. Each lock or semaphore
+owns a nonblocking Linux eventfd. Constructors return a signed OS error
+on failure. Each queue allows 32 outstanding waiters. A semaphore holds
+at most 2,147,483,647 permits, including those currently held. Oversized
+acquisitions or a full queue yield `AcquireError::Capacity`. The
+[tests](tests/sync/main.rt) exercise closing, cancellation at the queue
+head, permit accounting, mutual exclusion across yields and writer order.
+
 ### Stream I/O
 
 ```rattle
@@ -204,7 +237,7 @@ with the additional names declared in [bootstrap/os/lib.rt](bootstrap/os/lib.rt)
 Each name is the quoted value of a `system_call` attribute. Keep the existing
 entries, including `read`, `write` and `close`. The required additions are
 
-`epoll_create1`, `epoll_ctl_add`, `epoll_ctl_del`,
+`eventfd2`, `epoll_create1`, `epoll_ctl_add`, `epoll_ctl_del`,
 `epoll_wait`, `clock_gettime`, `socket`,
 `bind`, `listen`, `getsockname`,
 `accept4_no_address`, `sendto`, `connect`,
@@ -236,6 +269,7 @@ Use each manifest in place of `crates` with a fresh work directory.
 | --- | --- |
 | [crates](crates) | Scheduler, cancellation, partial writes and drop order. Expect `DFD` |
 | [crates-time](crates-time) | Intervals, nested deadlines and shared acceptors |
+| [crates-sync](crates-sync) | Semaphore queues and scoped lock guards |
 | [crates-join](crates-join) | Inline joins, error propagation, polling order and owned result cleanup |
 | [crates-select](crates-select) | Simultaneous socket waits, deadlines and reuse of canceled acceptors |
 | [crates-io](crates-io) | Partial reads and writes, EOF, flush, shutdown, adapters and copy |

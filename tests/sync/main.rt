@@ -1,0 +1,110 @@
+use rokio::sync::{Mutex, RwLock, Semaphore, AcquireError, TryAcquireError};
+use rokio::time::{sleep, timeout};
+use rokio::runtime::Runtime;
+
+async fn release(s: &Semaphore) {
+    sleep(8).await;
+    s.add_permits(1);
+    sleep(20).await;
+    s.close();
+}
+
+async fn check(s: &Semaphore) -> u8 {
+    match timeout(1, s.acquire_many(2)).await { Err(_) => {}, _ => return 1 }
+    let permit = match s.acquire().await { Ok(p) => p, _ => return 2 };
+    if permit.num_permits() != 1 || s.available_permits() != 0 { return 3; }
+    match s.try_acquire() { Err(TryAcquireError::NoPermits) => {}, _ => return 4 }
+    match s.acquire().await { Err(AcquireError::Closed) => {}, _ => return 5 }
+    if !s.is_closed() { return 6; }
+    0
+}
+
+async fn blocked(s: &Semaphore) {
+    timeout(4, s.acquire_many(2)).await;
+}
+
+async fn follower(s: &Semaphore) -> u8 {
+    // A waiter requesting two permits is ahead of us. A try call must
+    // respect its place even though one permit is available.
+    match s.try_acquire() { Err(TryAcquireError::NoPermits) => {}, _ => return 11 }
+    let one = match s.acquire().await { Ok(p) => p, _ => return 12 };
+    if one.num_permits() != 1 { return 13; }
+    one.forget();
+    if s.available_permits() != 0 { return 14; }
+    if let Err(_) = s.add_permits(3) { return 15; }
+    {
+        let mut three = match s.try_acquire_many(3) { Ok(p) => p, _ => return 16 };
+        if let Ok(_) = three.split(4) { return 17; }
+        let second = match three.split(2) { Ok(p) => p, Err(_) => return 18 };
+        if three.num_permits() != 1 || second.num_permits() != 2 { return 19; }
+        second.forget();
+    }
+    if s.available_permits() != 1 || s.forget_permits(4) != 1 { return 20; }
+    0
+}
+
+async fn increment(m: &Mutex<u32>) {
+    let mut i = 0usize;
+    while i < 20 {
+        let mut guard = match m.lock().await { Ok(g) => g, Err(_) => return };
+        let old = *guard;
+        rokio::task::yield_now().await;
+        *guard = old + 1;
+        i += 1;
+    }
+}
+
+async fn hold_reader(lock: &RwLock<u32>) {
+    let first = match lock.read().await { Ok(r) => r, _ => return };
+    sleep(3).await;
+    if *first != 7 { return; }
+}
+
+async fn write_first(lock: &RwLock<u32>) {
+    let mut guard = match lock.write().await { Ok(w) => w, _ => return };
+    if let Ok(_) = lock.try_read() { return; }
+    if let Ok(_) = lock.try_write() { return; }
+    *guard = 9;
+}
+
+async fn read_after_writer(lock: &RwLock<u32>) -> u8 {
+    if let Ok(_) = lock.try_read() { return 21; }
+    let a = match lock.read().await { Ok(r) => r, _ => return 22 };
+    let b = match lock.try_read() { Ok(r) => r, _ => return 23 };
+    if *a != 9 || *b != 9 { return 24; }
+    if let Ok(_) = lock.try_read() { return 25; }
+    if let Ok(_) = lock.try_write() { return 26; }
+    0
+}
+
+fn locks() -> u8 {
+    let mut m = match Mutex::new(0u32) { Ok(m) => m, _ => return 27 };
+    {
+        let mut guard = match m.try_lock() { Ok(g) => g, Err(_) => return 28 };
+        if let Ok(_) = m.try_lock() { return 29; }
+        *guard = 1;
+    }
+    if let Err(_) = Runtime::new().spawn(increment(&m)).spawn(increment(&m)).run() { return 30; }
+    if *m.get_mut() != 41 || m.into_inner() != 41 { return 31; }
+    if let Ok(_) = RwLock::with_max_readers(7u32, 0) { return 32; }
+    let lock = match RwLock::with_max_readers(7u32, 2) { Ok(l) => l, _ => return 33 };
+    match Runtime::new().spawn(hold_reader(&lock)).spawn(write_first(&lock))
+        .block_on(timeout(2000, read_after_writer(&lock))) {
+        Ok(Ok(0)) => {}, Ok(Ok(n)) => return n, _ => return 34,
+    }
+    if lock.into_inner() != 9 { return 35; }
+    0
+}
+
+fn main() -> u8 {
+    let s = match Semaphore::new(0) { Ok(s) => s, Err(_) => return 7 };
+    match Runtime::new().spawn(release(&s)).block_on(timeout(2000, check(&s))) {
+        Ok(Ok(0)) => {}, Ok(Ok(n)) => return n, _ => return 8,
+    }
+    if s.available_permits() != 1 { return 9; }
+    let queue = match Semaphore::new(1) { Ok(q) => q, _ => return 10 };
+    match Runtime::new().spawn(blocked(&queue)).block_on(timeout(2000, follower(&queue))) {
+        Ok(Ok(0)) => {}, Ok(Ok(n)) => return n, _ => return 36,
+    }
+    locks()
+}

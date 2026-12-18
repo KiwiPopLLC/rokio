@@ -7,3 +7,4 @@ pub use runtime::{Runtime, block_on};
 pub mod io;
 pub mod net;
 pub mod future;
+pub mod sync;
