@@ -1,0 +1,75 @@
+use crate::driver::Turn;
+use crate::task::{task, Task};
+
+#[derive(Drop)]
+pub struct Empty {}
+#[derive(Drop)]
+pub struct Group<G, F> {
+    pin earlier: G,
+    pin newest: Task<F>,
+}
+
+pub trait Tasks {
+    fn step(&pin mut self, turn: &mut Turn);
+}
+
+impl Tasks for Empty {
+    fn step(&pin mut self, _turn: &mut Turn) {}
+}
+
+impl<G: Tasks + Drop, F: Future<Output = ()> + Drop> Tasks for Group<G, F> {
+    fn step(&pin mut self, turn: &mut Turn) {
+        self.earlier.step(turn);
+        self.newest.step(turn);
+    }
+}
+
+pub struct Runtime<G> { tasks: G }
+
+async fn finished() {}
+
+impl Runtime<Empty> {
+    pub fn new() -> Runtime<Empty> { Runtime { tasks: Empty {} } }
+}
+
+impl<G: Tasks + Drop> Runtime<G> {
+    pub fn spawn<F: Future<Output = ()> + Drop>(self, f: F) -> Runtime<Group<G, F>> {
+        Runtime { tasks: Group { earlier: self.tasks, newest: task(f) } }
+    }
+
+    /// Wait for every task in this group.
+    pub fn run(self) -> Result<(), isize> {
+        self.drive(finished(), true)
+    }
+
+    /// Cancel any remaining siblings on root completion.
+    pub fn block_on<F: Future + Drop>(self, root: F) -> Result<F::Output, isize> {
+        self.drive(root, false)
+    }
+
+    fn drive<F: Future + Drop>(self, root: F, drain: bool) -> Result<F::Output, isize> {
+        let ep = unsafe { os::epoll_create1(524288) };
+        if ep < 0 { return Err(ep); }
+        let mut turn = Turn::start(ep as u32);
+        let mut tasks = self.tasks;
+        let mut main = task(root);
+        loop {
+            tasks.step(&mut turn);
+            if turn.error == 0 && (!drain || !turn.active) {
+                if let Poll::Ready(output) = main.step(&mut turn) {
+                    unsafe { os::close(ep as u32); }
+                    return Ok(output);
+                }
+            }
+            if turn.error == 0 { turn.park(); }
+            if turn.error != 0 {
+                unsafe { os::close(ep as u32); }
+                return Err(turn.error);
+            }
+        }
+    }
+}
+
+pub fn block_on<F: Future + Drop>(root: F) -> Result<F::Output, isize> {
+    Runtime::new().block_on(root)
+}

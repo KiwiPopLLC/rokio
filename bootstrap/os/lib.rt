@@ -1,0 +1,33 @@
+// Linux x86-64 ABI. Negative results are -errno.
+#[system_call = "epoll_create1"]
+pub unsafe fn epoll_create1(flags: u32) -> isize;
+#[system_call = "epoll_ctl_add"]
+pub unsafe fn epoll_ctl_add(ep: u32, operation: u32, fd: u32, event: *const u8) -> isize;
+#[system_call = "epoll_ctl_del"]
+pub unsafe fn epoll_ctl_del(ep: u32, operation: u32, fd: u32) -> isize;
+#[system_call = "epoll_wait"]
+pub unsafe fn epoll_wait(ep: u32, events: *mut u8, capacity: u32, timeout: u32) -> isize;
+#[system_call = "clock_gettime"]
+pub unsafe fn clock_gettime(clock: u32, time: *mut u8) -> isize;
+#[system_call = "close"]
+pub unsafe fn close(fd: u32) -> isize;
+#[system_call = "write"]
+pub unsafe fn write(fd: u32, data: *const u8, len: usize) -> isize;
+#[system_call = "socket"]
+pub unsafe fn socket(family: u32, kind: u32, protocol: u32) -> isize;
+#[system_call = "bind"]
+pub unsafe fn bind(fd: u32, addr: *const u8, len: u32) -> isize;
+#[system_call = "listen"]
+pub unsafe fn listen(fd: u32, backlog: u32) -> isize;
+#[system_call = "getsockname"]
+pub unsafe fn getsockname(fd: u32, addr: *mut u8, len: *mut u8) -> isize;
+#[system_call = "accept4_no_address"]
+pub unsafe fn accept4(fd: u32, addr: usize, len: usize, flags: u32) -> isize;
+#[system_call = "read"]
+pub unsafe fn read(fd: u32, buffer: *mut u8, len: usize) -> isize;
+#[system_call = "sendto"]
+pub unsafe fn send(fd: u32, data: *const u8, len: usize, flags: u32, dest: *const u8, size: u32) -> isize;
+#[system_call = "connect"]
+pub unsafe fn connect(fd: u32, addr: *const u8, len: u32) -> isize;
+#[system_call = "getsockopt_error"]
+pub unsafe fn getsockopt_error(fd: u32, level: u32, name: u32, error: *mut u8, len: *mut u8) -> isize;

@@ -1,0 +1,52 @@
+use rokio::Runtime;
+use rokio::net::{TcpListener, TcpStream};
+use rokio::task::yield_now;
+
+async fn echo(mut stream: TcpStream) {
+    let mut buf = [0u8; 4096];
+    loop {
+        match stream.read(&mut buf).await {
+            Ok(n) => {
+                if n == 0 { return; }
+                if let Err(_) = stream.write_all(&buf, n).await { return; }
+            }
+            Err(_) => return,
+        }
+        yield_now().await;
+    }
+}
+
+async fn worker(listener: &TcpListener) {
+    loop {
+        match listener.accept().await {
+            Ok(stream) => echo(stream).await,
+            Err(_) => return,
+        }
+        yield_now().await;
+    }
+}
+
+fn byte(b: u8) -> bool { unsafe { os::write(1, &raw const b, 1) == 1 } }
+fn number(n: u16) -> bool {
+    if n >= 10 && !number(n / 10) { return false; }
+    byte(b'0' + (n % 10) as u8)
+}
+
+fn main() -> u8 {
+    let listener = match TcpListener::bind_loopback(0) {
+        Ok(it) => it,
+        Err(_) => return 1,
+    };
+    match listener.local_port() {
+        Ok(port) => if !number(port) || !byte(b'\n') { return 2; },
+        Err(_) => return 3,
+    }
+    let runtime = Runtime::new()
+        .spawn(worker(&listener))
+        .spawn(worker(&listener))
+        .spawn(worker(&listener));
+    match runtime.block_on(worker(&listener)) {
+        Ok(()) => 4,
+        Err(_) => 5,
+    }
+}

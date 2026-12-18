@@ -1,0 +1,90 @@
+use core::Wait;
+
+const NO_DEADLINE: u64 = 18446744073709551615;
+const NO_TIMEOUT: u32 = 4294967295;
+
+// Linux x86-64 epoll_event is packed. Three u32 words have exactly its
+// 12-byte layout, including the low and high halves of the data field.
+#[repr(C)]
+struct Event { flags: u32, fd: u32, high: u32 }
+
+pub struct Turn {
+    ep: u32,
+    event: isize,
+    now: u64,
+    deadline: u64,
+    listening: bool,
+    pub active: bool,
+    pub error: isize,
+}
+
+impl Turn {
+    pub fn start(ep: u32) -> Turn {
+        Turn { ep, event: -1, now: 0, deadline: NO_DEADLINE, listening: false, active: false, error: 0 }
+    }
+
+    pub fn ready(&self, wait: &Wait) -> bool {
+        match wait {
+            Wait::Runnable => true,
+            Wait::Io(fd, _) => self.event == *fd as isize,
+            Wait::Until(end) => self.now >= *end,
+            Wait::Dormant => false,
+            Wait::Failed(_) => false,
+        }
+    }
+
+    pub fn register(&mut self, wait: &Wait) {
+        if let Wait::Io(fd, flags) = wait {
+            let event = Event { flags: *flags, fd: *fd, high: 0 };
+            // The kernel copies the entire record before returning.
+            let n = unsafe { os::epoll_ctl_add(self.ep, 1, *fd, &raw const event as *const u8) };
+            // Multiple acceptors share a listener. Streams have one exclusive borrower.
+            if n < 0 && n != -17 { self.error = n; }
+        }
+    }
+
+    pub fn observe(&mut self, wait: &Wait) {
+        self.active = true;
+        match wait {
+            Wait::Runnable => self.deadline = 0,
+            Wait::Until(end) => if *end < self.deadline { self.deadline = *end; },
+            Wait::Io(_, _) => self.listening = true,
+            Wait::Failed(code) => self.error = *code,
+            _ => {}
+        }
+    }
+
+    pub fn park(&mut self) {
+        let mut delay = NO_TIMEOUT;
+        if self.deadline != NO_DEADLINE {
+            // Measure after all tasks have run, including the first turn.
+            match crate::time::now() {
+                Ok(current) => delay = crate::time::remaining(current, self.deadline),
+                Err(code) => { self.error = code; return; }
+            }
+        } else if !self.listening {
+            // No external wakers exist in the scoped runtime.
+            self.error = -35;
+            return;
+        }
+        let mut event = Event { flags: 0, fd: 0, high: 0 };
+        // Ask for exactly one event. Consume its registration before polling
+        // the owner so a reused descriptor cannot inherit this readiness.
+        let n = unsafe { os::epoll_wait(self.ep, &raw mut event as *mut u8, 1, delay) };
+        self.event = -1;
+        if n > 0 {
+            self.event = event.fd as isize;
+            let ret = unsafe { os::epoll_ctl_del(self.ep, 2, event.fd) };
+            if ret < 0 { self.error = ret; }
+        } else if n < 0 && n != -4 {
+            self.error = n;
+        }
+        self.active = false;
+        self.listening = false;
+        self.deadline = NO_DEADLINE;
+        match crate::time::now() {
+            Ok(current) => self.now = current,
+            Err(code) => self.error = code,
+        }
+    }
+}

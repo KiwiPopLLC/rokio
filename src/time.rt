@@ -1,0 +1,56 @@
+//! Deadlines use monotonic nanoseconds. Only the final epoll timeout rounds.
+use core::Wait;
+
+#[repr(C)]
+struct Timespec { seconds: u64, nanos: u64 }
+
+pub(crate) fn now() -> Result<u64, isize> {
+    let mut ts = Timespec { seconds: 0, nanos: 0 };
+    // CLOCK_MONOTONIC writes one 16-byte Linux timespec.
+    let rc = unsafe { os::clock_gettime(1, &raw mut ts as *mut u8) };
+    if rc < 0 { return Err(rc); }
+    // Leave space for the largest supported sleep, u32::MAX milliseconds.
+    if ts.seconds > 18440000000 || ts.nanos >= 1000000000 { return Err(-75); }
+    Ok(ts.seconds * 1000000000 + ts.nanos)
+}
+
+#[total]
+pub(crate) fn remaining(now: u64, deadline: u64) -> u32
+    ensures { result ≤ 2147483647 }
+    ensures { result ≡ 0 ↔ deadline ≤ now }
+{
+    if deadline <= now { return 0; }
+    let ms = (deadline - now - 1) / 1000000;
+    if ms >= 2147483647 { 2147483647 } else { (ms + 1) as u32 }
+}
+
+#[derive(Drop)]
+pub struct Sleep { deadline: Result<u64, isize> }
+
+pub fn sleep(ms: u32) -> Sleep {
+    let deadline = match now() {
+        Ok(start) => Ok(start + (ms as u64) * 1000000),
+        Err(code) => Err(code),
+    };
+    Sleep { deadline }
+}
+
+impl Future for Sleep {
+    type Output = ();
+
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<()> {
+        match &self.deadline {
+            Err(code) => *cx.0 = Wait::Failed(*code),
+            Ok(end) => match now() {
+                Err(code) => *cx.0 = Wait::Failed(code),
+                Ok(t) => {
+                    if t >= *end { return Poll::Ready(()); }
+                    *cx.0 = Wait::Until(*end);
+                }
+            },
+        }
+        Poll::Pending
+    }
+
+    fn finish(pin self) {}
+}
