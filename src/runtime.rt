@@ -11,6 +11,7 @@ pub struct Group<G, F> {
 
 pub trait Tasks {
     fn step(&pin mut self, turn: &mut Turn);
+    fn rearm(&self, _turn: &mut Turn) {}
 }
 
 impl Tasks for Empty {
@@ -21,6 +22,11 @@ impl<G: Tasks + Drop, F: Future<Output = ()> + Drop> Tasks for Group<G, F> {
     fn step(&pin mut self, turn: &mut Turn) {
         self.earlier.step(turn);
         self.newest.step(turn);
+    }
+
+    fn rearm(&self, turn: &mut Turn) {
+        self.earlier.rearm(turn);
+        self.newest.rearm(turn);
     }
 }
 
@@ -60,6 +66,12 @@ impl<G: Tasks + Drop> Runtime<G> {
                     unsafe { os::close(ep as u32); }
                     return Ok(output);
                 }
+            }
+            // A deadline can remove a shared listener's registration even
+            // though a different worker still needs it. Repair after all polls.
+            if turn.rearm && turn.error == 0 {
+                tasks.rearm(&mut turn);
+                main.rearm(&mut turn);
             }
             if turn.error == 0 { turn.park(); }
             if turn.error != 0 {

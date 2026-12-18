@@ -1,0 +1,96 @@
+use rokio::runtime::Runtime;
+use rokio::net::{TcpListener, TcpStream};
+use rokio::time::{Duration, Instant, sleep, sleep_until, timeout, timeout_at, interval,
+                  interval_at, MissedTickBehavior};
+
+struct Never<'a> { drops: &'a mut u32 }
+impl<'a> Drop for Never<'a> {
+    fn drop(&mut self) { *self.drops += 1; }
+}
+impl<'a> Future for Never<'a> {
+    type Output = ();
+    fn poll(&pin mut self, _cx: &mut Context<'_>) -> Poll<()> { Poll::Pending }
+    fn finish(pin self) {}
+}
+
+async fn immediate() -> u8 { 42 }
+
+async fn clocks() -> u8 {
+    let mut drops = 0u32;
+    let start = Instant::now();
+    let ms = Duration::from_millis(10);
+    let end = match start.checked_add(ms) { Ok(x) => x, Err(_) => return 1 };
+    if let Ok(()) = timeout_at(end, Never { drops: &mut drops }).await { return 2; }
+    if start.elapsed().as_millis() < 10 || drops != 1 { return 3; }
+    match timeout(0, immediate()).await { Ok(42) => {}, _ => return 4 }
+    match timeout(200, timeout(2, sleep(Duration::from_secs(1)))).await {
+        Ok(Err(_)) => {}, _ => return 5,
+    }
+    let mut timer = sleep_until(start);
+    if !timer.is_elapsed() { return 6; }
+    timer.reset(end);
+    if timer.deadline().duration_since(start).as_millis() != 10 { return 7; }
+    timer.await;
+    let mut ticks = interval_at(start, ms);
+    let first = ticks.tick().await;
+    let second = ticks.tick().await;
+    if second.duration_since(first).as_millis() != 10 { return 8; }
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    ticks.reset_at(start);
+    ticks.tick().await;
+    let skipped = ticks.tick().await;
+    let delta = skipped.duration_since(start).as_nanos();
+    if delta < 10000000 || delta % 10000000 != 0 { return 9; }
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    ticks.reset_at(start);
+    let before = Instant::now();
+    ticks.tick().await;
+    if ticks.tick().await.duration_since(before).as_millis() < 10 { return 10; }
+    ticks.reset_after(Duration::from_secs(1));
+    if let Ok(_) = timeout(1, ticks.tick()).await { return 11; }
+    ticks.reset_immediately();
+    if let Err(_) = timeout(0, ticks.tick()).await { return 12; }
+    0
+}
+
+async fn accept(listener: &TcpListener, seen: &mut bool) {
+    if let Ok(_) = listener.accept().await { *seen = true; }
+}
+
+async fn expire(listener: &TcpListener) {
+    timeout(5, listener.accept()).await;
+}
+
+async fn connect(port: u16) {
+    sleep(30).await;
+    TcpStream::connect(port).await;
+}
+
+async fn reuse() -> u8 {
+    let listener = match TcpListener::bind(0).await { Ok(l) => l, Err(_) => return 20 };
+    let port = match listener.local_addr() { Ok(a) => a.port(), Err(_) => return 21 };
+    let mut a = match TcpStream::connect(port).await { Ok(s) => s, Err(_) => return 22 };
+    let mut b = match listener.accept().await { Ok(s) => s, Err(_) => return 23 };
+    let mut data = [1u8; 1];
+    if let Ok(_) = timeout(4, a.read(&mut data)).await { return 24; }
+    if let Err(_) = b.write_all(&data, 1).await { return 25; }
+    match timeout(100, a.read(&mut data)).await { Ok(Ok(1)) => 0, _ => 26 }
+}
+
+fn main() -> u8 {
+    match Runtime::new().block_on(clocks()) {
+        Ok(0) => {}, Ok(n) => return n, Err(_) => return 13,
+    }
+    let mut invalid = interval(0);
+    match Runtime::new().block_on(invalid.tick()) {
+        Err(e) => if e != -22 { return 14; },
+        Ok(_) => return 15,
+    }
+    let listener = match TcpListener::bind_loopback(0) { Ok(l) => l, Err(_) => return 16 };
+    let port = match listener.local_addr() { Ok(a) => a.port(), Err(_) => return 17 };
+    let mut seen = false;
+    if let Err(_) = Runtime::new().spawn(accept(&listener, &mut seen)).spawn(expire(&listener))
+        .spawn(expire(&listener)).spawn(connect(port)).run() { return 18; }
+    if !seen { return 19; }
+    match Runtime::new().block_on(reuse()) { Ok(n) => n, Err(_) => 27 }
+}

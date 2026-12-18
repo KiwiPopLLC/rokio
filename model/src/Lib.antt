@@ -9,6 +9,7 @@ from std.Logic use ◌↔◌
 pub data Wait : Type 0 where
   runnable : Wait
   io : ℕ → Wait
+  io_until : ℕ → ℕ → Wait
   until : ℕ → Wait
   dormant : Wait
   complete : Wait
@@ -22,6 +23,7 @@ pub data Turn : Type 0 where
 abbrev pub ready : Wait → ℕ → ℕ → Bool
 ready runnable _ _ = true
 ready (io wanted) _ fd = eqb wanted fd
+ready (io_until wanted end) now fd = cond (eqb wanted fd) true (leb end now)
 ready (until end) now _ = leb end now
 ready dormant _ _ = false
 ready complete _ _ = false
@@ -42,6 +44,16 @@ only_matching_io wanted now fd = grind_qf
 
 pub timer_ready : (end now fd : ℕ) → (ready (until end) now fd ≡ true) ↔ (end ≤ now)
 timer_ready end now fd = grind_qf
+
+pub io_wakes_before_deadline : (wanted end now : ℕ) → ready (io_until wanted end) now wanted ≡ true
+io_wakes_before_deadline wanted end now = grind_qf
+
+pub deadline_wakes_io : (wanted end now fd : ℕ) → end ≤ now → ready (io_until wanted end) now fd ≡ true
+deadline_wakes_io wanted end now fd due = grind_qf
+
+pub unrelated_event_waits : (wanted end now fd : ℕ) → eqb wanted fd ≡ false →
+  (ready (io_until wanted end) now fd ≡ true) ↔ (end ≤ now)
+unrelated_event_waits wanted end now fd different = grind_qf
 
 -- Same round-up and signed timeout cap as time::remaining.
 abbrev pub delay : ℕ → ℕ → ℕ

@@ -58,7 +58,7 @@ The [TCP test](tests/net/main.rt) uses these paths together.
 | --- | --- | --- |
 | `runtime::Runtime` | `new`, `spawn`, `block_on` | Scoped groups with a single driver thread |
 | `task::yield_now` | `yield_now().await` | Yield for one turn |
-| `time::sleep` | `sleep(ms).await` | A `u32` count of milliseconds |
+| `time::sleep` | `sleep(ms).await` | A `Duration` or a `u32` count of milliseconds |
 | `net::TcpListener` | `bind(port).await`, `local_addr()`, `accept().await` | IPv4 loopback only. Accept returns the stream alone |
 | `net::TcpStream` | `connect(port).await`, `local_addr()` | A `u16` port selects the loopback endpoint |
 | `io::AsyncReadExt` | `read(&mut buf).await` | Borrow a fixed array. Zero bytes means EOF for a nonempty buffer |
@@ -74,6 +74,42 @@ Implement `io::AsyncRead::poll_read` or `io::AsyncWrite::poll_write` to get
 the extension methods on other types. Both borrow the stream exclusively.
 The [short writer test](tests/smoke/main.rt) demonstrates a writer that
 accepts one byte each turn.
+
+## Clocks and deadlines
+
+```rust
+use rokio::time::{Duration, timeout};
+use rokio::net::TcpStream;
+
+async fn read_byte(stream: &mut TcpStream, buf: &mut [u8; 1]) -> Result<usize, isize> {
+    match timeout(Duration::from_millis(250), stream.read(buf)).await {
+        Ok(result) => result,
+        Err(_) => Err(-110),
+    }
+}
+```
+
+- `Instant::now()` uses the monotonic clock. Use `checked_add` for an absolute
+  deadline, `duration_since` for a saturating difference or `elapsed()` for
+  elapsed time. The clock stores nanoseconds. `Duration::from_millis` and
+  `from_secs` saturate at the largest finite timestamp. An unrepresentable
+  deadline fails the runtime with `-EOVERFLOW`.
+- `sleep_until` accepts an absolute deadline. Inspect a sleep with `deadline`
+  or `is_elapsed`, and reschedule with `reset`.
+- `timeout` and `timeout_at` return the inner result in `Ok` or
+  `Err(time::error::Elapsed {})`. An immediately ready operation wins a tie.
+  A timeout can interrupt a pending read or accept. It cannot preempt code
+  inside a poll. Dropping the wrapper cancels the inner future in place.
+  Expiry of a shared accept restores other workers' I/O registrations.
+- `interval` ticks immediately. `interval_at` starts at the supplied instant.
+  Each `tick().await` returns its scheduled instant. Missed ticks default
+  to `Burst`. Select `Delay` or `Skip` via `set_missed_tick_behavior`.
+  A zero period causes `-EINVAL` on polling. Canceling a pending tick leaves
+  its deadline unchanged. Use `reset`, `reset_at`, `reset_after` or
+  `reset_immediately` to move that deadline.
+
+See the [time tests](tests/time/main.rt) for nested deadlines, partial task
+cancellation and stream reuse.
 
 ## Build and test
 
@@ -91,7 +127,7 @@ rustup toolchain install nightly-2026-08-15 --profile minimal
 (cd ../rattle/antt && cargo +nightly-2026-08-15 build --locked --release -p antt \
     --config profile.release.lto=false --config profile.release.codegen-units=16)
 
-for target in model smoke net echo; do
+for target in model smoke net time echo; do
     python3 tools/build.py --rattle ../rattle "$target" || exit 1
 done
 python3 tests/run.py
@@ -113,8 +149,8 @@ Add independent libraries in dependency order using `--crate name=path/to/lib.rt
 ## What is checked
 
 The [AnTT model](model/src/Lib.antt) proves that a completed task receives
-zero more polls for any sequence of turns, that I/O wakeups match their
-descriptor, and that the timer and timeout bounds hold in the model.
+zero more polls for any sequence of turns, that an I/O deadline wakes on its
+matching descriptor or elapsed time, and that timer and timeout bounds hold.
 The model is checked separately. There is no machine-checked connection
 between those theorems and the executable.
 
@@ -126,7 +162,7 @@ fail the build. Stage 0 requires `--unproved`. It does not check borrows
 or establish the contracts in the Rattle source.
 
 The [bootstrap core](bootstrap/core/lib.rt) supplies a minimal future ABI
-and one wait request per task. This limits interoperability with standard
+and one wait request per task, optionally paired with a deadline. This limits interoperability with standard
 library futures. The driver scans the group once per turn, processes one
 epoll event at a time and has no detached tasks, work stealing, external
 wakers or dynamic spawning. [rokio-postgres](https://github.com/KiwiPopLLC/rokio-postgres)
