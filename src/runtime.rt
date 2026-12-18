@@ -1,5 +1,5 @@
 use crate::driver::Turn;
-use crate::task::{task, Task};
+use crate::task::{dynamic, task, Task};
 
 #[derive(Drop)]
 pub struct Empty {}
@@ -56,13 +56,19 @@ impl<G: Tasks + Drop> Runtime<G> {
     fn drive<F: Future + Drop>(self, root: F, drain: bool) -> Result<F::Output, isize> {
         let ep = unsafe { os::epoll_create1(524288) };
         if ep < 0 { return Err(ep); }
+        if !dynamic::enter() {
+            unsafe { os::close(ep as u32); }
+            return Err(-35);
+        }
         let mut turn = Turn::start(ep as u32);
         let mut tasks = self.tasks;
         let mut main = task(root);
         loop {
             tasks.step(&mut turn);
+            dynamic::step(&mut turn);
             if turn.error == 0 && (!drain || !turn.active) {
                 if let Poll::Ready(output) = main.step(&mut turn) {
+                    dynamic::shutdown(&mut turn);
                     unsafe { os::close(ep as u32); }
                     return Ok(output);
                 }
@@ -72,9 +78,12 @@ impl<G: Tasks + Drop> Runtime<G> {
             if turn.rearm && turn.error == 0 {
                 tasks.rearm(&mut turn);
                 main.rearm(&mut turn);
+                dynamic::rearm(&mut turn);
             }
+            dynamic::wake(&mut turn);
             if turn.error == 0 { turn.park(); }
             if turn.error != 0 {
+                dynamic::shutdown(&mut turn);
                 unsafe { os::close(ep as u32); }
                 return Err(turn.error);
             }

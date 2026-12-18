@@ -1,6 +1,9 @@
 use core::Wait;
 use crate::driver::Turn;
 
+pub(crate) mod dynamic;
+pub use dynamic::{spawn, JoinHandle, JoinError, AbortHandle, Id};
+
 #[derive(Drop)]
 pub struct Yield { yielded: bool }
 pub fn yield_now() -> Yield { Yield { yielded: false } }
@@ -29,6 +32,11 @@ pub(crate) fn task<F>(future: F) -> Task<F> {
 }
 
 impl<F: Future + Drop> Task<F> {
+    fn cancel(&pin mut self, turn: &mut Turn) {
+        if let Task::Live(_, wait) = &*self { turn.unregister(wait); }
+        *self = Task::Complete;
+    }
+
     pub(crate) fn rearm(&self, turn: &mut Turn) {
         if let Task::Live(_, wait) = self { turn.register(wait); }
     }

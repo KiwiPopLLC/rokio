@@ -1,0 +1,130 @@
+use rokio::task::{self, yield_now, JoinHandle};
+use rokio::time::{sleep, timeout};
+
+async fn number(value: u32) -> u32 {
+    yield_now().await;
+    value + 1
+}
+
+async fn nested() -> u8 {
+    match rokio::spawn(number(41)).await { Ok(42) => 7, _ => 0 }
+}
+
+// Count only synchronous accesses on the test executor's single thread.
+static DROPS: core::UnsafeCell<u32> = core::UnsafeCell::new(0);
+struct Mark { value: u32 }
+impl Drop for Mark {
+    fn drop(&mut self) { unsafe { *DROPS.get() += self.value; } }
+}
+fn drops() -> u32 { unsafe { *DROPS.get() } }
+
+async fn resource(value: u32, ms: u32) -> Mark {
+    let mark = Mark { value };
+    sleep(ms).await;
+    mark
+}
+async fn accept(listener: rokio::net::TcpListener) -> u8 {
+    match listener.accept().await { Ok(_) => 1, Err(_) => 2 }
+}
+async fn sockets() -> u8 {
+    let mut i = 0u32;
+    while i < 32 {
+        let listener = match rokio::net::TcpListener::bind_loopback(0) {
+            Ok(l) => l, Err(_) => return 30,
+        };
+        let task = rokio::spawn(accept(listener));
+        yield_now().await;
+        if task.is_finished() { return 31; }
+        task.abort();
+        match task.await { Err(e) => if !e.is_cancelled() { return 32; }, _ => return 33 }
+        i += 1;
+    }
+    0
+}
+
+async fn orphan() -> JoinHandle<Mark> {
+    let handle = task::spawn(resource(32, 10000));
+    yield_now().await;
+    handle
+}
+
+async fn launch() {
+    // The runtime must also drain jobs spawned from detached tasks.
+    let detached = task::spawn(descendant());
+}
+async fn descendant() {
+    yield_now().await;
+    let detached = task::spawn(resource(64, 1));
+}
+
+async fn exercise() -> u8 {
+    let a = task::spawn(number(8));
+    let b = rokio::spawn(nested());
+    if a.is_finished() || a.id().as_u64() == b.id().as_u64() { return 1; }
+    match rokio::join!(a, b) { (Ok(9), Ok(7)) => {}, _ => return 2 }
+    let pending = rokio::spawn(sleep(10000));
+    let abort = pending.abort_handle();
+    yield_now().await;
+    if abort.is_finished() { return 3; }
+    abort.abort();
+    match pending.await {
+        Err(e) => if !e.is_cancelled() || e.id().as_u64() != abort.id().as_u64() { return 4; },
+        Ok(_) => return 5,
+    }
+    if !abort.is_finished() { return 6; }
+    let never = task::spawn(resource(1024, 0));
+    never.abort();
+    never.abort();
+    match never.await { Err(e) => if !e.is_cancelled() { return 7; }, _ => return 8 }
+    if drops() != 0 { return 9; }
+    let mut h = task::spawn(resource(1, 10));
+    match timeout(0, &mut h).await { Err(_) => {}, _ => return 10 }
+    {
+        let guard = match h.await { Ok(g) => g, Err(_) => return 11 };
+        if guard.value != 1 || drops() != 0 { return 12; }
+    }
+    if drops() != 1 { return 13; }
+    {
+        let h = task::spawn(resource(2, 0));
+        while !h.is_finished() { yield_now().await; }
+        h.abort();
+        if drops() != 1 { return 14; }
+    }
+    if drops() != 3 { return 15; }
+    let observer = {
+        let h = task::spawn(resource(4, 1));
+        h.abort_handle()
+    };
+    sleep(10).await;
+    if !observer.is_finished() || drops() != 7 { return 16; }
+    let h = task::spawn(resource(8, 10000));
+    yield_now().await;
+    h.abort();
+    match h.await { Err(e) => if !e.is_cancelled() { return 17; }, _ => return 18 }
+    if drops() != 15 { return 19; }
+    match rokio::block_on(number(5)) { Err(-35) => {}, _ => return 20 }
+    let mut n = 0u32;
+    while n < 200 {
+        match task::spawn(number(n)).await { Ok(v) => if v != n + 1 { return 21; }, _ => return 22 }
+        n += 1;
+    }
+    sockets().await
+}
+
+fn main() -> u8 {
+    let outside = task::spawn(number(1));
+    match rokio::block_on(outside) {
+        Ok(Err(e)) => if e.raw_os_error() != -6 { return 40; }, _ => return 41,
+    }
+    match rokio::block_on(timeout(5000, exercise())) {
+        Ok(Ok(0)) => {}, Ok(Ok(n)) => return n, _ => return 99,
+    }
+    let child = match rokio::block_on(orphan()) { Ok(h) => h, _ => return 42 };
+    if !child.is_finished() || drops() != 47 { return 43; }
+    match rokio::block_on(child) {
+        Ok(Err(e)) => if !e.is_cancelled() { return 44; }, _ => return 45,
+    }
+    if let Err(_) = rokio::Runtime::new().spawn(launch()).run() { return 46; }
+    if drops() != 111 { return 47; }
+    0
+}
