@@ -147,3 +147,27 @@ pub mod ops {
         fn deref_mut(&mut self) -> &mut Self::Target;
     }
 }
+
+impl Drop for u128 { fn drop(&mut self) {} }
+impl Drop for i8 { fn drop(&mut self) {} }
+impl Drop for i16 { fn drop(&mut self) {} }
+impl Drop for i32 { fn drop(&mut self) {} }
+impl Drop for i64 { fn drop(&mut self) {} }
+impl Drop for i128 { fn drop(&mut self) {} }
+impl Drop for f32 { fn drop(&mut self) {} }
+impl Drop for f64 { fn drop(&mut self) {} }
+
+// Same-size, bit-preserving conversions, including signed zero and the
+// payload of a NaN. Each typed wrapper accepts every input bit pattern.
+#[intrinsic = "transmute"]
+unsafe fn bit_cast<A, B>(value: A) -> B;
+
+impl f32 {
+    pub fn to_bits(self) -> u32 { unsafe { bit_cast(self) } }
+    pub fn from_bits(bits: u32) -> f32 { unsafe { bit_cast(bits) } }
+}
+
+impl f64 {
+    pub fn to_bits(self) -> u64 { unsafe { bit_cast(self) } }
+    pub fn from_bits(bits: u64) -> f64 { unsafe { bit_cast(bits) } }
+}
