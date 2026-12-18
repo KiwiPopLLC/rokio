@@ -1,0 +1,2 @@
+core bootstrap/core/lib.rt
+app tests/inputs/main.rt core

@@ -362,6 +362,13 @@ Linux or `qemu-x86_64 -cpu max ./test-app` on ARM Linux. A zero exit
 status means the tests passed. Stage 0 does not verify source contracts
 or borrowing. Use trusted local fixtures only.
 
+The bootstrap core also exposes the loader's immutable NUL-separated
+argument and environment bytes as `core::process::arguments()` and
+`core::process::variables()`. These are the initial process strings.
+The accessors use the Stage 0 inputs intrinsic. `len()` counts all bytes
+including terminators and `byte(index)` returns zero outside the region.
+No additional system calls are needed.
+
 ### Test programs
 
 Use each manifest in place of `crates` with a fresh work directory.
@@ -370,6 +377,7 @@ Use each manifest in place of `crates` with a fresh work directory.
 | --- | --- |
 | [crates](crates) | Scheduler, cancellation, partial writes and drop order. Expect `DFD` |
 | [crates-join-set](crates-join-set) | Completion order and IDs, capacity, timeout, detach and shutdown |
+| [crates-inputs](crates-inputs) | Loader block bounds. Also run with `ROKIO_CHECK=one=two` and arguments `"two words" "" end` |
 | [crates-spawn](crates-spawn) | Nested spawning, detachment, result ownership, abort and shutdown |
 | [crates-time](crates-time) | Intervals, nested deadlines and shared acceptors |
 | [crates-channels](crates-channels) | Bounded queues, closure, cancellation and one-shot ownership |
