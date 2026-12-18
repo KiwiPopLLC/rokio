@@ -89,7 +89,7 @@ def main():
     parser.add_argument("--rattle", type=Path, required=True, help="anthropics/rattle checkout")
     parser.add_argument("--crate", action="append", default=[], metavar="NAME[,DEP...]=FILE")
     parser.add_argument("--out", type=Path, help="executable path for other projects")
-    parser.add_argument("target", help="model, smoke, net, echo, or path/to/main.rt")
+    parser.add_argument("target", help="model, smoke, net, time, echo, or path/to/main.rt")
     args = parser.parse_args()
     upstream = args.rattle.resolve()
     revision = subprocess.check_output(["git", "-C", upstream, "rev-parse", "HEAD"], text=True)
@@ -107,7 +107,7 @@ def main():
         if args.target == "model":
             check_model(tmp, upstream, antt)
         else:
-            folders = {"smoke": "tests/smoke", "net": "tests/net", "echo": "examples/echo"}
+            folders = {"smoke": "tests/smoke", "net": "tests/net", "time": "tests/time", "echo": "examples/echo"}
             if args.target in folders:
                 path = ROOT / folders[args.target] / "main.rt"
                 name = args.target

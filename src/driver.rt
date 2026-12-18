@@ -14,19 +14,31 @@ pub struct Turn {
     now: u64,
     deadline: u64,
     listening: bool,
+    pub rearm: bool,
     pub active: bool,
     pub error: isize,
 }
 
 impl Turn {
     pub fn start(ep: u32) -> Turn {
-        Turn { ep, event: -1, now: 0, deadline: NO_DEADLINE, listening: false, active: false, error: 0 }
+        Turn { ep, event: -1, now: 0, deadline: NO_DEADLINE, listening: false, rearm: false, active: false, error: 0 }
     }
 
-    pub fn ready(&self, wait: &Wait) -> bool {
+    pub fn ready(&mut self, wait: &Wait) -> bool {
         match wait {
             Wait::Runnable => true,
             Wait::Io(fd, _) => self.event == *fd as isize,
+            Wait::IoUntil(fd, _, end) => {
+                if self.event == *fd as isize { return true; }
+                if self.now < *end { return false; }
+                // The I/O operation may be dropped by the timer. Remove its
+                // old interest before polling code that can reuse this socket.
+                // A second expired acceptor may already have removed it.
+                let ret = unsafe { os::epoll_ctl_del(self.ep, 2, *fd) };
+                if ret < 0 && ret != -2 { self.error = ret; }
+                self.rearm = true;
+                true
+            }
             Wait::Until(end) => self.now >= *end,
             Wait::Dormant => false,
             Wait::Failed(_) => false,
@@ -34,13 +46,19 @@ impl Turn {
     }
 
     pub fn register(&mut self, wait: &Wait) {
-        if let Wait::Io(fd, flags) = wait {
-            let event = Event { flags: *flags, fd: *fd, high: 0 };
-            // The kernel copies the entire record before returning.
-            let n = unsafe { os::epoll_ctl_add(self.ep, 1, *fd, &raw const event as *const u8) };
-            // Multiple acceptors share a listener. Streams have one exclusive borrower.
-            if n < 0 && n != -17 { self.error = n; }
+        match wait {
+            Wait::Io(fd, flags) => self.register_fd(*fd, *flags),
+            Wait::IoUntil(fd, flags, _) => self.register_fd(*fd, *flags),
+            _ => {}
         }
+    }
+
+    fn register_fd(&mut self, fd: u32, flags: u32) {
+        let event = Event { flags, fd, high: 0 };
+        // The kernel copies the entire record before returning.
+        let n = unsafe { os::epoll_ctl_add(self.ep, 1, fd, &raw const event as *const u8) };
+        // Multiple acceptors share a listener. Streams have one exclusive borrower.
+        if n < 0 && n != -17 { self.error = n; }
     }
 
     pub fn observe(&mut self, wait: &Wait) {
@@ -49,6 +67,10 @@ impl Turn {
             Wait::Runnable => self.deadline = 0,
             Wait::Until(end) => if *end < self.deadline { self.deadline = *end; },
             Wait::Io(_, _) => self.listening = true,
+            Wait::IoUntil(_, _, end) => {
+                self.listening = true;
+                if *end < self.deadline { self.deadline = *end; }
+            }
             Wait::Failed(code) => self.error = *code,
             _ => {}
         }
@@ -79,6 +101,7 @@ impl Turn {
         } else if n < 0 && n != -4 {
             self.error = n;
         }
+        self.rearm = false;
         self.active = false;
         self.listening = false;
         self.deadline = NO_DEADLINE;

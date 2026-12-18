@@ -9,7 +9,7 @@ pub(crate) fn now() -> Result<u64, isize> {
     // CLOCK_MONOTONIC writes one 16-byte Linux timespec.
     let rc = unsafe { os::clock_gettime(1, &raw mut ts as *mut u8) };
     if rc < 0 { return Err(rc); }
-    // Leave space for the largest supported sleep, u32::MAX milliseconds.
+    // Bound the conversion into the monotonic nanosecond domain.
     if ts.seconds > 18440000000 || ts.nanos >= 1000000000 { return Err(-75); }
     Ok(ts.seconds * 1000000000 + ts.nanos)
 }
@@ -24,32 +24,214 @@ pub(crate) fn remaining(now: u64, deadline: u64) -> u32
     if ms >= 2147483647 { 2147483647 } else { (ms + 1) as u32 }
 }
 
-#[derive(Drop)]
-pub struct Sleep { deadline: Result<u64, isize> }
+// Reserve u64::MAX for the driver's absence of a deadline.
+const MAX_TIME: u64 = 18446744073709551614;
 
-pub fn sleep(ms: u32) -> Sleep {
-    let deadline = match now() {
-        Ok(start) => Ok(start + (ms as u64) * 1000000),
-        Err(code) => Err(code),
-    };
-    Sleep { deadline }
+#[derive(Copy)]
+pub struct Duration { nanos: u64 }
+
+impl Duration {
+    pub fn from_nanos(n: u64) -> Duration { Duration { nanos: n } }
+    pub fn from_millis(ms: u64) -> Duration {
+        Duration { nanos: if ms > MAX_TIME / 1000000 { MAX_TIME } else { ms * 1000000 } }
+    }
+    pub fn from_secs(secs: u64) -> Duration {
+        Duration { nanos: if secs > MAX_TIME / 1000000000 { MAX_TIME } else { secs * 1000000000 } }
+    }
+    pub fn as_nanos(&self) -> u64 { self.nanos }
+    pub fn as_millis(&self) -> u64 { self.nanos / 1000000 }
+    pub fn as_secs(&self) -> u64 { self.nanos / 1000000000 }
+    pub fn is_zero(&self) -> bool { self.nanos == 0 }
+}
+
+/// Unsuffixed millisecond calls and the original u32 signature remain valid.
+pub trait IntoDuration {
+    fn into_duration(self) -> Duration;
+}
+impl IntoDuration for Duration { fn into_duration(self) -> Duration { self } }
+impl IntoDuration for u32 {
+    fn into_duration(self) -> Duration { Duration::from_millis(self as u64) }
+}
+
+#[derive(Copy)]
+pub struct Instant { nanos: u64, error: isize }
+
+impl Instant {
+    pub fn now() -> Instant {
+        match now() {
+            Ok(nanos) => Instant { nanos, error: 0 },
+            Err(code) => Instant { nanos: 0, error: code },
+        }
+    }
+
+    pub fn checked_add(&self, duration: Duration) -> Result<Instant, isize> {
+        if self.error != 0 { return Err(self.error); }
+        if duration.nanos > MAX_TIME - self.nanos { return Err(-75); }
+        Ok(Instant { nanos: self.nanos + duration.nanos, error: 0 })
+    }
+
+    fn after(&self, duration: Duration) -> Instant {
+        match self.checked_add(duration) {
+            Ok(t) => t,
+            Err(code) => Instant { nanos: 0, error: code },
+        }
+    }
+
+    pub fn duration_since(&self, earlier: Instant) -> Duration {
+        let n = if self.nanos < earlier.nanos { 0u64 } else { self.nanos - earlier.nanos };
+        Duration::from_nanos(n)
+    }
+
+    pub fn elapsed(&self) -> Duration { Instant::now().duration_since(*self) }
+}
+
+#[derive(Drop)]
+pub struct Sleep { deadline: Instant }
+
+pub fn sleep<D: IntoDuration>(duration: D) -> Sleep {
+    sleep_until(Instant::now().after(duration.into_duration()))
+}
+
+pub fn sleep_until(deadline: Instant) -> Sleep { Sleep { deadline } }
+
+impl Sleep {
+    pub fn deadline(&self) -> Instant { self.deadline }
+    pub fn reset(&mut self, deadline: Instant) { self.deadline = deadline; }
+    pub fn is_elapsed(&self) -> bool {
+        let t = Instant::now();
+        self.deadline.error == 0 && t.error == 0 && t.nanos >= self.deadline.nanos
+    }
+}
+
+fn elapsed(deadline: Instant, cx: &mut Context<'_>) -> bool {
+    if deadline.error != 0 { *cx.0 = Wait::Failed(deadline.error); return false; }
+    match now() {
+        Ok(nanos) => nanos >= deadline.nanos,
+        Err(code) => { *cx.0 = Wait::Failed(code); false }
+    }
 }
 
 impl Future for Sleep {
     type Output = ();
 
     fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<()> {
-        match &self.deadline {
-            Err(code) => *cx.0 = Wait::Failed(*code),
-            Ok(end) => match now() {
-                Err(code) => *cx.0 = Wait::Failed(code),
-                Ok(t) => {
-                    if t >= *end { return Poll::Ready(()); }
-                    *cx.0 = Wait::Until(*end);
-                }
-            },
-        }
+        if elapsed(self.deadline, cx) { return Poll::Ready(()); }
+        if let Wait::Failed(_) = *cx.0 { return Poll::Pending; }
+        *cx.0 = Wait::Until(self.deadline.nanos);
         Poll::Pending
+    }
+
+    fn finish(pin self) {}
+}
+
+pub mod error {
+    #[derive(Drop)]
+    pub struct Elapsed {}
+}
+
+#[derive(Drop)]
+pub struct Timeout<F> { pin inner: F, deadline: Instant }
+
+pub fn timeout<D: IntoDuration, F: Future + Drop>(duration: D, future: F) -> Timeout<F> {
+    timeout_at(Instant::now().after(duration.into_duration()), future)
+}
+
+pub fn timeout_at<F: Future + Drop>(deadline: Instant, future: F) -> Timeout<F> {
+    Timeout { inner: future, deadline }
+}
+
+impl<F> Timeout<F> {
+    pub fn get_ref(&self) -> &F { &self.inner }
+    pub fn get_mut(&mut self) -> &mut F { &mut self.inner }
+    pub fn into_inner(self) -> F { self.inner }
+}
+
+// Narrow an existing wait. Nested deadlines must never extend the inner wait.
+fn limit(wait: &mut Wait, end: u64) {
+    match wait {
+        Wait::Dormant => *wait = Wait::Until(end),
+        Wait::Until(at) => if end < *at { *at = end; },
+        Wait::Io(fd, flags) => *wait = Wait::IoUntil(*fd, *flags, end),
+        Wait::IoUntil(_, _, at) => if end < *at { *at = end; },
+        _ => {}
+    }
+}
+
+impl<F: Future + Drop> Future for Timeout<F> {
+    type Output = Result<F::Output, error::Elapsed>;
+
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // An immediately ready operation wins even at a zero deadline.
+        if let Poll::Ready(value) = self.inner.poll(cx) { return Poll::Ready(Ok(value)); }
+        if let Wait::Failed(_) = *cx.0 { return Poll::Pending; }
+        if elapsed(self.deadline, cx) {
+            // A subsequent await in this task must not inherit a canceled
+            // read or a pending self-wake from the expired operation.
+            *cx.0 = Wait::Dormant;
+            return Poll::Ready(Err(error::Elapsed {}));
+        }
+        limit(&mut *cx.0, self.deadline.nanos);
+        Poll::Pending
+    }
+
+    fn finish(pin self) {}
+}
+
+#[derive(Copy)]
+pub enum MissedTickBehavior { Burst, Delay, Skip }
+
+#[derive(Drop)]
+pub struct Interval { next: Instant, period: Duration, behavior: MissedTickBehavior }
+
+pub fn interval<D: IntoDuration>(period: D) -> Interval {
+    interval_at(Instant::now(), period)
+}
+
+pub fn interval_at<D: IntoDuration>(start: Instant, period: D) -> Interval {
+    Interval { next: start, period: period.into_duration(), behavior: MissedTickBehavior::Burst }
+}
+
+impl Interval {
+    pub fn period(&self) -> Duration { self.period }
+    pub fn missed_tick_behavior(&self) -> MissedTickBehavior { self.behavior }
+    pub fn set_missed_tick_behavior(&mut self, behavior: MissedTickBehavior) { self.behavior = behavior; }
+
+    pub fn reset(&mut self) { self.next = Instant::now().after(self.period); }
+    pub fn reset_at(&mut self, deadline: Instant) { self.next = deadline; }
+    pub fn reset_after(&mut self, after: Duration) { self.next = Instant::now().after(after); }
+    pub fn reset_immediately(&mut self) { self.next = Instant::now(); }
+
+    pub fn poll_tick(&mut self, cx: &mut Context<'_>) -> Poll<Instant> {
+        if self.period.is_zero() { *cx.0 = Wait::Failed(-22); return Poll::Pending; }
+        let due = self.next;
+        let mut timer = sleep_until(due);
+        if let Poll::Pending = Sleep::poll(&pin mut timer, cx) { return Poll::Pending; }
+        let current = Instant::now();
+        if current.error != 0 { *cx.0 = Wait::Failed(current.error); return Poll::Pending; }
+        let lag = current.duration_since(due).nanos;
+        // Allow five milliseconds of normal timer jitter, like Tokio.
+        self.next = if lag <= 5000000 { due.after(self.period) } else {
+            match self.behavior {
+                MissedTickBehavior::Burst => due.after(self.period),
+                MissedTickBehavior::Delay => current.after(self.period),
+                MissedTickBehavior::Skip => current.after(Duration::from_nanos(
+                    self.period.nanos - lag % self.period.nanos)),
+            }
+        };
+        Poll::Ready(due)
+    }
+
+    pub fn tick(&mut self) -> Tick<'_> { Tick { interval: self } }
+}
+
+#[derive(Drop)]
+pub struct Tick<'a> { interval: &'a mut Interval }
+
+impl<'a> Future for Tick<'a> {
+    type Output = Instant;
+
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Instant> {
+        self.interval.poll_tick(cx)
     }
 
     fn finish(pin self) {}

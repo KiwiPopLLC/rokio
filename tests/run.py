@@ -26,6 +26,8 @@ def main():
     assert elapsed >= 0.025, "timer returned early"
     assert result.stdout == b"DFD", f"unexpected completion/drop order: {result.stdout!r}"
     print("PASS partial writes, timer, yield, no repoll, in-place drop, scoped cancellation and stalled task")
+    subprocess.run([*runner, ROOT / "build/time"], check=True, timeout=5)
+    print("PASS deadlines, nested timeouts, intervals, shared listener and stream reuse")
     subprocess.run([*runner, ROOT / "build/net"], check=True, timeout=5)
     print("PASS bind, local_addr, connect, accept, generic I/O, write bounds and asynchronous refusal")
     subprocess.run([sys.executable, ROOT / "tests/echo.py", *runner, ROOT / "build/echo"],

@@ -29,6 +29,10 @@ pub(crate) fn task<F>(future: F) -> Task<F> {
 }
 
 impl<F: Future + Drop> Task<F> {
+    pub(crate) fn rearm(&self, turn: &mut Turn) {
+        if let Task::Live(_, wait) = self { turn.register(wait); }
+    }
+
     pub(crate) fn step(&pin mut self, turn: &mut Turn) -> Poll<F::Output> {
         if let Task::Live(ref pin mut future, ref mut wait) = *self {
             if turn.ready(&*wait) {
