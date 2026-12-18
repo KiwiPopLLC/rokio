@@ -1,4 +1,4 @@
-use rokio::Runtime;
+use rokio::runtime::Runtime;
 use rokio::net::{TcpListener, TcpStream};
 use rokio::task::yield_now;
 
@@ -33,12 +33,13 @@ fn number(n: u16) -> bool {
 }
 
 fn main() -> u8 {
-    let listener = match TcpListener::bind_loopback(0) {
-        Ok(it) => it,
+    let listener = match Runtime::new().block_on(TcpListener::bind(0)) {
+        Ok(Ok(it)) => it,
+        Ok(Err(_)) => return 1,
         Err(_) => return 1,
     };
-    match listener.local_port() {
-        Ok(port) => if !number(port) || !byte(b'\n') { return 2; },
+    match listener.local_addr() {
+        Ok(addr) => if !number(addr.port()) || !byte(b'\n') { return 2; },
         Err(_) => return 3,
     }
     let runtime = Runtime::new()

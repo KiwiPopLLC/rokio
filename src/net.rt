@@ -1,6 +1,7 @@
 //! Nonblocking TCP. Acceptors may share a listener. Each stream operation
 //! borrows its stream exclusively until completion or cancellation.
 use core::Wait;
+use crate::io::{AsyncRead, AsyncWrite, AsyncReadExt, AsyncWriteExt};
 
 const NONBLOCK_CLOEXEC: u32 = 526336;
 const READABLE: u32 = 1;
@@ -20,7 +21,34 @@ fn loopback(port: u16) -> Address {
     Address { family: 2, port: swap(port), ip: 0x0100007f, padding: 0 }
 }
 
+/// The local IPv4 endpoint, with the port in host byte order.
+#[derive(Drop)]
+pub struct SocketAddr { ip: [u8; 4], port: u16 }
+
+impl SocketAddr {
+    pub fn ip(&self) -> [u8; 4] { self.ip }
+    pub fn port(&self) -> u16 { self.port }
+}
+
 struct Socket { fd: u32 }
+
+impl Socket {
+    fn local_addr(&self) -> Result<SocketAddr, isize> {
+        let mut addr = Address { family: 0, port: 0, ip: 0, padding: 0 };
+        let mut len = 16u32;
+        // Both outputs live through getsockname. len bounds its sockaddr_in write.
+        let n = unsafe {
+            os::getsockname(self.fd, &raw mut addr as *mut u8, &raw mut len as *mut u8)
+        };
+        if n < 0 { return Err(n); }
+        if len != 16 || addr.family != 2 { return Err(-97); }
+        let ip = addr.ip;
+        Ok(SocketAddr {
+            ip: [ip as u8, (ip >> 8) as u8, (ip >> 16) as u8, (ip >> 24) as u8],
+            port: swap(addr.port),
+        })
+    }
+}
 
 fn tcp() -> Result<Socket, isize> {
     let fd = unsafe { os::socket(2, NONBLOCK_CLOEXEC | 1, 0) };
@@ -40,6 +68,12 @@ pub struct TcpListener { socket: Socket }
 pub struct TcpStream { socket: Socket }
 
 impl TcpListener {
+    /// Bind to 127.0.0.1. Port zero asks the kernel to choose a free port.
+    pub async fn bind(port: u16) -> Result<TcpListener, isize> {
+        TcpListener::bind_loopback(port)
+    }
+
+    /// Synchronous entry point for callers setting up a scoped runtime.
     pub fn bind_loopback(port: u16) -> Result<TcpListener, isize> {
         let socket = match tcp() { Ok(s) => s, Err(code) => return Err(code) };
         let addr = loopback(port);
@@ -51,14 +85,10 @@ impl TcpListener {
         Ok(TcpListener { socket })
     }
 
+    pub fn local_addr(&self) -> Result<SocketAddr, isize> { self.socket.local_addr() }
+
     pub fn local_port(&self) -> Result<u16, isize> {
-        let mut addr = Address { family: 0, port: 0, ip: 0, padding: 0 };
-        let mut len = 16u32;
-        let n = unsafe {
-            os::getsockname(self.socket.fd, &raw mut addr as *mut u8, &raw mut len as *mut u8)
-        };
-        if n < 0 { return Err(n); }
-        Ok(swap(addr.port))
+        match self.local_addr() { Ok(addr) => Ok(addr.port()), Err(code) => Err(code) }
     }
 
     pub fn accept(&self) -> Accept<'_> { Accept { listener: self } }
@@ -102,7 +132,14 @@ impl Future for Writable {
 }
 
 impl TcpStream {
+    pub fn local_addr(&self) -> Result<SocketAddr, isize> { self.socket.local_addr() }
+
     pub async fn connect_loopback(port: u16) -> Result<TcpStream, isize> {
+        TcpStream::connect(port).await
+    }
+
+    /// Connect to 127.0.0.1 and check SO_ERROR on readiness.
+    pub async fn connect(port: u16) -> Result<TcpStream, isize> {
         let socket = match tcp() { Ok(s) => s, Err(code) => return Err(code) };
         let addr = loopback(port);
         let rc = unsafe { os::connect(socket.fd, &raw const addr as *const u8, 16) };
@@ -123,68 +160,47 @@ impl TcpStream {
         Ok(TcpStream { socket })
     }
 
+    // Keep existing callers working without an extension trait import.
     pub fn read<'a, const N: usize>(&'a mut self, buf: &'a mut [u8; N]) -> Read<'a, N> {
-        Read { stream: self, buf }
+        AsyncReadExt::read(self, buf)
     }
 
     pub fn write_all<'a, const N: usize>(&'a mut self, buf: &'a [u8; N], len: usize) -> WriteAll<'a, N> {
-        WriteAll { stream: self, buf, len, sent: 0 }
+        AsyncWriteExt::write_all(self, buf, len)
     }
 }
 
-#[derive(Drop)]
-pub struct Read<'a, const N: usize> {
-    stream: &'a mut TcpStream,
-    buf: &'a mut [u8; N],
-}
+pub type Read<'a, const N: usize> = crate::io::Read<'a, TcpStream, N>;
+pub type WriteAll<'a, const N: usize> = crate::io::WriteAll<'a, TcpStream, N>;
 
-impl<'a, const N: usize> Future for Read<'a, N> {
-    type Output = Result<usize, isize>;
-
-    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Result<usize, isize>> {
-        let fd = self.stream.socket.fd;
+impl AsyncRead for TcpStream {
+    fn poll_read<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; N])
+        -> Poll<Result<usize, isize>> {
+        let fd = self.socket.fd;
         // N is the buffer's capacity, and the borrow covers the syscall.
-        let n = unsafe { os::read(fd, &raw mut *self.buf as *mut u8, N) };
+        let n = unsafe { os::read(fd, &raw mut *buf as *mut u8, N) };
         if n >= 0 { return Poll::Ready(Ok(n as usize)); }
         if n == -11 { *cx.0 = Wait::Io(fd, READABLE); }
         else if n == -4 { cx.wake_by_ref(); }
         else { return Poll::Ready(Err(n)); }
         Poll::Pending
     }
-
-    fn finish(pin self) {}
 }
 
-#[derive(Drop)]
-pub struct WriteAll<'a, const N: usize> {
-    stream: &'a mut TcpStream,
-    buf: &'a [u8; N],
-    len: usize,
-    sent: usize,
-}
-
-impl<'a, const N: usize> Future for WriteAll<'a, N> {
-    type Output = Result<(), isize>;
-
-    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
-        if self.len > N { return Poll::Ready(Err(-22)); }
-        if self.sent == self.len { return Poll::Ready(Ok(())); }
-        let fd = self.stream.socket.fd;
-        let left = self.len - self.sent;
-        // The entire unsent prefix fits. MSG_NOSIGNAL keeps a reset peer local.
+impl AsyncWrite for TcpStream {
+    fn poll_write<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &[u8; N],
+                                  offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+        if offset > N || len > N - offset { return Poll::Ready(Err(-22)); }
+        if len == 0 { return Poll::Ready(Ok(0)); }
+        let fd = self.socket.fd;
+        // The checked range fits the borrowed buffer. Suppress SIGPIPE on reset.
         let n = unsafe {
-            os::send(fd, &raw const self.buf[self.sent], left, MSG_NOSIGNAL, 0 as *const u8, 0)
+            os::send(fd, &raw const buf[offset], len, MSG_NOSIGNAL, 0 as *const u8, 0)
         };
-        if n > 0 {
-            self.sent += n as usize;
-            if self.sent == self.len { return Poll::Ready(Ok(())); }
-            cx.wake_by_ref();
-        } else if n == -11 { *cx.0 = Wait::Io(fd, WRITABLE); }
+        if n >= 0 { return Poll::Ready(Ok(n as usize)); }
+        if n == -11 { *cx.0 = Wait::Io(fd, WRITABLE); }
         else if n == -4 { cx.wake_by_ref(); }
-        else if n == 0 { return Poll::Ready(Err(-32)); }
         else { return Poll::Ready(Err(n)); }
         Poll::Pending
     }
-
-    fn finish(pin self) {}
 }

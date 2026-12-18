@@ -1,5 +1,7 @@
 // Each failure has a distinct exit code. All tests run in the Rattle guest.
-use rokio::{Runtime, block_on};
+use rokio::runtime::Runtime;
+use rokio::block_on;
+use rokio::io::{AsyncWrite, AsyncWriteExt};
 use rokio::task::yield_now;
 use rokio::time::sleep;
 
@@ -58,10 +60,30 @@ async fn value() -> u8 {
     42
 }
 
+// Exercise the blanket extension on a non-TCP writer. Each poll accepts
+// exactly one byte, so resending the start of the buffer fails the test.
+#[derive(Drop)]
+struct ShortWriter { used: usize }
+impl AsyncWrite for ShortWriter {
+    fn poll_write<const N: usize>(&mut self, _cx: &mut Context<'_>, buf: &[u8; N],
+                                  offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+        if offset != self.used || offset >= N || len != N - offset { return Poll::Ready(Err(-22)); }
+        if buf[offset] != self.used as u8 { return Poll::Ready(Err(-5)); }
+        self.used += 1;
+        Poll::Ready(Ok(1))
+    }
+}
+
 fn main() -> u8 {
     // No other runnable task to mask a broken first timer.
     if let Err(_) = block_on(sleep(25)) { return 1; }
     if let Err(_) = block_on(sleep(0)) { return 2; }
+    let mut writer = ShortWriter { used: 0 };
+    let data = [0u8, 1u8, 2u8];
+    match Runtime::new().block_on(writer.write_all(&data, 3)) {
+        Ok(Ok(())) => if writer.used != 3 { return 12; },
+        _ => return 13,
+    }
     if let Err(_) = Runtime::new().run() { return 3; }
     let mut polls = 0u32;
     let mut drops = 0u32;
