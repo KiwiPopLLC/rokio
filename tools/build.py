@@ -46,18 +46,28 @@ def check_model(tmp, upstream, antt):
     subprocess.run([antt, "check", "--no-cache", "src"], cwd=project, check=True)
 
 
-def compile_app(tmp, upstream, antt, app, output):
+def compile_app(tmp, upstream, antt, app, output, crates):
     driver = tmp / "driver"
     overlay(driver, upstream / "rattle")
     empty = tmp / "empty"
     empty.touch()
     manifest = tmp / "crates"
-    manifest.write_text(
-        f"core {ROOT}/bootstrap/core/lib.rt\n"
-        f"os {ROOT}/bootstrap/os/lib.rt core\n"
-        f"rokio {ROOT}/src/lib.rt core os\n"
-        f"app {app} core os rokio\n"
-    )
+    lines = [f"core {ROOT}/bootstrap/core/lib.rt", f"os {ROOT}/bootstrap/os/lib.rt core",
+             f"rokio {ROOT}/src/lib.rt core os"]
+    names = ["core", "os", "rokio"]
+    for entry in crates:
+        # Each additional crate explicitly declares its earlier dependencies.
+        spec, sep, filename = entry.partition("=")
+        name, *deps = spec.split(",")
+        path = Path(filename).resolve()
+        if (not sep or not name.isidentifier() or name in names + ["app"]
+                or not path.is_file() or any(c.isspace() for c in str(path))
+                or any(dep not in names for dep in deps)):
+            raise SystemExit(f"Invalid --crate {entry}")
+        lines.append(f"{name} {path} core " + " ".join(deps))
+        names.append(name)
+    lines.append(f"app {app} " + " ".join(names))
+    manifest.write_text("\n".join(lines) + "\n")
     work = tmp / "steps"
     env = dict(os.environ, ANTT=str(antt), WORK=str(work),
                X86_MODEL=str(upstream / "x86-model"),
@@ -70,13 +80,15 @@ def compile_app(tmp, upstream, antt, app, output):
     for report in ("skipped", "uncompiled", "stubs"):
         if (work / report).read_text().strip():
             raise SystemExit(f"nonempty compiler report: {report}")
-    (tmp / "exe").replace(output)
+    shutil.copy2(tmp / "exe", output)
     print(f"Built {output} (x86-64 Linux, Stage 0, unproved)")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rattle", type=Path, required=True, help="anthropics/rattle checkout")
+    parser.add_argument("--crate", action="append", default=[], metavar="NAME[,DEP...]=FILE")
+    parser.add_argument("--out", type=Path, help="executable path for other projects")
     parser.add_argument("target", help="model, smoke, net, echo, or path/to/main.rt")
     args = parser.parse_args()
     upstream = args.rattle.resolve()
@@ -104,7 +116,9 @@ def main():
                 if path.suffix != ".rt" or not path.is_file() or any(c.isspace() for c in str(path)):
                     parser.error("expected a Rattle entry point in a path without spaces")
                 name = "app"
-            compile_app(tmp, upstream, antt, path, build / name)
+            output = args.out.resolve() if args.out else build / name
+            output.parent.mkdir(parents=True, exist_ok=True)
+            compile_app(tmp, upstream, antt, path, output, args.crate)
 
 
 if __name__ == "__main__":

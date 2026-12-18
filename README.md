@@ -90,6 +90,8 @@ To compile your own application, put the entry point in its own directory
 and use `python3 tools/build.py --rattle ../rattle path/to/main.rt`. The
 result is `build/app`. Stage 0 scans sibling `.rt` files as modules.
 
+Add independent libraries in dependency order using `--crate name=path/to/lib.rt` or `--crate name,earlier_dependency=path/to/lib.rt`. The application sees all listed crates. Use `--out build/app` to choose the output path.
+
 ## What is checked
 
 The [AnTT model](model/src/Lib.antt) proves that a completed task receives
