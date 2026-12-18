@@ -1,0 +1,158 @@
+//! A bounded collection of independently scheduled current-thread tasks.
+use super::{AbortHandle, Id, JoinError, JoinHandle, spawn};
+use core::{Option, Wait, Interests, mem};
+use core::Option::{Some, None};
+
+pub struct JoinSet<T: Drop> {
+    entries: [Option<JoinHandle<T>>; 16],
+    count: usize,
+}
+
+impl<T: Drop> JoinSet<T> {
+    pub fn new() -> Self {
+        JoinSet {
+            entries: [None, None, None, None, None, None, None, None,
+                      None, None, None, None, None, None, None, None],
+            count: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize
+        ensures { result ≡ self.count }
+    { self.count }
+
+    pub fn is_empty(&self) -> bool { self.count == 0 }
+    pub fn capacity(&self) -> usize { 16 }
+
+    pub fn spawn<F: Future<Output = T> + Drop + 'static>(&mut self, future: F)
+        -> Result<AbortHandle, isize> where T: 'static {
+        if self.count == 16 { return Err(-28); }
+        let handle = spawn(future);
+        if let Err(e) = handle.started() { return Err(e); }
+        let abort = handle.abort_handle();
+        self.entries[self.count] = Some(handle);
+        self.count += 1;
+        Ok(abort)
+    }
+
+    pub fn abort_all(&self) {
+        let mut i = 0usize;
+        while i < self.count {
+            if let Some(h) = &self.entries[i] { h.abort(); }
+            i += 1;
+        }
+    }
+
+    pub fn detach_all(&mut self) {
+        while self.count > 0 {
+            self.count -= 1;
+            self.entries[self.count] = None;
+        }
+    }
+
+    pub fn try_join_next_with_id(&mut self) -> Option<Result<(Id, T), JoinError>> {
+        // Scan only the live prefix. Swapping in the tail does not affect
+        // ordering because the driver stamps each completion.
+        let mut index = self.count;
+        let mut first = 0u64;
+        let mut i = 0usize;
+        while i < self.count {
+            if let Some(h) = &self.entries[i] {
+                let stamp = h.completion();
+                if stamp != 0 && (first == 0 || stamp < first) {
+                    index = i;
+                    first = stamp;
+                }
+            }
+            i += 1;
+        }
+        if index == self.count { return None; }
+        let handle = mem::replace(&mut self.entries[index], None);
+        self.count -= 1;
+        if index < self.count {
+            let tail = mem::replace(&mut self.entries[self.count], None);
+            self.entries[index] = tail;
+        }
+        if let Some(h) = handle {
+            let mut wait = Wait::Dormant;
+            match h.poll_result(&mut Context(&mut wait)) {
+                Poll::Ready(Ok(value)) => return Some(Ok((h.id(), value))),
+                Poll::Ready(Err(error)) => return Some(Err(error)),
+                Poll::Pending => {}
+            }
+        }
+        None
+    }
+
+    pub fn try_join_next(&mut self) -> Option<Result<T, JoinError>> {
+        strip_id(self.try_join_next_with_id())
+    }
+
+    pub fn poll_join_next_with_id(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<(Id, T), JoinError>>> {
+        if self.is_empty() { return Poll::Ready(None); }
+        if let Some(v) = self.try_join_next_with_id() { return Poll::Ready(Some(v)); }
+        let mut wait = Interests {
+            fds: [0u32; 16], flags: [1u32; 16], len: self.count,
+            deadline: 18446744073709551615,
+        };
+        let mut i = 0usize;
+        while i < self.count {
+            if let Some(h) = &self.entries[i] { wait.fds[i] = h.descriptor(); }
+            i += 1;
+        }
+        *cx.0 = Wait::Many(wait);
+        Poll::Pending
+    }
+
+    pub fn poll_join_next(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<T, JoinError>>> {
+        match self.poll_join_next_with_id(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(v) => Poll::Ready(strip_id(v)),
+        }
+    }
+
+    pub fn join_next_with_id(&mut self) -> JoinNextWithId<'_, T> { JoinNextWithId { set: self } }
+    pub fn join_next(&mut self) -> JoinNext<'_, T> { JoinNext { set: self } }
+
+    pub async fn shutdown(&mut self) {
+        self.abort_all();
+        while !self.is_empty() { self.join_next().await; }
+    }
+}
+
+fn strip_id<T>(value: Option<Result<(Id, T), JoinError>>) -> Option<Result<T, JoinError>> {
+    match value {
+        Some(Ok((_, v))) => Some(Ok(v)),
+        Some(Err(e)) => Some(Err(e)),
+        None => None,
+    }
+}
+
+impl<T: Drop> Drop for JoinSet<T> {
+    fn drop(&mut self) {
+        self.abort_all();
+        self.detach_all();
+    }
+}
+
+#[derive(Drop)]
+pub struct JoinNextWithId<'a, T: Drop> { set: &'a mut JoinSet<T> }
+
+impl<'a, T: Drop> Future for JoinNextWithId<'a, T> {
+    type Output = Option<Result<(Id, T), JoinError>>;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.set.poll_join_next_with_id(cx)
+    }
+    fn finish(pin self) {}
+}
+
+#[derive(Drop)]
+pub struct JoinNext<'a, T: Drop> { set: &'a mut JoinSet<T> }
+
+impl<'a, T: Drop> Future for JoinNext<'a, T> {
+    type Output = Option<Result<T, JoinError>>;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.set.poll_join_next(cx)
+    }
+    fn finish(pin self) {}
+}

@@ -29,7 +29,7 @@ struct Header {
     rearm: fn(*mut Header, &mut Turn),
     destroy: fn(*mut Header),
     refs: usize,
-    id: Id,
+    completion: u64,
     abort: bool,
     finished: bool,
     attached: bool,
@@ -56,11 +56,12 @@ struct Queue {
     closing: bool,
     changed: bool,
     last: u64,
+    completed: u64,
 }
 
 static CURRENT: UnsafeCell<Queue> = UnsafeCell::new(Queue {
     head: 0 as *mut Header, tail: 0 as *mut Header, len: 0,
-    running: false, closing: false, changed: false, last: 0,
+    running: false, closing: false, changed: false, last: 0, completed: 0,
 });
 
 pub(crate) fn enter() -> bool {
@@ -143,6 +144,9 @@ fn poll_job<F, T>(p: *mut Header, turn: &mut Turn, closing: bool) -> bool
                 }
             }
         }
+        // At most one completion per allocated ID. Spawn rejects ID overflow.
+        (*CURRENT.get()).completed += 1;
+        (*p).completion = (*CURRENT.get()).completed;
         (*p).finished = true;
         if (*p).attached {
             if let Err(code) = (*job).shared.signal.set(true) { turn.error = code; }
@@ -219,7 +223,7 @@ pub fn spawn<F: Future + Drop + 'static>(future: F) -> JoinHandle<F::Output>
     let header = Header {
         next: 0 as *mut Header, step: poll_job::<F, F::Output>,
         rearm: register::<F, F::Output>, destroy: destroy::<F, F::Output>,
-        refs: 2, id, abort: false, finished: false, attached: true,
+        refs: 2, completion: 0, abort: false, finished: false, attached: true,
     };
     let shared = Shared { header, signal, output: Err(()) };
     // The fresh mapping is private, page aligned and large enough for the
@@ -266,7 +270,22 @@ impl<T: Drop> JoinHandle<T> {
         AbortHandle { ptr, id: self.id() }
     }
 
-    fn poll_result(&self, cx: &mut Context<'_>) -> Poll<Result<T, JoinError>> {
+    pub(super) fn started(&self) -> Result<(), isize> {
+        if mem::addr(self.ptr) == 0 { Err(self.error.code) } else { Ok(()) }
+    }
+
+    // Only successful spawns enter a set. The set owns the handle until removal.
+    pub(super) fn completion(&self) -> u64 {
+        if mem::addr(self.ptr) == 0 { return 0; }
+        unsafe { (*self.ptr).header.completion }
+    }
+
+    pub(super) fn descriptor(&self) -> u32 {
+        if mem::addr(self.ptr) == 0 { return 0; }
+        unsafe { (*self.ptr).signal.descriptor() }
+    }
+
+    pub(super) fn poll_result(&self, cx: &mut Context<'_>) -> Poll<Result<T, JoinError>> {
         if mem::addr(self.ptr) == 0 { return Poll::Ready(Err(self.error)); }
         // One JoinHandle, at most one active waiter. Completion is sticky.
         unsafe {

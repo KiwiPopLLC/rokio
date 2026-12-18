@@ -5,6 +5,10 @@ pub mod prelude {
     pub use crate::Result::{Ok, Err};
 }
 
+#[lang = "option"]
+#[derive(Drop)]
+pub enum Option<T> { None, Some(T) }
+
 #[lang = "poll"]
 pub enum Poll<T> { Pending, Ready(T) }
 #[derive(Drop)]

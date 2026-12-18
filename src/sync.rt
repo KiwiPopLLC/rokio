@@ -28,6 +28,8 @@ impl Signal {
         }
     }
 
+    pub(crate) fn descriptor(&self) -> u32 { self.fd }
+
     pub(crate) fn wait(&self, cx: &mut Context<'_>) { *cx.0 = Wait::Io(self.fd, 1); }
 }
 
