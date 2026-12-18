@@ -1,0 +1,190 @@
+//! Nonblocking TCP. Acceptors may share a listener. Each stream operation
+//! borrows its stream exclusively until completion or cancellation.
+use core::Wait;
+
+const NONBLOCK_CLOEXEC: u32 = 526336;
+const READABLE: u32 = 1;
+const WRITABLE: u32 = 4;
+const MSG_NOSIGNAL: u32 = 16384;
+
+#[repr(C)]
+struct Address { family: u16, port: u16, ip: u32, padding: u64 }
+
+fn swap(port: u16) -> u16
+    ensures { result ≡ (port % 256) * 256 + port / 256 }
+{
+    (port % 256) * 256 + port / 256
+}
+
+fn loopback(port: u16) -> Address {
+    Address { family: 2, port: swap(port), ip: 0x0100007f, padding: 0 }
+}
+
+struct Socket { fd: u32 }
+
+fn tcp() -> Result<Socket, isize> {
+    let fd = unsafe { os::socket(2, NONBLOCK_CLOEXEC | 1, 0) };
+    if fd < 0 { Err(fd) } else { Ok(Socket { fd: fd as u32 }) }
+}
+
+impl Drop for Socket {
+    fn drop(&mut self) {
+        // Exactly one owner. Never retry close, even on EINTR.
+        unsafe { os::close(self.fd); }
+    }
+}
+
+#[derive(Drop)]
+pub struct TcpListener { socket: Socket }
+#[derive(Drop)]
+pub struct TcpStream { socket: Socket }
+
+impl TcpListener {
+    pub fn bind_loopback(port: u16) -> Result<TcpListener, isize> {
+        let socket = match tcp() { Ok(s) => s, Err(code) => return Err(code) };
+        let addr = loopback(port);
+        // A complete 16-byte sockaddr_in on x86-64.
+        let b = unsafe { os::bind(socket.fd, &raw const addr as *const u8, 16) };
+        if b < 0 { return Err(b); }
+        let n = unsafe { os::listen(socket.fd, 128) };
+        if n < 0 { return Err(n); }
+        Ok(TcpListener { socket })
+    }
+
+    pub fn local_port(&self) -> Result<u16, isize> {
+        let mut addr = Address { family: 0, port: 0, ip: 0, padding: 0 };
+        let mut len = 16u32;
+        let n = unsafe {
+            os::getsockname(self.socket.fd, &raw mut addr as *mut u8, &raw mut len as *mut u8)
+        };
+        if n < 0 { return Err(n); }
+        Ok(swap(addr.port))
+    }
+
+    pub fn accept(&self) -> Accept<'_> { Accept { listener: self } }
+}
+
+#[derive(Drop)]
+pub struct Accept<'a> { listener: &'a TcpListener }
+
+impl<'a> Future for Accept<'a> {
+    type Output = Result<TcpStream, isize>;
+
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Result<TcpStream, isize>> {
+        let fd = self.listener.socket.fd;
+        let n = unsafe { os::accept4(fd, 0, 0, NONBLOCK_CLOEXEC) };
+        if n >= 0 {
+            return Poll::Ready(Ok(TcpStream { socket: Socket { fd: n as u32 } }));
+        }
+        if n == -11 { *cx.0 = Wait::Io(fd, READABLE); }
+        else if n == -4 || n == -103 { cx.wake_by_ref(); }
+        else { return Poll::Ready(Err(n)); }
+        Poll::Pending
+    }
+
+    fn finish(pin self) {}
+}
+
+#[derive(Drop)]
+struct Writable { fd: u32, armed: bool }
+
+impl Future for Writable {
+    type Output = ();
+
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if self.armed { return Poll::Ready(()); }
+        self.armed = true;
+        *cx.0 = Wait::Io(self.fd, WRITABLE);
+        Poll::Pending
+    }
+
+    fn finish(pin self) {}
+}
+
+impl TcpStream {
+    pub async fn connect_loopback(port: u16) -> Result<TcpStream, isize> {
+        let socket = match tcp() { Ok(s) => s, Err(code) => return Err(code) };
+        let addr = loopback(port);
+        let rc = unsafe { os::connect(socket.fd, &raw const addr as *const u8, 16) };
+        if rc == -115 {
+            Writable { fd: socket.fd, armed: false }.await;
+            // Writable after EINPROGRESS can mean success or failure. Always
+            // read SO_ERROR before handing ownership to the caller.
+            let mut error = 0u32;
+            let mut len = 4u32;
+            let n = unsafe {
+                os::getsockopt_error(socket.fd, 1, 4, &raw mut error as *mut u8, &raw mut len as *mut u8)
+            };
+            if n < 0 { return Err(n); }
+            if error != 0 { return Err(-(error as isize)); }
+        } else if rc < 0 {
+            return Err(rc);
+        }
+        Ok(TcpStream { socket })
+    }
+
+    pub fn read<'a, const N: usize>(&'a mut self, buf: &'a mut [u8; N]) -> Read<'a, N> {
+        Read { stream: self, buf }
+    }
+
+    pub fn write_all<'a, const N: usize>(&'a mut self, buf: &'a [u8; N], len: usize) -> WriteAll<'a, N> {
+        WriteAll { stream: self, buf, len, sent: 0 }
+    }
+}
+
+#[derive(Drop)]
+pub struct Read<'a, const N: usize> {
+    stream: &'a mut TcpStream,
+    buf: &'a mut [u8; N],
+}
+
+impl<'a, const N: usize> Future for Read<'a, N> {
+    type Output = Result<usize, isize>;
+
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Result<usize, isize>> {
+        let fd = self.stream.socket.fd;
+        // N is the buffer's capacity, and the borrow covers the syscall.
+        let n = unsafe { os::read(fd, &raw mut *self.buf as *mut u8, N) };
+        if n >= 0 { return Poll::Ready(Ok(n as usize)); }
+        if n == -11 { *cx.0 = Wait::Io(fd, READABLE); }
+        else if n == -4 { cx.wake_by_ref(); }
+        else { return Poll::Ready(Err(n)); }
+        Poll::Pending
+    }
+
+    fn finish(pin self) {}
+}
+
+#[derive(Drop)]
+pub struct WriteAll<'a, const N: usize> {
+    stream: &'a mut TcpStream,
+    buf: &'a [u8; N],
+    len: usize,
+    sent: usize,
+}
+
+impl<'a, const N: usize> Future for WriteAll<'a, N> {
+    type Output = Result<(), isize>;
+
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        if self.len > N { return Poll::Ready(Err(-22)); }
+        if self.sent == self.len { return Poll::Ready(Ok(())); }
+        let fd = self.stream.socket.fd;
+        let left = self.len - self.sent;
+        // The entire unsent prefix fits. MSG_NOSIGNAL keeps a reset peer local.
+        let n = unsafe {
+            os::send(fd, &raw const self.buf[self.sent], left, MSG_NOSIGNAL, 0 as *const u8, 0)
+        };
+        if n > 0 {
+            self.sent += n as usize;
+            if self.sent == self.len { return Poll::Ready(Ok(())); }
+            cx.wake_by_ref();
+        } else if n == -11 { *cx.0 = Wait::Io(fd, WRITABLE); }
+        else if n == -4 { cx.wake_by_ref(); }
+        else if n == 0 { return Poll::Ready(Err(-32)); }
+        else { return Poll::Ready(Err(n)); }
+        Poll::Pending
+    }
+
+    fn finish(pin self) {}
+}

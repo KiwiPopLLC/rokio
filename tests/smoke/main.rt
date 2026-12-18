@@ -1,0 +1,89 @@
+// Each failure has a distinct exit code. All tests run in the Rattle guest.
+use rokio::{Runtime, block_on};
+use rokio::task::yield_now;
+use rokio::time::sleep;
+
+// Observable order distinguishes freeing a finished frame immediately from
+// keeping it around until every sibling has stopped.
+fn mark(byte: u8) {
+    unsafe { os::write(1, &raw const byte, 1); }
+}
+
+struct Probe<'a> {
+    polls: &'a mut u32,
+    drops: &'a mut u32,
+    finish_at: u32,
+}
+
+impl<'a> Drop for Probe<'a> {
+    fn drop(&mut self) {
+        *self.drops += 1;
+        mark(b'D');
+    }
+}
+
+impl<'a> Future for Probe<'a> {
+    type Output = ();
+
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<()> {
+        *self.polls += 1;
+        // A wake racing completion must not resurrect this future.
+        cx.wake_by_ref();
+        cx.wake_by_ref();
+        if *self.polls >= self.finish_at { Poll::Ready(()) }
+        else { Poll::Pending }
+    }
+
+    fn finish(pin self) {}
+}
+
+#[derive(Drop)]
+struct Stuck {}
+impl Future for Stuck {
+    type Output = ();
+    fn poll(&pin mut self, _cx: &mut Context<'_>) -> Poll<()> { Poll::Pending }
+    fn finish(pin self) {}
+}
+
+async fn count(n: &mut u32) {
+    while *n < 64 {
+        yield_now().await;
+        *n += 1;
+    }
+    mark(b'F');
+}
+
+async fn value() -> u8 {
+    yield_now().await;
+    42
+}
+
+fn main() -> u8 {
+    // No other runnable task to mask a broken first timer.
+    if let Err(_) = block_on(sleep(25)) { return 1; }
+    if let Err(_) = block_on(sleep(0)) { return 2; }
+    if let Err(_) = Runtime::new().run() { return 3; }
+    let mut polls = 0u32;
+    let mut drops = 0u32;
+    let mut slow = 0u32;
+    let ready = Probe { polls: &mut polls, drops: &mut drops, finish_at: 1 };
+    if let Err(_) = Runtime::new().spawn(ready).spawn(count(&mut slow)).run() { return 4; }
+    if polls != 1 { return 5; }
+    if drops != 1 { return 20 + drops as u8; }
+    if slow != 64 { return 11; }
+    // Root completion cancels a pending sibling in its pinned location.
+    let mut visits = 0u32;
+    let mut canceled = 0u32;
+    let pending = Probe { polls: &mut visits, drops: &mut canceled, finish_at: 50 };
+    match Runtime::new().spawn(pending).block_on(value()) {
+        Ok(x) => if x != 42 { return 6; },
+        Err(_) => return 7,
+    }
+    if visits != 2 { return 8; }
+    if canceled != 1 { return 30 + canceled as u8; }
+    match block_on(Stuck {}) {
+        Err(code) => if code != -35 { return 9; },
+        Ok(()) => return 10,
+    }
+    0
+}

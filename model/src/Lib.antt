@@ -1,0 +1,56 @@
+-- Observable scheduling rules, independent of Linux and the compiler.
+from Prim.Native.Nat use ℕ, suc, ◌-◌, ◌/◌, ◌≤◌
+from native.Bool use leb, eqb
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+from std.Logic use ◌↔◌
+
+pub data Wait : Type 0 where
+  runnable : Wait
+  io : ℕ → Wait
+  until : ℕ → Wait
+  dormant : Wait
+  complete : Wait
+  failed : Wait
+
+-- A turn supplies a timestamp, the delivered descriptor and the requested
+-- next wait if polled. This includes stale events and arbitrary wakeups.
+pub data Turn : Type 0 where
+  turn : ℕ → ℕ → Wait → Turn
+
+abbrev pub ready : Wait → ℕ → ℕ → Bool
+ready runnable _ _ = true
+ready (io wanted) _ fd = eqb wanted fd
+ready (until end) now _ = leb end now
+ready dormant _ _ = false
+ready complete _ _ = false
+ready failed _ _ = false
+
+pub polls : Wait → List Turn → ℕ
+polls _ [] = 0
+polls state (turn now fd next ∷ rest) =
+  cond (ready state now fd) (suc (polls next rest)) (polls state rest)
+
+pub no_repoll : (events : List Turn) → polls complete events ≡ 0
+unfolding polls
+no_repoll [] = refl
+no_repoll (turn now fd next ∷ rest) = no_repoll rest
+
+pub only_matching_io : (wanted now fd : ℕ) → (ready (io wanted) now fd ≡ true) ↔ (wanted ≡ fd)
+only_matching_io wanted now fd = grind_qf
+
+pub timer_ready : (end now fd : ℕ) → (ready (until end) now fd ≡ true) ↔ (end ≤ now)
+timer_ready end now fd = grind_qf
+
+-- Same round-up and signed timeout cap as time::remaining.
+abbrev pub delay : ℕ → ℕ → ℕ
+delay now end =
+  let ms = (end - now - 1) / 1000000 in
+  cond (leb end now) 0 (cond (leb 2147483647 ms) 2147483647 (suc ms))
+
+pub timeout_fits : (now end : ℕ) → delay now end ≤ 2147483647
+timeout_fits now end = grind_qf
+
+pub no_busy_wait : (now end : ℕ) → (delay now end ≡ 0) ↔ (end ≤ now)
+no_busy_wait now end = grind_qf

@@ -1,0 +1,33 @@
+use rokio::net::{TcpStream, TcpListener};
+use rokio::block_on;
+
+async fn exchange() -> u8 {
+    let listener = match TcpListener::bind_loopback(0) {
+        Ok(l) => l, Err(_) => return 1,
+    };
+    let port = match listener.local_port() { Ok(n) => n, Err(_) => return 2 };
+    let mut sender = match TcpStream::connect_loopback(port).await {
+        Ok(s) => s, Err(_) => return 3,
+    };
+    let mut receiver = match listener.accept().await {
+        Ok(s) => s, Err(_) => return 4,
+    };
+    let mut data = [42u8; 1];
+    if let Ok(()) = sender.write_all(&data, 2).await { return 5; }
+    if let Err(_) = sender.write_all(&data, 0).await { return 6; }
+    if let Err(_) = sender.write_all(&data, 1).await { return 7; }
+    data[0] = 0;
+    match receiver.read(&mut data).await {
+        Ok(n) => if n != 1 || data[0] != 42 { return 8; },
+        Err(_) => return 9,
+    }
+    // Port zero cannot be a listening port. Validate asynchronous refusal.
+    match TcpStream::connect_loopback(0).await {
+        Ok(_) => 10,
+        Err(code) => if code == -111 { 0 } else { 11 },
+    }
+}
+
+fn main() -> u8 {
+    match block_on(exchange()) { Ok(value) => value, Err(_) => 12 }
+}

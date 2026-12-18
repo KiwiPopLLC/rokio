@@ -1,0 +1,57 @@
+// Minimal language items for the Stage 0 build, isolated from the library.
+#[lang = "prelude"]
+pub mod prelude {
+    pub use crate::{Future, Poll, Context, Drop, Result};
+    pub use crate::Result::{Ok, Err};
+}
+
+#[lang = "poll"]
+pub enum Poll<T> { Pending, Ready(T) }
+#[derive(Drop)]
+pub enum Result<T, E> { Ok(T), Err(E) }
+
+// One outstanding wait per scoped task. No pointers into a task survive poll.
+#[derive(Drop)]
+pub enum Wait {
+    Runnable,
+    Io(u32, u32),
+    Until(u64),
+    Dormant,
+    Failed(isize),
+}
+
+#[lang = "context"]
+pub struct Context<'a>(pub &'a mut Wait);
+
+impl<'a> Context<'a> {
+    pub fn wake_by_ref(&mut self) { *self.0 = Wait::Runnable; }
+}
+
+#[lang = "future"]
+pub trait Future {
+    type Output;
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<Self::Output>;
+    fn finish(pin self);
+}
+#[lang = "overlap"]
+pub enum Overlap<A, B> { First(A), Second(B) }
+#[lang = "drop"]
+pub trait Drop {
+    fn drop(&mut self);
+}
+#[lang = "pin_ref"]
+pub struct PinRef<P> { pub reference: P }
+#[lang = "copy"]
+pub trait Copy {}
+#[lang = "unpin"]
+pub trait Unpin {}
+
+impl Drop for u8 { fn drop(&mut self) {} }
+impl Drop for u16 { fn drop(&mut self) {} }
+impl Drop for u32 { fn drop(&mut self) {} }
+impl Drop for u64 { fn drop(&mut self) {} }
+impl Drop for usize { fn drop(&mut self) {} }
+impl Drop for isize { fn drop(&mut self) {} }
+impl Drop for bool { fn drop(&mut self) {} }
+impl<'a, T> Drop for &'a T { fn drop(&mut self) {} }
+impl<'a, T> Drop for &'a mut T { fn drop(&mut self) {} }
