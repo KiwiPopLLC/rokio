@@ -1,0 +1,97 @@
+use rokio::sync::broadcast::{channel, Sender, Receiver, Storage};
+use rokio::sync::broadcast::error::{RecvError, SendError, TryRecvError};
+use rokio::time::{sleep, timeout};
+use rokio::Runtime;
+use core::Option;
+
+async fn lag() -> u8 {
+    let mut storage = Storage::<u32, 3>::new();
+    let (tx, mut slow) = match channel(&mut storage) { Ok(c) => c, _ => return 101 };
+    let mut fast = match tx.subscribe() { Ok(r) => r, _ => return 102 };
+    if !fast.same_channel(&slow) { return 103; }
+    if let Ok(_) = timeout(1, slow.recv()).await { return 104; }
+    let mut i = 0u32;
+    while i < 100 {
+        match tx.send(i) { Ok(2) => {}, _ => return 105 }
+        match fast.try_recv() { Ok(n) => if n != i { return 106; }, _ => return 107 }
+        i += 1;
+    }
+    if !fast.is_empty() || slow.len() != 100 || tx.len() != 3 { return 108; }
+    match slow.recv().await { Err(RecvError::Lagged(97)) => {}, _ => return 109 }
+    let mut recent = match slow.resubscribe() { Ok(r) => r, _ => return 110 };
+    match recent.try_recv() { Err(TryRecvError::Empty) => {}, _ => return 111 }
+    match slow.try_recv() { Ok(97) => {}, _ => return 112 }
+    if tx.len() != 2 || tx.receiver_count() != 3 { return 113; }
+    match tx.send(100) { Ok(3) => {}, _ => return 114 }
+    if let Err(_) = tx.send(101) { return 115; }
+    match slow.try_recv() { Err(TryRecvError::Lagged(1)) => {}, _ => return 116 }
+    match slow.recv().await { Ok(99) => {}, _ => return 117 }
+    match recent.recv().await { Ok(100) => {}, _ => return 118 }
+    0
+}
+
+async fn send(tx: Sender<'_, u32, 1>) {
+    sleep(2).await;
+    tx.send(7);
+}
+
+async fn read(mut rx: Receiver<'_, u32, 1>) -> u8 {
+    match rx.recv().await { Ok(7) => {}, _ => return 119 }
+    if !rx.is_closed() { return 120; }
+    match rx.recv().await { Err(RecvError::Closed) => 0, _ => 121 }
+}
+
+fn fill(tx: &Sender<'_, u32, 1>, left: usize) -> bool {
+    if left == 0 {
+        return match tx.subscribe() { Err(-28) => tx.receiver_count() == 16, _ => false };
+    }
+    let held = match tx.subscribe() { Ok(r) => r, _ => return false };
+    let ok = fill(tx, left - 1);
+    ok && held.is_empty()
+}
+
+fn weak() -> u8 {
+    let mut storage = Storage::<u32, 1>::new();
+    let (weak, mut rx) = {
+        let tx = match Sender::new(&mut storage) { Ok(t) => t, _ => return 122 };
+        match tx.send(1) { Err(SendError(1)) => {}, _ => return 123 }
+        if !fill(&tx, 16) || tx.receiver_count() != 0 { return 124; }
+        if let Err(_) = rokio::block_on(tx.closed()) { return 125; }
+        let rx = match tx.subscribe() { Ok(r) => r, _ => return 126 };
+        if !tx.is_empty() || tx.weak_count() != 0 { return 127; }
+        let weak = tx.downgrade();
+        {
+            let second = weak.clone();
+            if second.weak_count() != 2 || rx.sender_weak_count() != 2 { return 128; }
+            let strong = match second.upgrade() { Option::Some(t) => t, _ => return 129 };
+            let other = strong.clone();
+            if !tx.same_channel(&other) || tx.strong_count() != 3 { return 130; }
+            if rx.sender_strong_count() != 3 { return 131; }
+            if let Err(_) = other.send(8) { return 132; }
+        }
+        if weak.strong_count() != 1 || weak.weak_count() != 1 { return 133; }
+        (weak, rx)
+    };
+    if let Option::Some(_) = weak.upgrade() { return 134; }
+    if !rx.is_closed() || rx.len() != 1 { return 135; }
+    match rx.blocking_recv() { Ok(8) => {}, _ => return 136 }
+    match rx.try_recv() { Err(TryRecvError::Closed) => {}, _ => return 137 }
+    0
+}
+
+pub fn run() -> u8 {
+    let mut zero = Storage::<u32, 0>::new();
+    match channel(&mut zero) { Err(-22) => {}, _ => return 138 }
+    let result = weak();
+    if result != 0 { return result; }
+    match rokio::block_on(timeout(500, lag())) {
+        Ok(Ok(0)) => {}, Ok(Ok(n)) => return n, _ => return 139,
+    }
+    let mut storage = Storage::<u32, 1>::new();
+    let (tx, a) = match channel(&mut storage) { Ok(c) => c, _ => return 140 };
+    let b = match tx.subscribe() { Ok(r) => r, _ => return 141 };
+    let both = rokio::future::join(read(a), read(b));
+    match Runtime::new().spawn(send(tx)).block_on(timeout(500, both)) {
+        Ok(Ok((0, 0))) => 0, _ => 142,
+    }
+}

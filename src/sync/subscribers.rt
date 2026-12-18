@@ -1,0 +1,142 @@
+//! Shared bookkeeping for watch and broadcast. Every receiver owns an
+//! independent readiness counter so a fast reader cannot drain another's wake.
+use super::Signal;
+use core::UnsafeCell;
+
+#[derive(Drop)]
+struct Slot {
+    signal: Result<Signal, ()>,
+    unread: usize,
+    waiting: bool,
+}
+
+impl Slot {
+    fn empty() -> Slot { Slot { signal: Err(()), unread: 0, waiting: false } }
+
+    fn wake(&mut self) {
+        if !self.waiting { return; }
+        if let Ok(signal) = &self.signal { signal.set(true); }
+        self.waiting = false;
+    }
+}
+
+#[derive(Drop)]
+struct State { slots: [Slot; 16], receivers: usize, senders: usize }
+
+// All operations run synchronously on the driver thread. Each Receiver
+// owns one index until Drop. No references to State escape or span user code.
+#[derive(Drop)]
+pub(super) struct Subscribers { state: UnsafeCell<State>, closed: Signal }
+
+impl Subscribers {
+    pub(super) fn new() -> Result<Subscribers, isize> {
+        let closed = match Signal::new() { Ok(s) => s, Err(e) => return Err(e) };
+        let slots = [
+            Slot::empty(), Slot::empty(), Slot::empty(), Slot::empty(),
+            Slot::empty(), Slot::empty(), Slot::empty(), Slot::empty(),
+            Slot::empty(), Slot::empty(), Slot::empty(), Slot::empty(),
+            Slot::empty(), Slot::empty(), Slot::empty(), Slot::empty(),
+        ];
+        let state = UnsafeCell::new(State { slots, receivers: 0, senders: 1 });
+        Ok(Subscribers { state, closed })
+    }
+
+    pub(super) fn subscribe(&self, unread: usize) -> Result<usize, isize> {
+        let state = unsafe { &mut *self.state.get() };
+        let mut i = 0usize;
+        while i < 16 {
+            if let Err(_) = state.slots[i].signal {
+                let ready = match Signal::new() { Ok(s) => s, Err(e) => return Err(e) };
+                if state.receivers == 0 {
+                    if let Err(e) = self.closed.set(false) { return Err(e); }
+                }
+                state.slots[i] = Slot { signal: Ok(ready), unread, waiting: false };
+                state.receivers += 1;
+                return Ok(i);
+            }
+            i += 1;
+        }
+        Err(-28)
+    }
+
+    pub(super) fn unsubscribe(&self, index: usize) {
+        let state = unsafe { &mut *self.state.get() };
+        state.slots[index] = Slot::empty();
+        state.receivers -= 1;
+        if state.receivers == 0 { self.closed.set(true); }
+    }
+
+    pub(super) fn count(&self) -> usize { unsafe { (*self.state.get()).receivers } }
+    pub(super) fn senders(&self) -> usize { unsafe { (*self.state.get()).senders } }
+    pub(super) fn clone_sender(&self) { unsafe { (*self.state.get()).senders += 1; } }
+
+    pub(super) fn drop_sender(&self) {
+        let state = unsafe { &mut *self.state.get() };
+        state.senders -= 1;
+        if state.senders == 0 {
+            let mut i = 0usize;
+            while i < 16 { state.slots[i].wake(); i += 1; }
+        }
+    }
+
+    pub(super) fn unread(&self, index: usize) -> usize {
+        unsafe { (*self.state.get()).slots[index].unread }
+    }
+
+    pub(super) fn set_unread(&self, index: usize, n: usize) {
+        unsafe { (*self.state.get()).slots[index].unread = n; }
+    }
+
+    pub(super) fn longest(&self) -> usize {
+        let slots = unsafe { &(*self.state.get()).slots };
+        let mut max = 0usize;
+        let mut i = 0usize;
+        while i < 16 {
+            if slots[i].unread > max { max = slots[i].unread; }
+            i += 1;
+        }
+        max
+    }
+
+    pub(super) fn notify(&self, coalesce: bool) {
+        let state = unsafe { &mut *self.state.get() };
+        let mut i = 0usize;
+        while i < 16 {
+            let slot = &mut state.slots[i];
+            if let Ok(_) = &slot.signal {
+                if coalesce { slot.unread = 1; }
+                else if slot.unread < 18446744073709551615 { slot.unread += 1; }
+                slot.wake();
+            }
+            i += 1;
+        }
+    }
+
+    pub(super) fn wait(&self, index: usize, cx: &mut Context<'_>) -> Result<(), isize> {
+        let slot = unsafe { &mut (*self.state.get()).slots[index] };
+        let signal = match &slot.signal { Ok(s) => s, Err(_) => return Err(-9) };
+        // Clear any wake belonging to a canceled or completed receive.
+        // No sender runs between checking the cursor and parking on this fd.
+        if let Err(e) = signal.set(false) { return Err(e); }
+        slot.waiting = true;
+        signal.wait(cx);
+        Ok(())
+    }
+
+    pub(super) fn poll_closed(&self, cx: &mut Context<'_>) -> Poll<()> {
+        if self.count() == 0 { return Poll::Ready(()); }
+        self.closed.wait(cx);
+        Poll::Pending
+    }
+}
+
+#[derive(Drop)]
+pub struct Closed<'a> { pub(super) subscribers: &'a Subscribers }
+
+impl<'a> Future for Closed<'a> {
+    type Output = ();
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<()> {
+        self.subscribers.poll_closed(cx)
+    }
+    fn finish(pin self) {}
+}

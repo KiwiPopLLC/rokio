@@ -47,3 +47,6 @@ mod lock;
 pub use lock::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 pub mod mpsc;
 pub mod oneshot;
+mod subscribers;
+pub mod watch;
+pub mod broadcast;

@@ -1,0 +1,201 @@
+//! A bounded ring with an independent cursor per receiver.
+use core::{Copy, UnsafeCell, mem, Option};
+use super::subscribers::Subscribers;
+pub use super::subscribers::Closed;
+
+pub mod error {
+    #[derive(Drop)]
+    pub struct SendError<T>(pub T);
+    #[derive(Copy, Drop)]
+    pub enum RecvError { Closed, Lagged(u64), Io(isize) }
+    #[derive(Copy, Drop)]
+    pub enum TryRecvError { Closed, Empty, Lagged(u64) }
+}
+use error::{SendError, RecvError, TryRecvError};
+
+#[derive(Copy, Drop)]
+enum Entry<T> { Empty, Value(T) }
+#[derive(Drop)]
+struct Ring<T, const N: usize> { entries: [Entry<T>; N], next: usize }
+#[derive(Drop)]
+struct Channel<T, const N: usize> { ring: UnsafeCell<Ring<T, N>>, subscribers: Subscribers, weak: UnsafeCell<usize> }
+
+#[derive(Drop)]
+pub struct Storage<T, const N: usize> { channel: Result<Channel<T, N>, ()> }
+
+impl<T, const N: usize> Storage<T, N> {
+    pub fn new() -> Self { Storage { channel: Err(()) } }
+}
+
+pub struct Sender<'a, T, const N: usize> { channel: &'a Channel<T, N> }
+pub struct WeakSender<'a, T, const N: usize> { channel: &'a Channel<T, N> }
+pub struct Receiver<'a, T, const N: usize> { channel: &'a Channel<T, N>, index: usize }
+
+pub fn channel<'a, T: Copy + Drop, const N: usize>(storage: &'a mut Storage<T, N>)
+    -> Result<(Sender<'a, T, N>, Receiver<'a, T, N>), isize> {
+    let tx = match Sender::new(storage) { Ok(t) => t, Err(e) => return Err(e) };
+    match tx.subscribe() { Ok(rx) => Ok((tx, rx)), Err(e) => Err(e) }
+}
+
+#[total]
+fn position(next: usize, unread: usize, capacity: usize) -> usize
+    requires { next < capacity }
+    requires { 0 < unread }
+    requires { unread ≤ capacity }
+    ensures { result < capacity }
+{
+    if next >= unread { next - unread } else { capacity - (unread - next) }
+}
+
+impl<T, const N: usize> Channel<T, N> {
+    // Weak handles borrow storage, but do not keep the sending side open.
+    // The counter is only accessed synchronously by the single driver.
+    fn downgrade(&self) -> WeakSender<'_, T, N> {
+        unsafe { *self.weak.get() += 1; }
+        WeakSender { channel: self }
+    }
+    fn weak_count(&self) -> usize { unsafe { *self.weak.get() } }
+
+    fn subscribe(&self) -> Result<Receiver<'_, T, N>, isize> {
+        match self.subscribers.subscribe(0) {
+            Ok(index) => Ok(Receiver { channel: self, index }), Err(e) => Err(e),
+        }
+    }
+}
+
+impl<'a, T: Copy + Drop, const N: usize> Sender<'a, T, N> {
+    pub fn new(storage: &'a mut Storage<T, N>) -> Result<Sender<'a, T, N>, isize> {
+        if N == 0 { return Err(-22); }
+        let subscribers = match Subscribers::new() { Ok(v) => v, Err(e) => return Err(e) };
+        let ring = UnsafeCell::new(Ring { entries: [Entry::Empty; N], next: 0 });
+        storage.channel = Ok(Channel { ring, subscribers, weak: UnsafeCell::new(0) });
+        match &storage.channel {
+            Ok(channel) => Ok(Sender { channel }), Err(_) => Err(-22),
+        }
+    }
+
+    pub fn downgrade(&self) -> WeakSender<'a, T, N> { self.channel.downgrade() }
+    pub fn weak_count(&self) -> usize { self.channel.weak_count() }
+    pub fn clone(&self) -> Sender<'a, T, N> {
+        self.channel.subscribers.clone_sender();
+        Sender { channel: self.channel }
+    }
+
+    pub fn same_channel(&self, other: &Sender<'_, T, N>) -> bool {
+        mem::addr(&raw const *self.channel) == mem::addr(&raw const *other.channel)
+    }
+
+    pub fn subscribe(&self) -> Result<Receiver<'a, T, N>, isize> { self.channel.subscribe() }
+    pub fn strong_count(&self) -> usize { self.channel.subscribers.senders() }
+    pub fn receiver_count(&self) -> usize { self.channel.subscribers.count() }
+    pub fn closed(&self) -> Closed<'_> { Closed { subscribers: &self.channel.subscribers } }
+    pub fn len(&self) -> usize {
+        let unread = self.channel.subscribers.longest();
+        if unread > N { N } else { unread }
+    }
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+
+    pub fn send(&self, value: T) -> Result<usize, SendError<T>> {
+        let count = self.receiver_count();
+        if count == 0 { return Err(SendError(value)); }
+        // Finish the write and update all cursors before releasing the old
+        // slot. The single driver never suspends while borrowing the ring.
+        let old = {
+            let ring = unsafe { &mut *self.channel.ring.get() };
+            let prior = mem::replace(&mut ring.entries[ring.next], Entry::Value(value));
+            ring.next = (ring.next + 1) % N;
+            prior
+        };
+        self.channel.subscribers.notify(false);
+        Ok(count)
+    }
+}
+
+impl<'a, T, const N: usize> Drop for Sender<'a, T, N> {
+    fn drop(&mut self) { self.channel.subscribers.drop_sender(); }
+}
+
+impl<'a, T: Copy + Drop, const N: usize> Receiver<'a, T, N> {
+    pub fn resubscribe(&self) -> Result<Receiver<'a, T, N>, isize> { self.channel.subscribe() }
+    pub fn same_channel(&self, other: &Receiver<'_, T, N>) -> bool {
+        mem::addr(&raw const *self.channel) == mem::addr(&raw const *other.channel)
+    }
+    pub fn sender_strong_count(&self) -> usize { self.channel.subscribers.senders() }
+    pub fn sender_weak_count(&self) -> usize { self.channel.weak_count() }
+    pub fn is_closed(&self) -> bool { self.channel.subscribers.senders() == 0 }
+    pub fn len(&self) -> usize { self.channel.subscribers.unread(self.index) }
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+
+    pub fn try_recv(&mut self) -> Result<T, TryRecvError> {
+        let unread = self.len();
+        if unread == 0 {
+            if self.is_closed() { return Err(TryRecvError::Closed); }
+            return Err(TryRecvError::Empty);
+        }
+        if unread > N {
+            self.channel.subscribers.set_unread(self.index, N);
+            return Err(TryRecvError::Lagged((unread - N) as u64));
+        }
+        // The receiver's last unread values are the entries immediately
+        // preceding next. Copy one before advancing this receiver alone.
+        let ring = unsafe { &*self.channel.ring.get() };
+        match ring.entries[position(ring.next, unread, N)] {
+            Entry::Value(value) => {
+                self.channel.subscribers.set_unread(self.index, unread - 1);
+                Ok(value)
+            }
+            Entry::Empty => Err(TryRecvError::Empty),
+        }
+    }
+
+    pub fn blocking_recv(&mut self) -> Result<T, RecvError> {
+        match crate::block_on(self.recv()) {
+            Ok(result) => result, Err(e) => Err(RecvError::Io(e)),
+        }
+    }
+
+    pub fn recv(&mut self) -> Recv<'_, 'a, T, N> { Recv { receiver: self } }
+}
+
+impl<'a, T, const N: usize> Drop for Receiver<'a, T, N> {
+    fn drop(&mut self) { self.channel.subscribers.unsubscribe(self.index); }
+}
+
+#[derive(Drop)]
+pub struct Recv<'b, 'a, T, const N: usize> { receiver: &'b mut Receiver<'a, T, N> }
+
+impl<'b, 'a, T: Copy + Drop, const N: usize> Future for Recv<'b, 'a, T, N> {
+    type Output = Result<T, RecvError>;
+
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match self.receiver.try_recv() {
+            Ok(value) => Poll::Ready(Ok(value)),
+            Err(TryRecvError::Lagged(n)) => Poll::Ready(Err(RecvError::Lagged(n))),
+            Err(TryRecvError::Closed) => Poll::Ready(Err(RecvError::Closed)),
+            Err(TryRecvError::Empty) => {
+                match self.receiver.channel.subscribers.wait(self.receiver.index, cx) {
+                    Ok(()) => Poll::Pending, Err(e) => Poll::Ready(Err(RecvError::Io(e))),
+                }
+            }
+        }
+    }
+    fn finish(pin self) {}
+}
+
+impl<'a, T, const N: usize> WeakSender<'a, T, N> {
+    pub fn clone(&self) -> WeakSender<'a, T, N> { self.channel.downgrade() }
+    pub fn weak_count(&self) -> usize { self.channel.weak_count() }
+    pub fn strong_count(&self) -> usize { self.channel.subscribers.senders() }
+    pub fn upgrade(&self) -> Option<Sender<'a, T, N>> {
+        if self.strong_count() == 0 { return Option::None; }
+        self.channel.subscribers.clone_sender();
+        Option::Some(Sender { channel: self.channel })
+    }
+}
+
+impl<'a, T, const N: usize> Drop for WeakSender<'a, T, N> {
+    fn drop(&mut self) {
+        // This handle accounted for exactly one increment in downgrade.
+        unsafe { *self.channel.weak.get() -= 1; }
+    }
+}
