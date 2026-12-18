@@ -1,0 +1,32 @@
+//! With no extra arguments only the loader boundaries are checked.
+use core::process::{arguments, variables, Block};
+
+fn starts<const N: usize>(data: &Block, start: usize, expected: &[u8; N]) -> bool {
+    if start > data.len() || N > data.len() - start { return false; }
+    let mut i = 0usize;
+    while i < N {
+        if data.byte(start + i) != expected[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn main() -> u8 {
+    let args = arguments();
+    if args.len() == 0 || args.byte(args.len() - 1) != 0 { return 1; }
+    if args.byte(args.len()) != 0 || args.byte(18446744073709551615) != 0 { return 2; }
+    let mut i = 0usize;
+    while i < args.len() && args.byte(i) != 0 { i += 1; }
+    i += 1;
+    if i == args.len() { return 0; }
+    if !starts(&args, i, b"two words\0\0end\0") || args.len() - i != 15 { return 3; }
+    let vars = variables();
+    if vars.byte(vars.len()) != 0 { return 4; }
+    i = 0;
+    while i < vars.len() {
+        if starts(&vars, i, b"ROKIO_CHECK=one=two\0") { return 0; }
+        while i < vars.len() && vars.byte(i) != 0 { i += 1; }
+        i += 1;
+    }
+    5
+}

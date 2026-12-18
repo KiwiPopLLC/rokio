@@ -1,0 +1,37 @@
+//! Immutable NUL-separated strings supplied by the Stage 0 loader.
+//! No pointer, mutable reference or unbounded C string escapes this module.
+#[intrinsic = "inputs"]
+unsafe fn inputs() -> *const [*const u8; 6];
+#[intrinsic = "addr"]
+fn address<T>(p: *const T) -> usize;
+#[intrinsic = "with_addr"]
+fn at<T>(p: *const T, addr: usize) -> *mut T;
+
+pub struct Block { start: *const u8, len: usize }
+
+impl Block {
+    pub fn len(&self) -> usize { self.len }
+
+    /// A read at or past the end yields a NUL terminator.
+    pub fn byte(&self, offset: usize) -> u8 {
+        if offset >= self.len { return 0; }
+        // The loader owns this immutable region for the process lifetime.
+        // offset < end - start, so the addition stays in the same region.
+        unsafe { *at(self.start, address(self.start) + offset) }
+    }
+}
+
+fn region(index: usize) -> Block
+    requires { index < 2 }
+{
+    // The first three entries bound argv strings, environment strings and
+    // the past-the-end address. The remaining entries bound pointer arrays.
+    let bounds = unsafe { inputs() };
+    let start = unsafe { (*bounds)[index] };
+    let end = unsafe { (*bounds)[index + 1] };
+    let len = if address(start) < address(end) { address(end) - address(start) } else { 0 };
+    Block { start, len }
+}
+
+pub fn arguments() -> Block { region(0) }
+pub fn variables() -> Block { region(1) }
