@@ -1,0 +1,65 @@
+use rokio::sync::oneshot::{channel, Sender, Receiver, Storage};
+use rokio::sync::oneshot::error::TryRecvError;
+use rokio::time::{sleep, timeout};
+use rokio::runtime::Runtime;
+
+async fn deliver(tx: Sender<'_, u32>) {
+    sleep(2).await;
+    tx.send(47);
+}
+
+async fn cancel(mut rx: Receiver<'_, u32>) {
+    sleep(2).await;
+    rx.close();
+}
+
+async fn wait(mut tx: Sender<'_, u32>) -> u8 {
+    tx.closed().await;
+    if !tx.is_closed() { return 31; }
+    match tx.send(12) { Err(12) => 0, _ => 32 }
+}
+
+struct Probe<'a> { count: &'a mut u32 }
+impl<'a> Drop for Probe<'a> {
+    fn drop(&mut self) { *self.count += 1; }
+}
+
+pub fn run() -> u8 {
+    let mut slot = Storage::<u32>::new();
+    {
+        let (tx, mut rx) = match channel(&mut slot) { Ok(c) => c, Err(_) => return 33 };
+        match rx.try_recv() { Err(TryRecvError::Empty) => {}, _ => return 34 }
+        match Runtime::new().spawn(deliver(tx)).block_on(timeout(500, rx)) {
+            Ok(Ok(Ok(47))) => {}, _ => return 35,
+        }
+    }
+    {
+        let (tx, rx) = match channel(&mut slot) { Ok(c) => c, Err(_) => return 36 };
+        match Runtime::new().spawn(cancel(rx)).block_on(timeout(500, wait(tx))) {
+            Ok(Ok(0)) => {}, Ok(Ok(n)) => return n, _ => return 37,
+        }
+    }
+    {
+        let (tx, mut rx) = match channel(&mut slot) { Ok(c) => c, Err(_) => return 38 };
+        if let Err(_) = tx.send(19) { return 39; }
+        rx.close();
+        if rx.is_empty() || rx.is_terminated() { return 40; }
+        match rx.try_recv() { Ok(19) => {}, _ => return 41 }
+        if !rx.is_terminated() { return 42; }
+        match rx.try_recv() { Err(TryRecvError::Closed) => {}, _ => return 43 }
+    }
+    {
+        let (tx, rx) = match channel(&mut slot) { Ok(c) => c, Err(_) => return 44 };
+        { let unused = tx; }
+        match rokio::block_on(rx) { Ok(Err(_)) => {}, _ => return 45 }
+    }
+    let mut count = 0u32;
+    {
+        let mut payload = Storage::new();
+        let (tx, rx) = match channel(&mut payload) { Ok(c) => c, Err(_) => return 46 };
+        if let Err(_) = tx.send(Probe { count: &mut count }) { return 47; }
+        { let unread = rx; }
+    }
+    if count != 1 { return 48; }
+    0
+}

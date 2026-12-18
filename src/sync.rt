@@ -43,3 +43,5 @@ pub use semaphore::{Semaphore, SemaphorePermit, Acquire, AcquireError, TryAcquir
 
 mod lock;
 pub use lock::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+pub mod mpsc;
+pub mod oneshot;
