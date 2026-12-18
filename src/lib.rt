@@ -6,3 +6,4 @@ pub mod runtime;
 pub use runtime::{Runtime, block_on};
 pub mod io;
 pub mod net;
+pub mod future;

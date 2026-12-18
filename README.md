@@ -79,6 +79,38 @@ the extension methods on other types. Both borrow the stream exclusively.
 The [short writer test](tests/smoke/main.rt) demonstrates a writer that
 accepts one byte each turn.
 
+### Inline concurrency
+
+```rattle
+use rokio::net::TcpListener;
+
+async fn incoming(first: &TcpListener, second: &TcpListener) -> bool {
+    rokio::select! {
+        biased;
+        connection = first.accept() => match connection { Ok(_) => true, Err(_) => false },
+        _ = second.accept() => false,
+    }
+}
+```
+
+- `rokio::join!(a, b)` polls two futures in declaration order. Each result
+  stays in the task while the other branch finishes. The pair is returned
+  in argument order. Completed frames drop in place.
+- `rokio::try_join!(a, b)` accepts two results with the same error type.
+  The first observed error cancels the other branch and drops cached values.
+- `rokio::select!` accepts two branches with identifiers or `_`. It uses
+  a clock sample to pick the first poll order. `biased;` always starts with
+  the first branch. There is no starvation guarantee. Losing futures drop
+  before the handler runs. A partial I/O operation may already have side effects.
+
+These macros await inline. To compose a future before awaiting it, use
+`future::join(a, b)`, `future::try_join(a, b)` or
+`future::select(a, b, biased)`. Selection returns `future::Either`.
+A combined wait supports up to 16 distinct descriptors and the earliest
+live deadline. Exceeding that limit returns `-28` from the runtime.
+Two-branch syntax, fixed join order and a single driver thread are current
+limits. Guards and refutable patterns are unsupported.
+
 ### Stream I/O
 
 ```rattle
@@ -204,6 +236,8 @@ Use each manifest in place of `crates` with a fresh work directory.
 | --- | --- |
 | [crates](crates) | Scheduler, cancellation, partial writes and drop order. Expect `DFD` |
 | [crates-time](crates-time) | Intervals, nested deadlines and shared acceptors |
+| [crates-join](crates-join) | Inline joins, error propagation, polling order and owned result cleanup |
+| [crates-select](crates-select) | Simultaneous socket waits, deadlines and reuse of canceled acceptors |
 | [crates-io](crates-io) | Partial reads and writes, EOF, flush, shutdown, adapters and copy |
 | [crates-net](crates-net) | Generic I/O, TCP acceptance and refusal |
 | [crates-sockets](crates-sockets) | TCP and UDP readiness, socket options, half-close and datagrams |
@@ -211,7 +245,6 @@ Use each manifest in place of `crates` with a fresh work directory.
 | [crates-echo](crates-echo) | Four-worker loopback example. The first line is its port |
 
 The scoped driver scans the group once per turn and processes one epoll
-event at a time. The bootstrap core allows one wait and one deadline per
-task. It lacks detached tasks, work stealing, dynamic spawning and external
+event at a time. Each task holds its own wait set and earliest deadline. It lacks detached tasks, work stealing, dynamic spawning and external
 wakers. The [separate scheduler model](https://github.com/KiwiPopLLC/rokio/blob/fdb6a1481e2b6b3e3051e00c2c030841aca2ec59/model/src/Lib.antt) covers selected wake and polling
 rules. It does not establish correctness of the executable.

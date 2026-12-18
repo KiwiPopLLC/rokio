@@ -149,6 +149,7 @@ impl<F> Timeout<F> {
 // Narrow an existing wait. Nested deadlines must never extend the inner wait.
 fn limit(wait: &mut Wait, end: u64) {
     match wait {
+        Wait::Many(set) => if end < set.deadline { set.deadline = end; },
         Wait::Dormant => *wait = Wait::Until(end),
         Wait::Until(at) => if end < *at { *at = end; },
         Wait::Io(fd, flags) => *wait = Wait::IoUntil(*fd, *flags, end),

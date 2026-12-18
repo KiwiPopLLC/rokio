@@ -1,0 +1,231 @@
+//! Inline concurrency. Each branch sees a fresh context on every poll.
+use core::{Wait, Interests};
+
+const NEVER: u64 = 18446744073709551615;
+
+fn push(set: &mut Interests, fd: u32, flags: u32) -> bool {
+    let mut i = 0usize;
+    while i < set.len {
+        if set.fds[i] == fd {
+            set.flags[i] = set.flags[i] | flags;
+            return true;
+        }
+        i += 1;
+    }
+    if i == 16 { return false; }
+    set.fds[i] = fd;
+    set.flags[i] = flags;
+    set.len += 1;
+    true
+}
+
+fn add(set: &mut Interests, wait: &Wait) -> bool {
+    match wait {
+        Wait::Io(fd, flags) => return push(set, *fd, *flags),
+        Wait::IoUntil(fd, flags, end) => {
+            if *end < set.deadline { set.deadline = *end; }
+            return push(set, *fd, *flags);
+        }
+        Wait::Until(end) => if *end < set.deadline { set.deadline = *end; },
+        Wait::Many(inside) => {
+            if inside.len == 0 || inside.len > 16 { return false; }
+            if inside.deadline < set.deadline { set.deadline = inside.deadline; }
+            let mut i = 0usize;
+            while i < inside.len {
+                if !push(set, inside.fds[i], inside.flags[i]) { return false; }
+                i += 1;
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
+fn merge(a: &Wait, b: &Wait) -> Wait {
+    if let Wait::Failed(e) = a { return Wait::Failed(*e); }
+    if let Wait::Failed(e) = b { return Wait::Failed(*e); }
+    if let Wait::Runnable = a { return Wait::Runnable; }
+    if let Wait::Runnable = b { return Wait::Runnable; }
+    let mut set = Interests { fds: [0u32; 16], flags: [0u32; 16], len: 0, deadline: NEVER };
+    if !add(&mut set, a) || !add(&mut set, b) { return Wait::Failed(-28); }
+    if set.len == 0 {
+        if set.deadline == NEVER { return Wait::Dormant; }
+        return Wait::Until(set.deadline);
+    }
+    if set.len == 1 {
+        if set.deadline == NEVER { return Wait::Io(set.fds[0], set.flags[0]); }
+        return Wait::IoUntil(set.fds[0], set.flags[0], set.deadline);
+    }
+    Wait::Many(set)
+}
+
+#[derive(Drop)]
+pub enum Either<A, B> { First(A), Second(B) }
+
+#[derive(Drop)]
+pub struct Select<F, G> { pin first: F, pin second: G, reverse: bool }
+
+pub fn select<F: Future + Drop, G: Future + Drop>(first: F, second: G, biased: bool) -> Select<F, G> {
+    let reverse = if biased { false } else {
+        match crate::time::now() { Ok(t) => (t / 100) & 1 == 1, Err(_) => false }
+    };
+    Select { first, second, reverse }
+}
+
+impl<F: Future + Drop, G: Future + Drop> Future for Select<F, G> {
+    type Output = Either<F::Output, G::Output>;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut left = Wait::Dormant;
+        let mut right = Wait::Dormant;
+        if !self.reverse {
+            if let Poll::Ready(v) = self.first.poll(&mut Context(&mut left)) {
+                return Poll::Ready(Either::First(v));
+            }
+        }
+        if let Poll::Ready(v) = self.second.poll(&mut Context(&mut right)) {
+            return Poll::Ready(Either::Second(v));
+        }
+        if self.reverse {
+            if let Poll::Ready(v) = self.first.poll(&mut Context(&mut left)) {
+                return Poll::Ready(Either::First(v));
+            }
+        }
+        *cx.0 = merge(&left, &right);
+        Poll::Pending
+    }
+    fn finish(pin self) {}
+}
+
+// A finished branch drops its pinned frame immediately and keeps only its
+// unpinned output. A completed future must never see another poll.
+#[derive(Drop)]
+enum Branch<F, T> { Running(pin F), Done(Result<T, ()>) }
+
+impl<F: Future + Drop, T: Drop> Branch<F, T> {
+    fn poll(&pin mut self, wait: &mut Wait) -> Poll<F::Output> {
+        if let Branch::Running(ref pin mut f) = *self {
+            return F::poll(f, &mut Context(wait));
+        }
+        Poll::Pending
+    }
+
+    fn done(&self) -> bool { match self { Branch::Done(_) => true, _ => false } }
+
+    fn take(&pin mut self) -> Result<T, ()> {
+        match *self {
+            Branch::Done(ref mut value) => core::mem::replace(value, Err(())),
+            _ => Err(()),
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct Join<F, G, A, B> {
+    pin first: Branch<F, A>,
+    pin second: Branch<G, B>,
+}
+
+pub fn join<F: Future + Drop, G: Future + Drop>(first: F, second: G) -> Join<F, G, F::Output, G::Output> {
+    Join { first: Branch::Running(first), second: Branch::Running(second) }
+}
+
+impl<A: Drop, B: Drop, F: Future<Output = A> + Drop, G: Future<Output = B> + Drop>
+    Future for Join<F, G, A, B> {
+    type Output = (A, B);
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut left = Wait::Dormant;
+        let mut right = Wait::Dormant;
+        if let Poll::Ready(v) = self.first.poll(&mut left) {
+            self.first = Branch::Done(Ok(v));
+            left = Wait::Dormant;
+        }
+        if let Poll::Ready(v) = self.second.poll(&mut right) {
+            self.second = Branch::Done(Ok(v));
+            right = Wait::Dormant;
+        }
+        if self.first.done() && self.second.done() {
+            if let (Ok(a), Ok(b)) = (self.first.take(), self.second.take()) {
+                return Poll::Ready((a, b));
+            }
+        }
+        *cx.0 = merge(&left, &right);
+        Poll::Pending
+    }
+    fn finish(pin self) {}
+}
+
+#[derive(Drop)]
+pub struct TryJoin<F, G, A, B> {
+    pin first: Branch<F, A>,
+    pin second: Branch<G, B>,
+}
+
+pub fn try_join<A: Drop, B: Drop, E, F: Future<Output = Result<A, E>> + Drop,
+                G: Future<Output = Result<B, E>> + Drop>(first: F, second: G) -> TryJoin<F, G, A, B> {
+    TryJoin { first: Branch::Running(first), second: Branch::Running(second) }
+}
+
+impl<A: Drop, B: Drop, E, F: Future<Output = Result<A, E>> + Drop, G: Future<Output = Result<B, E>> + Drop>
+    Future for TryJoin<F, G, A, B> {
+    type Output = Result<(A, B), E>;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut left = Wait::Dormant;
+        let mut right = Wait::Dormant;
+        if let Poll::Ready(out) = self.first.poll(&mut left) {
+            match out {
+                Err(e) => return Poll::Ready(Err(e)),
+                Ok(v) => self.first = Branch::Done(Ok(v)),
+            }
+            left = Wait::Dormant;
+        }
+        if let Poll::Ready(out) = self.second.poll(&mut right) {
+            match out {
+                Err(e) => return Poll::Ready(Err(e)),
+                Ok(v) => self.second = Branch::Done(Ok(v)),
+            }
+            right = Wait::Dormant;
+        }
+        if self.first.done() && self.second.done() {
+            if let (Ok(a), Ok(b)) = (self.first.take(), self.second.take()) {
+                return Poll::Ready(Ok((a, b)));
+            }
+        }
+        *cx.0 = merge(&left, &right);
+        Poll::Pending
+    }
+    fn finish(pin self) {}
+}
+
+#[macro_export]
+macro_rules! join {
+    ($first:expr, $second:expr) => { $crate::future::join($first, $second).await };
+    ($first:expr, $second:expr,) => { $crate::join!($first, $second) };
+}
+
+#[macro_export]
+macro_rules! try_join {
+    ($first:expr, $second:expr) => { $crate::future::try_join($first, $second).await };
+    ($first:expr, $second:expr,) => { $crate::try_join!($first, $second) };
+}
+
+#[macro_export]
+macro_rules! select {
+    (biased; $a:tt = $first:expr => $x:expr, $b:tt = $second:expr => $y:expr,) => {
+        $crate::select!(biased; $a = $first => $x, $b = $second => $y)
+    };
+    ($a:tt = $first:expr => $x:expr, $b:tt = $second:expr => $y:expr,) => {
+        $crate::select!($a = $first => $x, $b = $second => $y)
+    };
+    (biased; $a:tt = $first:expr => $x:expr, $b:tt = $second:expr => $y:expr) => {
+        match $crate::future::select($first, $second, true).await {
+            $crate::future::Either::First($a) => $x,
+            $crate::future::Either::Second($b) => $y,
+        }
+    };
+    ($a:tt = $first:expr => $x:expr, $b:tt = $second:expr => $y:expr) => {
+        match $crate::future::select($first, $second, false).await {
+            $crate::future::Either::First($a) => $x,
+            $crate::future::Either::Second($b) => $y,
+        }
+    };
+}
