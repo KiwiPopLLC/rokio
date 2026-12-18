@@ -1,0 +1,61 @@
+use core::Option::{None, Some};
+use rokio::task::{JoinSet, yield_now};
+use rokio::time::{sleep, timeout};
+
+async fn later(n: u32, ms: u32) -> u32 { sleep(ms).await; n }
+async fn first() -> u32 { 11 }
+
+async fn checks() -> u8 {
+    let mut set = JoinSet::new();
+    if let Some(_) = set.join_next().await { return 1; }
+    let slow = match set.spawn(later(22, 10000)) { Ok(h) => h, Err(_) => return 2 };
+    let fast = match set.spawn(first()) { Ok(h) => h, Err(_) => return 3 };
+    if set.len() != 2 { return 4; }
+    if let Some(_) = set.try_join_next() { return 5; }
+    match set.join_next_with_id().await {
+        Some(Ok((id, 11))) => if id.as_u64() != fast.id().as_u64() { return 6; },
+        _ => return 7,
+    }
+    if !fast.is_finished() || slow.is_finished() { return 8; }
+    if let Ok(_) = timeout(1, set.join_next()).await { return 9; }
+    if set.len() != 1 { return 10; }
+    slow.abort();
+    match set.join_next().await {
+        Some(Err(e)) => if !e.is_cancelled() || e.id().as_u64() != slow.id().as_u64() { return 11; },
+        _ => return 12,
+    }
+    let mut i = 0u32;
+    while i < 16 {
+        if let Err(_) = set.spawn(later(i, 0)) { return 13; }
+        i += 1;
+    }
+    match set.spawn(first()) { Err(-28) => {}, _ => return 14 }
+    if set.len() != set.capacity() { return 15; }
+    yield_now().await;
+    i = 0;
+    while i < 16 {
+        match set.try_join_next() { Some(Ok(n)) => if n != i { return 16; }, _ => return 17 }
+        i += 1;
+    }
+    if !set.is_empty() { return 18; }
+    if let Err(_) = set.spawn(later(1, 10000)) { return 19; }
+    if let Err(_) = set.spawn(later(2, 10000)) { return 20; }
+    yield_now().await;
+    set.shutdown().await;
+    if !set.is_empty() { return 21; }
+    let h = match set.spawn(first()) { Ok(h) => h, Err(_) => return 22 };
+    set.detach_all();
+    yield_now().await;
+    if !h.is_finished() || !set.is_empty() { return 23; }
+    let pending = {
+        let mut temp = JoinSet::new();
+        match temp.spawn(later(0, 10000)) { Ok(h) => h, Err(_) => return 24 }
+    };
+    yield_now().await;
+    if !pending.is_finished() { return 25; }
+    0
+}
+
+fn main() -> u8 {
+    match rokio::block_on(timeout(2000, checks())) { Ok(Ok(n)) => n, _ => 99 }
+}

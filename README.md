@@ -83,6 +83,38 @@ async fn parent() -> Result<u32, JoinError> {
   `-35`. This bootstrap supports one thread per process. There is no
   panic unwinding or cross-thread task submission.
 
+### Joining a group
+
+```rattle
+use core::Option::Some;
+use rokio::task::JoinSet;
+
+async fn square(n: u32) -> u32 { n * n }
+
+async fn total() -> Result<u32, isize> {
+    let mut tasks = JoinSet::new();
+    if let Err(e) = tasks.spawn(square(2)) { return Err(e); }
+    if let Err(e) = tasks.spawn(square(3)) { return Err(e); }
+    let mut sum = 0u32;
+    while let Some(result) = tasks.join_next().await {
+        match result { Ok(n) => sum += n, Err(e) => return Err(e.raw_os_error()) }
+    }
+    Ok(sum)
+}
+```
+
+A `task::JoinSet<T>` owns up to 16 tasks with a common output type, the
+current driver's wait-set limit. Task types may differ. `spawn` returns
+`Result<AbortHandle, isize>`. A full set rejects a new task with `-28`.
+Each queued or completed task counts toward `len()` until it is collected.
+
+`join_next` and `join_next_with_id` deliver completions in driver order.
+Canceling either pending wait leaves the collection intact. Use
+`try_join_next` or `try_join_next_with_id` for a nonblocking check.
+`abort_all` requests cancellation and keeps results available. `shutdown`
+also waits and discards the results. `detach_all` relinquishes ownership.
+Dropping the set requests cancellation of any tasks still in it.
+
 ## Porting Tokio code
 
 Use the same module and method names as [Tokio](https://docs.rs/tokio/latest/tokio/).
@@ -337,6 +369,7 @@ Use each manifest in place of `crates` with a fresh work directory.
 | Manifest | Program |
 | --- | --- |
 | [crates](crates) | Scheduler, cancellation, partial writes and drop order. Expect `DFD` |
+| [crates-join-set](crates-join-set) | Completion order and IDs, capacity, timeout, detach and shutdown |
 | [crates-spawn](crates-spawn) | Nested spawning, detachment, result ownership, abort and shutdown |
 | [crates-time](crates-time) | Intervals, nested deadlines and shared acceptors |
 | [crates-channels](crates-channels) | Bounded queues, closure, cancellation and one-shot ownership |
