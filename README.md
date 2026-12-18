@@ -11,7 +11,7 @@ safety guarantees.
 ## A scoped runtime
 
 ```rust
-use rokio::Runtime;
+use rokio::runtime::Runtime;
 use rokio::task::yield_now;
 use rokio::time::sleep;
 
@@ -49,13 +49,31 @@ fn main() -> u8 {
 - `time::sleep(ms)` uses a monotonic deadline. The driver rounds the time
   left up to milliseconds just before calling `epoll_wait`.
 
-See the [echo server](examples/echo/main.rt) for four concurrent workers
-sharing one listener and the [TCP test](tests/net/main.rt) for a client.
-`TcpListener::bind_loopback` and `TcpStream::connect_loopback` use IPv4
-localhost. Both reads and writes borrow the stream exclusively. Reads return
-a byte count, with zero indicating EOF for a nonempty buffer. The call
-`stream.write_all(&buf, n).await` sends the first `n` bytes and handles partial
-writes. Cancellation can leave a prefix already sent.
+## Porting Tokio code
+
+Use the same module and method names as [Tokio](https://docs.rs/tokio/latest/tokio/).
+The [TCP test](tests/net/main.rt) uses these paths together.
+
+| Import from Rokio | Operations | Current Rattle behavior |
+| --- | --- | --- |
+| `runtime::Runtime` | `new`, `spawn`, `block_on` | Scoped groups with a single driver thread |
+| `task::yield_now` | `yield_now().await` | Yield for one turn |
+| `time::sleep` | `sleep(ms).await` | A `u32` count of milliseconds |
+| `net::TcpListener` | `bind(port).await`, `local_addr()`, `accept().await` | IPv4 loopback only. Accept returns the stream alone |
+| `net::TcpStream` | `connect(port).await`, `local_addr()` | A `u16` port selects the loopback endpoint |
+| `io::AsyncReadExt` | `read(&mut buf).await` | Borrow a fixed array. Zero bytes means EOF for a nonempty buffer |
+| `io::AsyncWriteExt` | `write_all(&buf, len).await` | Send a checked prefix. Cancellation can leave some bytes sent |
+
+Pass zero to `TcpListener::bind` to request an available port. The resulting
+`local_addr()` gives a `SocketAddr` with `ip()` and `port()`. See the
+[echo server](examples/echo/main.rt) for four workers sharing a listener.
+The original `bind_loopback` (synchronous), `connect_loopback` and `local_port`
+remain available, as do the root `Runtime` and `block_on` shortcuts.
+
+Implement `io::AsyncRead::poll_read` or `io::AsyncWrite::poll_write` to get
+the extension methods on other types. Both borrow the stream exclusively.
+The [short writer test](tests/smoke/main.rt) demonstrates a writer that
+accepts one byte each turn.
 
 ## Build and test
 

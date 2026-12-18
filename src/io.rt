@@ -1,0 +1,80 @@
+//! Async byte I/O on borrowed arrays. The driver supports one wait per task.
+//! A pending poll must either register its wait or request another turn.
+
+pub trait AsyncRead {
+    /// Read up to N bytes. Zero indicates EOF for a nonempty buffer.
+    fn poll_read<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; N])
+        -> Poll<Result<usize, isize>>;
+}
+
+pub trait AsyncWrite {
+    /// Write up to len bytes starting at offset. The range must fit in buf.
+    fn poll_write<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &[u8; N],
+                                  offset: usize, len: usize) -> Poll<Result<usize, isize>>;
+}
+
+pub trait AsyncReadExt: AsyncRead {
+    fn read<'a, const N: usize>(&'a mut self, buf: &'a mut [u8; N]) -> Read<'a, Self, N> {
+        Read { reader: self, buf }
+    }
+}
+
+impl<R: AsyncRead> AsyncReadExt for R {}
+
+pub trait AsyncWriteExt: AsyncWrite {
+    /// Send the first len bytes. Cancellation can leave a prefix already sent.
+    fn write_all<'a, const N: usize>(&'a mut self, buf: &'a [u8; N], len: usize)
+        -> WriteAll<'a, Self, N> {
+        WriteAll { writer: self, buf, len, sent: 0 }
+    }
+}
+
+impl<W: AsyncWrite> AsyncWriteExt for W {}
+
+#[derive(Drop)]
+pub struct Read<'a, R, const N: usize> {
+    reader: &'a mut R,
+    buf: &'a mut [u8; N],
+}
+
+impl<'a, R: AsyncRead, const N: usize> Future for Read<'a, R, N> {
+    type Output = Result<usize, isize>;
+
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Result<usize, isize>> {
+        self.reader.poll_read(cx, &mut *self.buf)
+    }
+
+    fn finish(pin self) {}
+}
+
+#[derive(Drop)]
+pub struct WriteAll<'a, W, const N: usize> {
+    writer: &'a mut W,
+    buf: &'a [u8; N],
+    len: usize,
+    sent: usize,
+}
+
+impl<'a, W: AsyncWrite, const N: usize> Future for WriteAll<'a, W, N> {
+    type Output = Result<(), isize>;
+
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        if self.len > N { return Poll::Ready(Err(-22)); }
+        if self.sent == self.len { return Poll::Ready(Ok(())); }
+        let left = self.len - self.sent;
+        match self.writer.poll_write(cx, self.buf, self.sent, left) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(code)) => return Poll::Ready(Err(code)),
+            Poll::Ready(Ok(n)) => {
+                if n == 0 { return Poll::Ready(Err(-32)); }
+                if n > left { return Poll::Ready(Err(-22)); }
+                self.sent += n;
+            }
+        }
+        if self.sent == self.len { return Poll::Ready(Ok(())); }
+        cx.wake_by_ref();
+        Poll::Pending
+    }
+
+    fn finish(pin self) {}
+}
