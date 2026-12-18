@@ -1,0 +1,5 @@
+core bootstrap/core/lib.rt
+os bootstrap/os/lib.rt core
+rokio src/lib.rt core os
+echo examples/echo/main.rt core os rokio
+app tests/echo/main.rt core os rokio echo

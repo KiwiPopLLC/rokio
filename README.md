@@ -59,12 +59,16 @@ The [TCP test](tests/net/main.rt) uses these paths together.
 | `runtime::Runtime` | `new`, `spawn`, `block_on` | Scoped groups with a single driver thread |
 | `task::yield_now` | `yield_now().await` | Yield for one turn |
 | `time::sleep` | `sleep(ms).await` | A `Duration` or a `u32` count of milliseconds |
-| `net::TcpListener` | `bind(port).await`, `local_addr()`, `accept().await` | IPv4 loopback only. Accept returns the stream alone |
+| `net::TcpListener` | `bind(port).await`, `local_addr()`, `accept().await` | Numeric IPv4. Accept returns the stream alone |
 | `net::TcpStream` | `connect(port).await`, `local_addr()` | A `u16` port selects the loopback endpoint |
+| `net::TcpSocket` | `new_v4`, `bind`, `listen`, `connect` | Configure options before connecting or listening |
+| `net::UdpSocket` | `bind`, `connect`, `recv_from`, `send_to`, `recv`, `send`, `peek` | Each operation handles one datagram |
 | `io::AsyncReadExt` | `read(&mut buf).await` | Borrow a fixed array. Zero bytes means EOF for a nonempty buffer |
 | `io::AsyncWriteExt` | `write_all(&buf, len).await` | Send a checked prefix. Cancellation can leave some bytes sent |
 
-Pass zero to `TcpListener::bind` to request an available port. The resulting
+Pass a `u16` for IPv4 loopback or use `SocketAddr::new([127u8, 0, 0, 1], port)`
+for a numeric IPv4 address. All examples and tests stay on loopback. There
+is no DNS resolution or IPv6 support. Pass zero to `TcpListener::bind` to request an available port. The resulting
 `local_addr()` gives a `SocketAddr` with `ip()` and `port()`. See the
 [echo server](examples/echo/main.rt) for four workers sharing a listener.
 The original `bind_loopback` (synchronous), `connect_loopback` and `local_port`
@@ -74,6 +78,20 @@ Implement `io::AsyncRead::poll_read` or `io::AsyncWrite::poll_write` to get
 the extension methods on other types. Both borrow the stream exclusively.
 The [short writer test](tests/smoke/main.rt) demonstrates a writer that
 accepts one byte each turn.
+
+### Sockets
+
+`TcpStream` and `UdpSocket` expose `peer_addr`, `readable`, `writable`
+and `peek`. Readiness is a hint. The next operation can still return
+`-EAGAIN`. Try `try_read` or `try_write` on TCP and `try_recv_from`,
+`try_send_to`, `try_recv` or `try_send` on UDP to avoid waiting. A TCP
+`shutdown().await` closes the write direction only.
+
+Datagrams use explicit byte counts. Zero bytes is a valid UDP message.
+A short receive buffer discards the excess unless the call peeks.
+Use `peek_from` to inspect the sender before consuming a message.
+See the [socket tests](tests/sockets/main.rt) for examples of changing
+TTL, TCP_NODELAY, reuse and buffer settings before or after binding.
 
 ## Clocks and deadlines
 
@@ -113,57 +131,58 @@ cancellation and stream reuse.
 
 ## Build and test
 
-Use Linux, Bash, GNU utilities, Python 3.10+, Git, Rustup and a C build
-toolchain. The build uses AnTT from the pinned Rattle checkout. On ARM Linux
-install `qemu-x86_64-static` or `qemu-x86_64` to run the guests. Keep checkout
-paths free of whitespace.
+All executable source, including the tests, is Rattle. The [crates](crates)
+file lists crate roots and their dependencies in the format read by the
+[pinned Rattle Stage 0 compiler](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/reference/stage0).
 
-From the Rokio checkout, with space for a sibling Rattle checkout, run
+### Compiler setup
 
-```bash
-git clone https://github.com/anthropics/rattle.git ../rattle
-git -C ../rattle checkout --detach 3237c1496bb7566637d2bacf51c67d8c984d4e56
-rustup toolchain install nightly-2026-08-15 --profile minimal
-(cd ../rattle/antt && cargo +nightly-2026-08-15 build --locked --release -p antt \
-    --config profile.release.lto=false --config profile.release.codegen-units=16)
+The pinned compiler only exposes a subset of the Linux syscall table. In
+a separate compiler checkout, extend the system call name list in
+`rattle/reference/src/Encoding/Lang.antt` (the list that contains `getdents64`)
+with the additional names declared in [bootstrap/os/lib.rt](bootstrap/os/lib.rt).
+Each name is the quoted value of a `system_call` attribute. Keep the existing
+entries, including `read`, `write` and `close`. The required additions are
 
-for target in model smoke net time echo; do
-    python3 tools/build.py --rattle ../rattle "$target" || exit 1
-done
-python3 tests/run.py
-```
+`epoll_create1`, `epoll_ctl_add`, `epoll_ctl_del`,
+`epoll_wait`, `clock_gettime`, `socket`,
+`bind`, `listen`, `getsockname`,
+`accept4_no_address`, `sendto`, `connect`,
+`getsockopt_error`, `poll`, `shutdown`,
+`getpeername`, `recvfrom`, `recvfrom_no_address`,
+`getsockopt_nodelay`, `setsockopt_nodelay`, `getsockopt_reuseaddr`,
+`setsockopt_reuseaddr`, `getsockopt_broadcast`, `setsockopt_broadcast`,
+`getsockopt_keepalive`, `setsockopt_keepalive`, `getsockopt_ip_ttl`,
+`setsockopt_ip_ttl`, `getsockopt_rcvbuf`, `setsockopt_rcvbuf`,
+`getsockopt_sndbuf`, `setsockopt_sndbuf`.
 
-The test runner checks completion and cancellation order, duplicate wakes,
-timers, successful and refused connections, concurrent clients, backpressure,
-half-close, reset and descriptor reuse. The tests use ephemeral loopback ports.
-The echo server prints its chosen port on the first line. To run it manually,
-start `build/echo` on x86-64 or `qemu-x86_64-static -cpu max build/echo` on ARM,
-then use `nc 127.0.0.1 PORT` in another terminal.
+Build AnTT for that revision. Set `ANTT` to its absolute executable path
+and `X86_MODEL` to the checkout’s `x86-model` directory. Use paths without
+spaces and a fresh `WORK` directory for each build. Point `SKIPPED` and
+`UNCOMPILED` at an empty file so unsupported items fail the build.
 
-To compile your own application, put the entry point in its own directory
-and use `python3 tools/build.py --rattle ../rattle path/to/main.rt`. The
-result is `build/app`. Stage 0 scans sibling `.rt` files as modules.
+From the repository root, invoke the compiler as
+`stage0.sh --unproved crates ./test-app`. Check that the compiler reports
+`skipped`, `uncompiled` and `stubs` are empty. Run `./test-app` on x86-64
+Linux or `qemu-x86_64 -cpu max ./test-app` on ARM Linux. A zero exit
+status means the tests passed. Stage 0 does not verify source contracts
+or borrowing. Use trusted local fixtures only.
 
-Add independent libraries in dependency order using `--crate name=path/to/lib.rt` or `--crate name,earlier_dependency=path/to/lib.rt`. The application sees all listed crates. Use `--out build/app` to choose the output path.
+### Test programs
 
-## What is checked
+Use each manifest in place of `crates` with a fresh work directory.
 
-The [AnTT model](model/src/Lib.antt) proves that a completed task receives
-zero more polls for any sequence of turns, that an I/O deadline wakes on its
-matching descriptor or elapsed time, and that timer and timeout bounds hold.
-The model is checked separately. There is no machine-checked connection
-between those theorems and the executable.
+| Manifest | Program |
+| --- | --- |
+| [crates](crates) | Scheduler, cancellation, partial writes and drop order. Expect `DFD` |
+| [crates-time](crates-time) | Intervals, nested deadlines and shared acceptors |
+| [crates-net](crates-net) | Generic I/O, TCP acceptance and refusal |
+| [crates-sockets](crates-sockets) | TCP and UDP readiness, socket options, half-close and datagrams |
+| [crates-echo-test](crates-echo-test) | The real echo workers, an idle client, backpressure and 100 reconnects |
+| [crates-echo](crates-echo) | Four-worker loopback example. The first line is its port |
 
-The [build tool](tools/build.py) uses Rattle's [Stage 0 reference compiler](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/reference/stage0).
-In a temporary copy it exposes existing Linux syscall names to the reference
-front end. The upstream checkout stays untouched. Every application gets
-a fresh build directory, and skipped items, stubs and uncompiled bodies
-fail the build. Stage 0 requires `--unproved`. It does not check borrows
-or establish the contracts in the Rattle source.
-
-The [bootstrap core](bootstrap/core/lib.rt) supplies a minimal future ABI
-and one wait request per task, optionally paired with a deadline. This limits interoperability with standard
-library futures. The driver scans the group once per turn, processes one
-epoll event at a time and has no detached tasks, work stealing, external
-wakers or dynamic spawning. [rokio-postgres](https://github.com/KiwiPopLLC/rokio-postgres)
-is a separate client project.
+The scoped driver scans the group once per turn and processes one epoll
+event at a time. The bootstrap core allows one wait and one deadline per
+task. It lacks detached tasks, work stealing, dynamic spawning and external
+wakers. The [separate scheduler model](https://github.com/KiwiPopLLC/rokio/blob/fdb6a1481e2b6b3e3051e00c2c030841aca2ec59/model/src/Lib.antt) covers selected wake and polling
+rules. It does not establish correctness of the executable.

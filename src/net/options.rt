@@ -1,0 +1,62 @@
+//! All options here are four-byte Linux integers. The OS wrappers retain
+//! the individual names and level/option pairs required by Stage 0.
+use super::{unit, TcpSocket, TcpStream, TcpListener, UdpSocket};
+
+macro_rules! socket_option {
+    ($ty:ident, $get:ident, $set:ident, $read:ident, $write:ident, $level:expr, $key:expr) => {
+        impl $ty {
+            pub fn $get(&self) -> Result<u32, isize> {
+                let mut value = 0u32;
+                let mut len = 4u32;
+                // The kernel writes at most len bytes into this local integer.
+                let rc = unsafe {
+                    os::$read(self.socket.fd, $level, $key, &raw mut value as *mut u8, &raw mut len as *mut u8)
+                };
+                if rc < 0 { return Err(rc); }
+                if len != 4 { return Err(-22); }
+                Ok(value)
+            }
+
+            pub fn $set(&self, value: u32) -> Result<(), isize> {
+                if value > 2147483647 { return Err(-22); }
+                // Copy the complete integer before the call returns.
+                unit(unsafe { os::$write(self.socket.fd, $level, $key, &raw const value as *const u8, 4) })
+            }
+        }
+    };
+}
+
+macro_rules! socket_flag {
+    ($ty:ident, $get:ident, $set:ident, $read:ident, $write:ident, $level:expr, $key:expr) => {
+        impl $ty {
+            pub fn $get(&self) -> Result<bool, isize> {
+                let mut value = 0u32;
+                let mut len = 4u32;
+                // The kernel writes a bounded integer to a live local variable.
+                let rc = unsafe {
+                    os::$read(self.socket.fd, $level, $key, &raw mut value as *mut u8, &raw mut len as *mut u8)
+                };
+                if rc < 0 { return Err(rc); }
+                if len != 4 { return Err(-22); }
+                Ok(value != 0)
+            }
+
+            pub fn $set(&self, enabled: bool) -> Result<(), isize> {
+                let value = if enabled { 1u32 } else { 0u32 };
+                // Linux takes a pointer to an integer for boolean options.
+                unit(unsafe { os::$write(self.socket.fd, $level, $key, &raw const value as *const u8, 4) })
+            }
+        }
+    };
+}
+
+socket_flag!(TcpSocket, reuseaddr, set_reuseaddr, getsockopt_reuseaddr, setsockopt_reuseaddr, 1, 2);
+socket_flag!(TcpSocket, keepalive, set_keepalive, getsockopt_keepalive, setsockopt_keepalive, 1, 9);
+socket_flag!(TcpSocket, nodelay, set_nodelay, getsockopt_nodelay, setsockopt_nodelay, 6, 1);
+socket_flag!(TcpStream, nodelay, set_nodelay, getsockopt_nodelay, setsockopt_nodelay, 6, 1);
+socket_flag!(UdpSocket, broadcast, set_broadcast, getsockopt_broadcast, setsockopt_broadcast, 1, 6);
+socket_option!(TcpListener, ttl, set_ttl, getsockopt_ip_ttl, setsockopt_ip_ttl, 0, 2);
+socket_option!(TcpStream, ttl, set_ttl, getsockopt_ip_ttl, setsockopt_ip_ttl, 0, 2);
+socket_option!(UdpSocket, ttl, set_ttl, getsockopt_ip_ttl, setsockopt_ip_ttl, 0, 2);
+socket_option!(TcpSocket, recv_buffer_size, set_recv_buffer_size, getsockopt_rcvbuf, setsockopt_rcvbuf, 1, 8);
+socket_option!(TcpSocket, send_buffer_size, set_send_buffer_size, getsockopt_sndbuf, setsockopt_sndbuf, 1, 7);
