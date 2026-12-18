@@ -1,0 +1,86 @@
+use rokio::io::{AsyncRead, AsyncWrite, AsyncReadExt, AsyncWriteExt, copy, empty, repeat, sink};
+
+#[derive(Drop)]
+struct ShortReader { next: u8, pause: bool }
+impl AsyncRead for ShortReader {
+    fn poll_read<const N: usize>(&mut self, cx: &mut Context<'_>, bytes: &mut [u8; N])
+        -> Poll<Result<usize, isize>> {
+        if self.pause { self.pause = false; cx.wake_by_ref(); return Poll::Pending; }
+        if self.next == 8 || N == 0 { return Poll::Ready(Ok(0)); }
+        self.pause = true;
+        bytes[0] = self.next;
+        self.next += 1;
+        Poll::Ready(Ok(1))
+    }
+}
+
+#[derive(Drop)]
+struct Writer { n: usize, flushed: bool, closed: bool, block: bool, zero: bool }
+impl AsyncWrite for Writer {
+    fn poll_write<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &[u8; N],
+                                  offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+        if self.closed { return Poll::Ready(Err(-32)); }
+        if self.zero { return Poll::Ready(Ok(0)); }
+        if self.block { self.block = false; cx.wake_by_ref(); return Poll::Pending; }
+        if offset >= N || len == 0 || len > N - offset { return Poll::Ready(Err(-22)); }
+        if buf[offset] != 42 { return Poll::Ready(Err(-5)); }
+        self.block = true;
+        self.flushed = false;
+        self.n += 1;
+        Poll::Ready(Ok(1))
+    }
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        if self.block { self.block = false; cx.wake_by_ref(); return Poll::Pending; }
+        self.flushed = true;
+        Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        match self.poll_flush(cx) {
+            Poll::Ready(Ok(())) => { self.closed = true; Poll::Ready(Ok(())) }
+            other => other,
+        }
+    }
+}
+
+async fn exercise() -> u8 {
+    let mut reader = ShortReader { next: 0, pause: true };
+    let mut bytes = [255u8; 5];
+    match reader.read_exact(&mut bytes).await { Ok(5) => {}, _ => return 1 }
+    if bytes[0] != 0 || bytes[1] != 1 || bytes[4] != 4 || reader.next != 5 { return 2; }
+    match reader.read_exact(&mut bytes).await { Err(-61) => {}, _ => return 3 }
+    if bytes[0] != 5 || bytes[2] != 7 || bytes[3] != 3 { return 4; }
+    let mut zero = [0u8; 0];
+    let mut joined = repeat(10).take(2).chain(repeat(20).take(3));
+    match joined.read(&mut zero).await { Ok(0) => {}, _ => return 5 }
+    match joined.read_exact(&mut bytes).await { Ok(5) => {}, _ => return 6 }
+    if bytes[0] != 10 || bytes[1] != 10 || bytes[2] != 20 || bytes[4] != 20 { return 7; }
+    let (first, mut second) = joined.into_inner();
+    if first.limit() != 0 || second.limit() != 0 { return 8; }
+    second.set_limit(1);
+    match second.read(&mut bytes).await { Ok(1) => {}, _ => return 9 }
+    if bytes[0] != 20 || bytes[1] != 10 { return 10; }
+    let mut writer = Writer { n: 0, flushed: false, closed: false, block: true, zero: false };
+    let sample = [42u8; 3];
+    match writer.write(&sample, 4).await { Err(-22) => {}, _ => return 11 }
+    match writer.write(&sample, 3).await { Ok(1) => {}, _ => return 12 }
+    if let Err(_) = writer.flush().await { return 13; }
+    if !writer.flushed { return 14; }
+    let mut source = empty().chain(repeat(42).take(67));
+    match copy(&mut source, &mut writer).await { Ok(67) => {}, _ => return 15 }
+    if writer.n != 68 || !writer.flushed { return 16; }
+    writer.zero = true;
+    match writer.write_all(&sample, 1).await { Err(-32) => {}, _ => return 17 }
+    writer.zero = false;
+    if let Err(_) = writer.write_all(&sample, 3).await { return 18; }
+    if let Err(_) = writer.shutdown().await { return 19; }
+    if !writer.closed || !writer.flushed || writer.n != 71 { return 20; }
+    match writer.write(&sample, 2).await { Err(-32) => {}, _ => return 21 }
+    let mut discard = sink();
+    let mut large = repeat(1).take(16513);
+    match copy(&mut large, &mut discard).await { Ok(16513) => {}, _ => return 22 }
+    0
+}
+
+fn main() -> u8 {
+    match rokio::block_on(exercise()) { Ok(code) => code, Err(_) => 99 }
+}

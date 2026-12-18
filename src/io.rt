@@ -1,27 +1,75 @@
 //! Async byte I/O on borrowed arrays. The driver supports one wait per task.
 //! A pending poll must either register its wait or request another turn.
 
+mod ext;
+pub use ext::{ReadExact, Write, Flush, Shutdown, copy};
+mod util;
+pub use util::{empty, sink, repeat, Empty, Sink, Repeat, Take, Chain};
+
 pub trait AsyncRead {
     /// Read up to N bytes. Zero indicates EOF for a nonempty buffer.
     fn poll_read<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; N])
         -> Poll<Result<usize, isize>>;
+
+    /// Poll a bounded range without consuming bytes past it. Existing readers
+    /// work through a one-byte fallback for subranges. Bulk readers can override.
+    fn poll_read_range<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; N],
+                                       offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+        if offset > N || len > N - offset { return Poll::Ready(Err(-22)); }
+        if len == 0 { return Poll::Ready(Ok(0)); }
+        if offset == 0 && len == N { return self.poll_read(cx, buf); }
+        let mut byte = [0u8; 1];
+        match self.poll_read(cx, &mut byte) {
+            Poll::Ready(Ok(1)) => { buf[offset] = byte[0]; Poll::Ready(Ok(1)) }
+            Poll::Ready(Ok(0)) => Poll::Ready(Ok(0)),
+            Poll::Ready(Ok(_)) => Poll::Ready(Err(-22)),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
 }
 
 pub trait AsyncWrite {
     /// Write up to len bytes starting at offset. The range must fit in buf.
     fn poll_write<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &[u8; N],
                                   offset: usize, len: usize) -> Poll<Result<usize, isize>>;
+
+    fn poll_flush(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        Poll::Ready(Ok(()))
+    }
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        self.poll_flush(cx)
+    }
 }
 
 pub trait AsyncReadExt: AsyncRead {
     fn read<'a, const N: usize>(&'a mut self, buf: &'a mut [u8; N]) -> Read<'a, Self, N> {
         Read { reader: self, buf }
     }
+
+    /// Fill the whole array. A canceled or failed read can leave a partial prefix.
+    fn read_exact<'a, const N: usize>(&'a mut self, buf: &'a mut [u8; N]) -> ReadExact<'a, Self, N> {
+        ReadExact { reader: self, buf, filled: 0 }
+    }
+
+    fn take(self, limit: u64) -> Take<Self> { Take { inner: self, left: limit } }
+
+    fn chain<R: AsyncRead>(self, next: R) -> Chain<Self, R> {
+        Chain { first: self, second: next, done: false }
+    }
 }
 
 impl<R: AsyncRead> AsyncReadExt for R {}
 
 pub trait AsyncWriteExt: AsyncWrite {
+    fn write<'a, const N: usize>(&'a mut self, buf: &'a [u8; N], len: usize) -> Write<'a, Self, N> {
+        Write { writer: self, buf, len }
+    }
+
+    fn flush(&mut self) -> Flush<'_, Self> { Flush { writer: self } }
+
+    fn shutdown(&mut self) -> Shutdown<'_, Self> { Shutdown { writer: self } }
+
     /// Send the first len bytes. Cancellation can leave a prefix already sent.
     fn write_all<'a, const N: usize>(&'a mut self, buf: &'a [u8; N], len: usize)
         -> WriteAll<'a, Self, N> {

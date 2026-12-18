@@ -10,7 +10,7 @@ safety guarantees.
 
 ## A scoped runtime
 
-```rust
+```rattle
 use rokio::runtime::Runtime;
 use rokio::task::yield_now;
 use rokio::time::sleep;
@@ -63,8 +63,8 @@ The [TCP test](tests/net/main.rt) uses these paths together.
 | `net::TcpStream` | `connect(port).await`, `local_addr()` | A `u16` port selects the loopback endpoint |
 | `net::TcpSocket` | `new_v4`, `bind`, `listen`, `connect` | Configure options before connecting or listening |
 | `net::UdpSocket` | `bind`, `connect`, `recv_from`, `send_to`, `recv`, `send`, `peek` | Each operation handles one datagram |
-| `io::AsyncReadExt` | `read(&mut buf).await` | Borrow a fixed array. Zero bytes means EOF for a nonempty buffer |
-| `io::AsyncWriteExt` | `write_all(&buf, len).await` | Send a checked prefix. Cancellation can leave some bytes sent |
+| `io::AsyncReadExt` | `read`, `read_exact`, `take`, `chain` | Borrow a fixed array or compose owned readers |
+| `io::AsyncWriteExt` | `write`, `write_all`, `flush`, `shutdown` | Use an explicit length for the borrowed array prefix |
 
 Pass a `u16` for IPv4 loopback or use `SocketAddr::new([127u8, 0, 0, 1], port)`
 for a numeric IPv4 address. All examples and tests stay on loopback. There
@@ -78,6 +78,34 @@ Implement `io::AsyncRead::poll_read` or `io::AsyncWrite::poll_write` to get
 the extension methods on other types. Both borrow the stream exclusively.
 The [short writer test](tests/smoke/main.rt) demonstrates a writer that
 accepts one byte each turn.
+
+### Stream I/O
+
+```rattle
+use rokio::io::{AsyncReadExt, copy, repeat, sink};
+
+async fn example() -> Result<u64, isize> {
+    let mut source = repeat(42).take(16384);
+    let mut destination = sink();
+    copy(&mut source, &mut destination).await
+}
+```
+
+`read` returns zero at EOF for a nonempty buffer. `read_exact` fills the
+array, returns the size on success and reports early EOF as `-61`
+(ENODATA). The destination may already contain a prefix on cancellation
+or error. `take(limit)` stops at the byte limit without consuming the next
+byte. `chain(next)` advances to the next reader on EOF. A custom reader
+can implement `poll_read_range` for bulk reads into part of an array. Its
+default falls back to a single byte for subranges.
+
+`write` permits a short write. `write_all` retries until the checked
+prefix has been sent and reports a stalled zero-byte write as `-32`.
+Cancellation can leave a prefix sent. Unbuffered writers default to a
+no-op flush and shutdown delegates to flush. TCP shutdown sends a FIN
+on the write half. `io::copy` uses an 8 KiB buffer, yields between chunks,
+and flushes at EOF. Canceling a copy can lose buffered bytes. `io::empty`,
+`repeat` and `sink` supply in-memory sources and a discard writer.
 
 ### Sockets
 
@@ -95,7 +123,7 @@ TTL, TCP_NODELAY, reuse and buffer settings before or after binding.
 
 ## Clocks and deadlines
 
-```rust
+```rattle
 use rokio::time::{Duration, timeout};
 use rokio::net::TcpStream;
 
@@ -176,6 +204,7 @@ Use each manifest in place of `crates` with a fresh work directory.
 | --- | --- |
 | [crates](crates) | Scheduler, cancellation, partial writes and drop order. Expect `DFD` |
 | [crates-time](crates-time) | Intervals, nested deadlines and shared acceptors |
+| [crates-io](crates-io) | Partial reads and writes, EOF, flush, shutdown, adapters and copy |
 | [crates-net](crates-net) | Generic I/O, TCP acceptance and refusal |
 | [crates-sockets](crates-sockets) | TCP and UDP readiness, socket options, half-close and datagrams |
 | [crates-echo-test](crates-echo-test) | The real echo workers, an idle client, backpressure and 100 reconnects |
