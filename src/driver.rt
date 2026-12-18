@@ -34,9 +34,7 @@ impl Turn {
                 // The I/O operation may be dropped by the timer. Remove its
                 // old interest before polling code that can reuse this socket.
                 // A second expired acceptor may already have removed it.
-                let ret = unsafe { os::epoll_ctl_del(self.ep, 2, *fd) };
-                if ret < 0 && ret != -2 { self.error = ret; }
-                self.rearm = true;
+                self.unregister(wait);
                 true
             }
             Wait::Many(set) => {
@@ -49,18 +47,34 @@ impl Turn {
                 if !ready { return false; }
                 // All these interests belonged to the previous poll. Either
                 // branch could be canceled or close a socket on this turn.
-                i = 0;
-                while i < set.len {
-                    let n = unsafe { os::epoll_ctl_del(self.ep, 2, set.fds[i]) };
-                    if n < 0 && n != -2 { self.error = n; }
-                    i += 1;
-                }
-                self.rearm = true;
+                self.unregister(wait);
                 true
             }
             Wait::Until(end) => self.now >= *end,
             Wait::Dormant => false,
             Wait::Failed(_) => false,
+        }
+    }
+
+    fn remove_fd(&mut self, fd: u32) {
+        // A sibling may have consumed the same registration this turn.
+        let n = unsafe { os::epoll_ctl_del(self.ep, 2, fd) };
+        if n < 0 && n != -2 && self.error == 0 { self.error = n; }
+        self.rearm = true;
+    }
+
+    pub fn unregister(&mut self, wait: &Wait) {
+        match wait {
+            Wait::Io(fd, _) => self.remove_fd(*fd),
+            Wait::IoUntil(fd, _, _) => self.remove_fd(*fd),
+            Wait::Many(set) => {
+                let mut i = 0usize;
+                while i < set.len && i < 16 {
+                    self.remove_fd(set.fds[i]);
+                    i += 1;
+                }
+            }
+            _ => {}
         }
     }
 

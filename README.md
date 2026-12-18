@@ -34,8 +34,8 @@ fn main() -> u8 {
 ```
 
 - `spawn` consumes the builder and adds a future to a typed group. The group
-  can borrow stack data because it never outlives its scope. All tasks are
-  chosen before the runtime starts.
+  can borrow stack data because it never outlives its scope. Choose this group before
+  the runtime starts. Use `rokio::spawn` for tasks created while running.
 - `run()` waits for the whole group. `block_on(root)` returns the root's
   output and cancels unfinished siblings. Use `rokio::block_on(future)`
   for just one future. Runtime errors are negative Linux error numbers.
@@ -49,6 +49,40 @@ fn main() -> u8 {
 - `time::sleep(ms)` uses a monotonic deadline. The driver rounds the time
   left up to milliseconds just before calling `epoll_wait`.
 
+## Spawning from a running task
+
+```rattle
+use rokio::task::{JoinError, JoinHandle};
+
+async fn child() -> u32 {
+    rokio::task::yield_now().await;
+    42
+}
+
+async fn parent() -> Result<u32, JoinError> {
+    let handle: JoinHandle<u32> = rokio::spawn(child());
+    handle.await
+}
+```
+
+- `rokio::spawn` and `rokio::task::spawn` enqueue a future without polling
+  it inline. Different future and output types share the same queue. Both
+  must be `'static` and implement `Drop`. Use owned values in these tasks.
+- Dropping a handle detaches the task. Awaiting `&mut handle` lets a caller
+  race a join against a timeout and retain the handle. `abort()` requests
+  cancellation at the next scheduling opportunity. An `abort_handle()`
+  can request cancellation independently. Both handles expose `id()` and
+  `is_finished()`. A finished task keeps its result even after an abort.
+- `run()` also drains detached tasks and their children. `block_on` drops
+  pending tasks when the root completes. A handle that survives shutdown
+  can still deliver a completed result or report `JoinError::is_cancelled()`.
+- Each dynamic task uses a page-rounded mapping for its pinned frame and
+  one event descriptor. The last handle can outlive the frame and retains
+  this mapping. Join errors expose `raw_os_error()` for setup failures,
+  including `-6` outside the running driver. Nested runtime entry returns
+  `-35`. This bootstrap supports one thread per process. There is no
+  panic unwinding or cross-thread task submission.
+
 ## Porting Tokio code
 
 Use the same module and method names as [Tokio](https://docs.rs/tokio/latest/tokio/).
@@ -57,6 +91,7 @@ The [TCP test](tests/net/main.rt) uses these paths together.
 | Import from Rokio | Operations | Current Rattle behavior |
 | --- | --- | --- |
 | `runtime::Runtime` | `new`, `spawn`, `block_on` | Scoped groups with a single driver thread |
+| `task::spawn` | `spawn(future)`, `JoinHandle`, `AbortHandle`, `JoinError` | Runtime-owned tasks on the current thread |
 | `task::yield_now` | `yield_now().await` | Yield for one turn |
 | `time::sleep` | `sleep(ms).await` | A `Duration` or a `u32` count of milliseconds |
 | `net::TcpListener` | `bind(port).await`, `local_addr()`, `accept().await` | Numeric IPv4. Accept returns the stream alone |
@@ -302,6 +337,7 @@ Use each manifest in place of `crates` with a fresh work directory.
 | Manifest | Program |
 | --- | --- |
 | [crates](crates) | Scheduler, cancellation, partial writes and drop order. Expect `DFD` |
+| [crates-spawn](crates-spawn) | Nested spawning, detachment, result ownership, abort and shutdown |
 | [crates-time](crates-time) | Intervals, nested deadlines and shared acceptors |
 | [crates-channels](crates-channels) | Bounded queues, closure, cancellation and one-shot ownership |
 | [crates-sync](crates-sync) | Semaphore queues and scoped lock guards |
@@ -313,7 +349,7 @@ Use each manifest in place of `crates` with a fresh work directory.
 | [crates-echo-test](crates-echo-test) | The real echo workers, an idle client, backpressure and 100 reconnects |
 | [crates-echo](crates-echo) | Four-worker loopback example. The first line is its port |
 
-The scoped driver scans the group once per turn and processes one epoll
-event at a time. Each task holds its own wait set and earliest deadline. It lacks detached tasks, work stealing, dynamic spawning and external
-wakers. The [separate scheduler model](https://github.com/KiwiPopLLC/rokio/blob/fdb6a1481e2b6b3e3051e00c2c030841aca2ec59/model/src/Lib.antt) covers selected wake and polling
+The driver scans the group and dynamic queue once per turn and processes one epoll
+event at a time. Each task holds its own wait set and earliest deadline. It lacks work stealing
+and external wakers. The [separate scheduler model](https://github.com/KiwiPopLLC/rokio/blob/fdb6a1481e2b6b3e3051e00c2c030841aca2ec59/model/src/Lib.antt) covers selected wake and polling
 rules. It does not establish correctness of the executable.
