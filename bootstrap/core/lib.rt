@@ -10,12 +10,21 @@ pub enum Poll<T> { Pending, Ready(T) }
 #[derive(Drop)]
 pub enum Result<T, E> { Ok(T), Err(E) }
 
-// One outstanding wait per scoped task. No pointers into a task survive poll.
+// A compound wait owns descriptor numbers. No task pointers survive poll.
+#[derive(Drop)]
+pub struct Interests {
+    pub fds: [u32; 16],
+    pub flags: [u32; 16],
+    pub len: usize,
+    pub deadline: u64,
+}
+
 #[derive(Drop)]
 pub enum Wait {
     Runnable,
     Io(u32, u32),
     IoUntil(u32, u32, u64),
+    Many(Interests),
     Until(u64),
     Dormant,
     Failed(isize),
@@ -76,4 +85,23 @@ pub struct RefStr<'a> {
 impl<'a> RefStr<'a> {
     pub fn len(self) -> usize { self.bytes.len }
     pub fn as_bytes(self) -> &'a [u8] { self.bytes }
+}
+
+pub mod mem {
+    #[intrinsic = "load"]
+    unsafe fn load<T>(source: *const T) -> T;
+    #[intrinsic = "store"]
+    unsafe fn store<T>(target: *mut T, value: T);
+
+    pub fn replace<T>(place: &mut T, value: T) -> T
+        ensures { result ≡ place.old }
+        ensures { place.new ≡ value }
+    {
+        // The exclusive borrow covers both accesses. Move the old value
+        // out once, then initialize the slot before returning to the caller.
+        let p = &raw mut *place;
+        let old = unsafe { load(p as *const T) };
+        unsafe { store(p, value); }
+        old
+    }
 }

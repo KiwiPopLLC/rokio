@@ -1,0 +1,76 @@
+use rokio::time::{sleep, timeout};
+use rokio::task::yield_now;
+async fn later(v: u8) -> u8 { sleep(v as u32).await; v }
+async fn early() -> u32 { yield_now().await; 234 }
+async fn fallible(v: u8) -> Result<u8, u8> {
+    yield_now().await;
+    if v == 0 { return Err(7); }
+    Ok(v)
+}
+
+struct Pending<'a> { polls: &'a mut u8, drops: &'a mut u8 }
+impl<'a> Drop for Pending<'a> { fn drop(&mut self) { *self.drops += 1; } }
+impl<'a> Future for Pending<'a> {
+    type Output = Result<u8, u8>;
+    fn poll(&pin mut self, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+        *self.polls += 1;
+        Poll::Pending
+    }
+    fn finish(pin self) {}
+}
+
+struct Mark<'a> { dropped: &'a mut u8 }
+impl<'a> Drop for Mark<'a> { fn drop(&mut self) { *self.dropped += 1; } }
+
+async fn owned(dropped: &mut u8) -> Result<Mark<'_>, u8> {
+    Ok(Mark { dropped })
+}
+
+async fn exercise() -> u8 {
+    let (a, b) = rokio::join!(later(3), early(),);
+    if a != 3 || b != 234 { return 1; }
+    let choice = rokio::select! { v = later(1) => v, _ = sleep(1000) => 9u8 };
+    if choice != 1 { return 2; }
+    let choice = rokio::select! { biased; _ = sleep(0) => 1u8, _ = sleep(0) => 2u8, };
+    if choice != 1 { return 3; }
+    match rokio::try_join!(fallible(3), fallible(4)) { Ok((3, 4)) => {}, _ => return 4 }
+    match rokio::try_join!(fallible(0), fallible(4)) { Err(7) => {}, _ => return 5 }
+    let mut drops = 0u8;
+    let mut polls = 0u8;
+    let stalled = Pending { drops: &mut drops, polls: &mut polls };
+    let won = rokio::select! { biased; _ = stalled => false, _ = later(1) => true };
+    if !won || drops != 1 || polls < 1 { return 6; }
+    let stalled = Pending { drops: &mut drops, polls: &mut polls };
+    match rokio::try_join!(stalled, fallible(0)) { Err(7) => {}, _ => return 7 }
+    if drops != 2 { return 8; }
+    // Cached owned results drop once on error and once after successful extraction.
+    match rokio::try_join!(owned(&mut drops), fallible(0)) { Err(7) => {}, _ => return 9 }
+    if drops != 3 { return 10; }
+    {
+        let (mark, n) = rokio::join!(owned(&mut drops), later(1));
+        if n != 1 { return 11; }
+        match mark { Ok(m) => if *m.dropped != 3 { return 12; }, Err(_) => return 13 }
+    }
+    if drops != 4 { return 14; }
+    0
+}
+#[derive(Drop)]
+struct Invalid {}
+impl Future for Invalid {
+    type Output = u8;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<u8> {
+        *cx.0 = core::Wait::Many(core::Interests {
+            fds: [0u32; 16], flags: [1u32; 16], len: 17, deadline: 0,
+        });
+        Poll::Pending
+    }
+    fn finish(pin self) {}
+}
+
+fn main() -> u8 {
+    match rokio::block_on(Invalid {}) { Err(-22) => {}, _ => return 97 }
+    match rokio::block_on(rokio::future::join(Invalid {}, later(5))) {
+        Err(-28) => {}, _ => return 98,
+    }
+    match rokio::block_on(timeout(2000, exercise())) { Ok(Ok(v)) => v, _ => 99 }
+}

@@ -1,0 +1,56 @@
+use rokio::net::{TcpStream, TcpListener};
+use rokio::time::{sleep, timeout};
+use rokio::runtime::Runtime;
+
+async fn send(port: u16, value: u8) -> Result<(), isize> {
+    let mut socket = match TcpStream::connect(port).await { Ok(s) => s, Err(e) => return Err(e) };
+    socket.write_all(&[value], 1).await
+}
+
+async fn producer(first: u16, second: u16) {
+    // Trigger the second descriptor. The first accept must remain usable.
+    sleep(45).await;
+    if let Err(_) = send(second, 20).await { return; }
+    sleep(8).await;
+    if let Err(_) = send(first, 10).await { return; }
+    sleep(10).await;
+    if let Err(_) = send(first, 30).await { return; }
+    sleep(8).await;
+    if let Err(_) = send(second, 40).await { return; }
+}
+
+async fn accept(listener: &TcpListener) -> Result<u8, isize> {
+    let mut socket = match listener.accept().await { Ok(s) => s, Err(e) => return Err(e) };
+    let mut buf = [0u8; 1];
+    match socket.read(&mut buf).await { Ok(1) => Ok(buf[0]), Ok(_) => Err(-61), Err(e) => Err(e) }
+}
+
+async fn exercise(first: &TcpListener, second: &TcpListener) -> u8 {
+    // Expiring a whole multi-descriptor wait must unregister both interests.
+    let pending = rokio::future::join(accept(first), accept(second));
+    if let Ok(_) = timeout(1, pending).await { return 1; }
+    let race = rokio::future::select(accept(first), accept(second), false);
+    let expired = rokio::select! { _ = race => false, _ = sleep(1) => true };
+    if !expired { return 2; }
+    let value = rokio::select! {
+        biased;
+        _ = accept(first) => Err(-1),
+        v = accept(second) => v
+    };
+    match value { Ok(20) => {}, _ => return 3 }
+    match accept(first).await { Ok(10) => {}, _ => return 4 }
+    match rokio::try_join!(accept(first), accept(second)) {
+        Ok((30, 40)) => {}, _ => return 5,
+    }
+    0
+}
+
+fn main() -> u8 {
+    let a = match TcpListener::bind_loopback(0) { Ok(l) => l, Err(_) => return 6 };
+    let b = match TcpListener::bind_loopback(0) { Ok(l) => l, Err(_) => return 7 };
+    let first = match a.local_port() { Ok(p) => p, Err(_) => return 8 };
+    let second = match b.local_port() { Ok(p) => p, Err(_) => return 9 };
+    match Runtime::new().spawn(producer(first, second)).block_on(timeout(2000, exercise(&a, &b))) {
+        Ok(Ok(v)) => v, _ => 10,
+    }
+}

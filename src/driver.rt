@@ -39,6 +39,25 @@ impl Turn {
                 self.rearm = true;
                 true
             }
+            Wait::Many(set) => {
+                let mut ready = self.now >= set.deadline;
+                let mut i = 0usize;
+                while i < set.len {
+                    if self.event == set.fds[i] as isize { ready = true; }
+                    i += 1;
+                }
+                if !ready { return false; }
+                // All these interests belonged to the previous poll. Either
+                // branch could be canceled or close a socket on this turn.
+                i = 0;
+                while i < set.len {
+                    let n = unsafe { os::epoll_ctl_del(self.ep, 2, set.fds[i]) };
+                    if n < 0 && n != -2 { self.error = n; }
+                    i += 1;
+                }
+                self.rearm = true;
+                true
+            }
             Wait::Until(end) => self.now >= *end,
             Wait::Dormant => false,
             Wait::Failed(_) => false,
@@ -47,6 +66,14 @@ impl Turn {
 
     pub fn register(&mut self, wait: &Wait) {
         match wait {
+            Wait::Many(set) => {
+                if set.len == 0 || set.len > 16 { self.error = -22; return; }
+                let mut i = 0usize;
+                while i < set.len {
+                    self.register_fd(set.fds[i], set.flags[i]);
+                    i += 1;
+                }
+            }
             Wait::Io(fd, flags) => self.register_fd(*fd, *flags),
             Wait::IoUntil(fd, flags, _) => self.register_fd(*fd, *flags),
             _ => {}
@@ -70,6 +97,10 @@ impl Turn {
             Wait::IoUntil(_, _, end) => {
                 self.listening = true;
                 if *end < self.deadline { self.deadline = *end; }
+            }
+            Wait::Many(set) => {
+                self.listening = true;
+                if set.deadline < self.deadline { self.deadline = set.deadline; }
             }
             Wait::Failed(code) => self.error = *code,
             _ => {}
