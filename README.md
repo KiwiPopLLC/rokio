@@ -213,7 +213,7 @@ head, permit accounting, mutual exclusion across yields and writer order.
 
 ### Channels
 
-Use caller-owned storage for both channel families. A channel borrows
+Use caller-owned storage for all four channel families. A channel borrows
 the storage exclusively until all endpoints are dropped. Storage can
 then be reused. Constructors return `Result` because each channel needs
 nonblocking event descriptors. See the [multi-producer](tests/channels/main.rt)
@@ -244,6 +244,57 @@ async fn deliver() -> bool {
   synchronously. Await the receiver directly, or use `try_recv`. The
   sender can await `closed()` or call `is_closed()`. Closing the receiver
   preserves a previously sent message. Dropping it releases unread data.
+
+### Watch and broadcast
+
+```rattle
+use rokio::sync::watch;
+
+async fn update() -> bool {
+    let mut storage = watch::Storage::<u32>::new();
+    let (tx, mut rx) = match watch::channel(&mut storage, 0u32) {
+        Ok(pair) => pair, Err(_) => return false,
+    };
+    if let Err(_) = tx.send(42) { return false; }
+    if let Err(_) = rx.changed().await { return false; }
+    *rx.borrow() == 42
+}
+```
+
+- [Watch](tests/channels/watch.rt) keeps the latest value. Each receiver
+  starts with the current version marked seen. Cloning a receiver copies
+  its seen state. `borrow()` gives an owned `Ref<T>` snapshot and leaves
+  the flag alone. `borrow_and_update()` clears it. Use `mark_changed`,
+  `mark_unchanged`, `has_changed`, `changed().await` or
+  `wait_for(predicate).await` to control delivery. On sender closure
+  `has_changed` returns an error immediately. `changed` can still observe
+  one final unread update.
+- `send` returns the unsent value when no receiver exists. `send_replace`
+  updates regardless and returns the previous value. `send_modify` always
+  notifies. `send_if_modified` stores the result and wakes receivers only
+  if the callback returns true. Callbacks are synchronous function
+  pointers and operate on copies.
+- [Broadcast](tests/channels/broadcast.rt) uses
+  `broadcast::Storage::<T, N>::new()` and
+  `broadcast::channel(&mut storage)`. `send` reports the receiver count.
+  Each receiver reads in order with `recv().await` or `try_recv()`.
+  Use `blocking_recv` outside the runtime. A late `subscribe` or
+  `resubscribe` starts at the next send. The ring holds exactly N values.
+  If a receiver falls behind, the next read reports `Lagged(skipped)`
+  and positions it at the oldest retained value. Its `len()` includes
+  skipped values until then. The sender's `len()` counts retained values
+  owed to any reader. The unread count saturates at the maximum `usize`.
+- Broadcast senders support `downgrade` and `WeakSender::upgrade`.
+  Weak handles keep the storage borrowed. Once all strong handles are
+  gone, upgrade returns `None` and readers may drain the ring.
+- Both modules accept `Copy + Drop` payloads. `Sender::new` starts
+  without receivers. Use `subscribe` on a sender to add one. A sender
+  can await `closed()` and later accept new subscriptions. Each channel
+  owns one closure eventfd and one eventfd per receiver. Up to 16
+  receivers may coexist. Creating a receiver returns a signed OS error
+  on failure, including `-28` at the limit. Zero ring capacity returns
+  `-22`. Canceling a pending `changed` or `recv` leaves the next update
+  available.
 
 ### Stream I/O
 
@@ -380,7 +431,7 @@ Use each manifest in place of `crates` with a fresh work directory.
 | [crates-inputs](crates-inputs) | Loader block bounds. Also run with `ROKIO_CHECK=one=two` and arguments `"two words" "" end` |
 | [crates-spawn](crates-spawn) | Nested spawning, detachment, result ownership, abort and shutdown |
 | [crates-time](crates-time) | Intervals, nested deadlines and shared acceptors |
-| [crates-channels](crates-channels) | Bounded queues, closure, cancellation and one-shot ownership |
+| [crates-channels](crates-channels) | Bounded queues, one-shot ownership, watch updates, broadcast lag and closure |
 | [crates-sync](crates-sync) | Semaphore queues and scoped lock guards |
 | [crates-join](crates-join) | Inline joins, error propagation, polling order and owned result cleanup |
 | [crates-select](crates-select) | Simultaneous socket waits, deadlines and reuse of canceled acceptors |

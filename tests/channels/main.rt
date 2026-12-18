@@ -1,3 +1,5 @@
+mod broadcast;
+mod watch;
 mod oneshot;
 use rokio::sync::mpsc::{channel, Sender, Receiver, Storage};
 use rokio::sync::mpsc::error::{SendError, TrySendError, TryRecvError, RecvError};
@@ -62,6 +64,10 @@ async fn drain() -> u8 {
 }
 
 fn main() -> u8 {
+    let code = broadcast::run();
+    if code != 0 { return code; }
+    let code = watch::run();
+    if code != 0 { return code; }
     let code = oneshot::run();
     if code != 0 { return code; }
     let mut storage = Storage::<u32, 3>::new();
