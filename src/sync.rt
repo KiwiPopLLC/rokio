@@ -1,0 +1,45 @@
+//! Single-thread synchronization. Events park on the same driver as sockets.
+use core::Wait;
+
+struct Signal { fd: u32 }
+
+impl Signal {
+    fn new() -> Result<Self, isize> {
+        // EFD_CLOEXEC | EFD_NONBLOCK. A nonzero counter is readable.
+        let fd = unsafe { os::eventfd2(0, 526336) };
+        if fd < 0 { return Err(fd); }
+        Ok(Signal { fd: fd as u32 })
+    }
+
+    fn set(&self, ready: bool) -> Result<(), isize> {
+        loop {
+            let mut counter = 1u64;
+            // eventfd transfers one native u64. The stack word stays live
+            // for the synchronous syscall. The nonblocking read clears it.
+            let result = if ready {
+                unsafe { os::write(self.fd, &raw const counter as *const u8, 8) }
+            } else {
+                unsafe { os::read(self.fd, &raw mut counter as *mut u8, 8) }
+            };
+            if result == -4 { continue; }
+            if result == 8 || result == -11 { return Ok(()); }
+            if result < 0 { return Err(result); }
+            return Err(-5);
+        }
+    }
+
+    fn wait(&self, cx: &mut Context<'_>) { *cx.0 = Wait::Io(self.fd, 1); }
+}
+
+impl Drop for Signal {
+    fn drop(&mut self) {
+        // Only this owner closes the descriptor. Borrowed waits end first.
+        unsafe { os::close(self.fd); }
+    }
+}
+
+mod semaphore;
+pub use semaphore::{Semaphore, SemaphorePermit, Acquire, AcquireError, TryAcquireError};
+
+mod lock;
+pub use lock::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};

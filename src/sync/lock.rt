@@ -1,0 +1,109 @@
+//! Guards own permits and borrow their lock. A queued writer waits for
+//! all permits, so newly arriving readers cannot take its place.
+use core::ops::{Deref, DerefMut};
+use core::UnsafeCell;
+use super::{Semaphore, SemaphorePermit, AcquireError, TryAcquireError};
+
+#[derive(Drop)]
+pub struct Mutex<T> { data: UnsafeCell<T>, permits: Semaphore }
+
+impl<T> Mutex<T> {
+    pub fn new(value: T) -> Result<Self, isize> {
+        let permits = match Semaphore::new(1) { Ok(s) => s, Err(e) => return Err(e) };
+        Ok(Mutex { data: UnsafeCell::new(value), permits })
+    }
+
+    pub fn get_mut(&mut self) -> &mut T { self.data.get_mut() }
+    pub fn into_inner(self) -> T { self.data.into_inner() }
+
+    pub fn try_lock(&self) -> Result<MutexGuard<'_, T>, TryAcquireError> {
+        match self.permits.try_acquire() {
+            Ok(permit) => Ok(MutexGuard { data: &self.data, permit }),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub async fn lock(&self) -> Result<MutexGuard<'_, T>, AcquireError> {
+        match self.permits.acquire().await {
+            Ok(permit) => Ok(MutexGuard { data: &self.data, permit }),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct MutexGuard<'a, T> { data: &'a UnsafeCell<T>, permit: SemaphorePermit<'a> }
+
+impl<'a, T> Deref for MutexGuard<'a, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        // The private guard owns every permit for this lock.
+        unsafe { &*self.data.get() }
+    }
+}
+
+impl<'a, T> DerefMut for MutexGuard<'a, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        // An exclusive guard borrow lasts at least as long as the result.
+        unsafe { &mut *self.data.get() }
+    }
+}
+
+#[derive(Drop)]
+pub struct RwLock<T> { data: UnsafeCell<T>, permits: Semaphore, max: usize }
+
+impl<T> RwLock<T> {
+    pub fn new(value: T) -> Result<Self, isize> {
+        RwLock::with_max_readers(value, Semaphore::MAX_PERMITS)
+    }
+
+    pub fn with_max_readers(value: T, max: usize) -> Result<Self, isize> {
+        if max == 0 { return Err(-22); }
+        let permits = match Semaphore::new(max) { Ok(s) => s, Err(e) => return Err(e) };
+        Ok(RwLock { data: UnsafeCell::new(value), permits, max })
+    }
+
+    pub fn get_mut(&mut self) -> &mut T { self.data.get_mut() }
+    pub fn into_inner(self) -> T { self.data.into_inner() }
+
+    pub fn try_read(&self) -> Result<RwLockReadGuard<'_, T>, TryAcquireError> {
+        match self.permits.try_acquire() {
+            Ok(permit) => Ok(RwLockReadGuard { data: &self.data, permit }),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub async fn read(&self) -> Result<RwLockReadGuard<'_, T>, AcquireError> {
+        match self.permits.acquire().await {
+            Ok(permit) => Ok(RwLockReadGuard { data: &self.data, permit }),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn try_write(&self) -> Result<RwLockWriteGuard<'_, T>, TryAcquireError> {
+        match self.permits.try_acquire_many(self.max) {
+            Ok(permit) => Ok(MutexGuard { data: &self.data, permit }),
+            Err(e) => Err(e),
+        }
+    }
+
+    pub async fn write(&self) -> Result<RwLockWriteGuard<'_, T>, AcquireError> {
+        match self.permits.acquire_many(self.max).await {
+            Ok(permit) => Ok(MutexGuard { data: &self.data, permit }),
+            Err(e) => Err(e),
+        }
+    }
+}
+
+pub type RwLockWriteGuard<'a, T> = MutexGuard<'a, T>;
+
+#[derive(Drop)]
+pub struct RwLockReadGuard<'a, T> { data: &'a UnsafeCell<T>, permit: SemaphorePermit<'a> }
+
+impl<'a, T> Deref for RwLockReadGuard<'a, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        // This permit excludes all writers for the lifetime of the borrow.
+        unsafe { &*self.data.get() }
+    }
+}
