@@ -31,3 +31,41 @@ pub unsafe fn send(fd: u32, data: *const u8, len: usize, flags: u32, dest: *cons
 pub unsafe fn connect(fd: u32, addr: *const u8, len: u32) -> isize;
 #[system_call = "getsockopt_error"]
 pub unsafe fn getsockopt_error(fd: u32, level: u32, name: u32, error: *mut u8, len: *mut u8) -> isize;
+#[system_call = "poll"]
+pub unsafe fn poll(fds: *mut u8, count: u32, timeout: u32) -> isize;
+#[system_call = "shutdown"]
+pub unsafe fn shutdown(fd: u32, how: u32) -> isize;
+#[system_call = "getpeername"]
+pub unsafe fn getpeername(fd: u32, addr: *mut u8, len: *mut u8) -> isize;
+#[system_call = "recvfrom"]
+pub unsafe fn recvfrom(fd: u32, buf: *mut u8, n: usize, flags: u32, addr: *mut u8, len: *mut u8) -> isize;
+#[system_call = "recvfrom_no_address"]
+pub unsafe fn recvfrom_no_address(fd: u32, buf: *mut u8, n: usize, flags: u32, addr: usize) -> isize;
+#[system_call = "getsockopt_nodelay"]
+pub unsafe fn getsockopt_nodelay(fd: u32, level: u32, key: u32, value: *mut u8, len: *mut u8) -> isize;
+#[system_call = "setsockopt_nodelay"]
+pub unsafe fn setsockopt_nodelay(fd: u32, level: u32, key: u32, value: *const u8, len: u32) -> isize;
+#[system_call = "getsockopt_reuseaddr"]
+pub unsafe fn getsockopt_reuseaddr(fd: u32, level: u32, key: u32, value: *mut u8, len: *mut u8) -> isize;
+#[system_call = "setsockopt_reuseaddr"]
+pub unsafe fn setsockopt_reuseaddr(fd: u32, level: u32, key: u32, value: *const u8, len: u32) -> isize;
+#[system_call = "getsockopt_broadcast"]
+pub unsafe fn getsockopt_broadcast(fd: u32, level: u32, key: u32, value: *mut u8, len: *mut u8) -> isize;
+#[system_call = "setsockopt_broadcast"]
+pub unsafe fn setsockopt_broadcast(fd: u32, level: u32, key: u32, value: *const u8, len: u32) -> isize;
+#[system_call = "getsockopt_keepalive"]
+pub unsafe fn getsockopt_keepalive(fd: u32, level: u32, key: u32, value: *mut u8, len: *mut u8) -> isize;
+#[system_call = "setsockopt_keepalive"]
+pub unsafe fn setsockopt_keepalive(fd: u32, level: u32, key: u32, value: *const u8, len: u32) -> isize;
+#[system_call = "getsockopt_ip_ttl"]
+pub unsafe fn getsockopt_ip_ttl(fd: u32, level: u32, key: u32, value: *mut u8, len: *mut u8) -> isize;
+#[system_call = "setsockopt_ip_ttl"]
+pub unsafe fn setsockopt_ip_ttl(fd: u32, level: u32, key: u32, value: *const u8, len: u32) -> isize;
+#[system_call = "getsockopt_rcvbuf"]
+pub unsafe fn getsockopt_rcvbuf(fd: u32, level: u32, key: u32, value: *mut u8, len: *mut u8) -> isize;
+#[system_call = "setsockopt_rcvbuf"]
+pub unsafe fn setsockopt_rcvbuf(fd: u32, level: u32, key: u32, value: *const u8, len: u32) -> isize;
+#[system_call = "getsockopt_sndbuf"]
+pub unsafe fn getsockopt_sndbuf(fd: u32, level: u32, key: u32, value: *mut u8, len: *mut u8) -> isize;
+#[system_call = "setsockopt_sndbuf"]
+pub unsafe fn setsockopt_sndbuf(fd: u32, level: u32, key: u32, value: *const u8, len: u32) -> isize;

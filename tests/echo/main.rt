@@ -1,0 +1,71 @@
+//! Serve the actual echo example and drive it entirely from Rattle.
+use rokio::net::{TcpListener, TcpSocket, TcpStream};
+use rokio::runtime::Runtime;
+use rokio::time::timeout;
+use rokio::task::yield_now;
+
+async fn check(port: u16) -> u8 {
+    // Keep an acceptor waiting on input throughout the other exchanges.
+    let idle = match TcpStream::connect(port).await { Ok(s) => s, Err(_) => return 1 };
+    let sock = match TcpSocket::new_v4() { Ok(s) => s, Err(_) => return 2 };
+    if let Err(_) = sock.set_recv_buffer_size(4096) { return 3; }
+    if let Err(_) = sock.set_send_buffer_size(4096) { return 4; }
+    let mut slow = match sock.connect(port).await { Ok(s) => s, Err(_) => return 5 };
+    let mut data = [0u8; 8192];
+    let mut i = 0usize;
+    while i < 8192 { data[i] = (i % 256) as u8; i += 1; }
+    let mut sent = 0usize;
+    while sent < 16777216 {
+        match slow.try_write(&data, 8192) {
+            Ok(n) => { if n == 0 { return 6; } sent += n; }
+            Err(-11) => break,
+            Err(_) => return 7,
+        }
+    }
+    if sent == 0 || sent >= 16777216 { return 8; }
+    yield_now().await;
+    let mut round = 0usize;
+    while round < 100 {
+        let mut peer = match TcpStream::connect(port).await { Ok(s) => s, Err(_) => return 9 };
+        if let Err(_) = peer.write_all(&data, 8192).await { return 10; }
+        if let Err(_) = peer.shutdown().await { return 11; }
+        let mut buf = [0u8; 1536];
+        let mut received = 0usize;
+        loop {
+            let n = match peer.read(&mut buf).await { Ok(count) => count, Err(_) => return 12 };
+            if n == 0 { break; }
+            if n > 8192 - received { return 13; }
+            i = 0;
+            while i < n {
+                if buf[i] != data[received + i] { return 14; }
+                i += 1;
+            }
+            received += n;
+        }
+        if received != 8192 { return 15; }
+        round += 1;
+    }
+    if let Err(_) = slow.shutdown().await { return 16; }
+    let mut read = 0usize;
+    loop {
+        let n = match slow.read(&mut data).await { Ok(n) => n, Err(_) => return 17 };
+        if n == 0 { break; }
+        read += n;
+    }
+    if read != sent { return 18; }
+    if let Err(_) = idle.peer_addr() { return 19; }
+    0
+}
+
+fn main() -> u8 {
+    let listener = match TcpListener::bind_loopback(0) { Ok(l) => l, Err(_) => return 20 };
+    let port = match listener.local_addr() { Ok(a) => a.port(), Err(_) => return 21 };
+    match Runtime::new()
+        .spawn(echo::worker(&listener))
+        .spawn(echo::worker(&listener))
+        .spawn(echo::worker(&listener))
+        .spawn(echo::worker(&listener))
+        .block_on(timeout(12000, check(port))) {
+        Ok(Ok(n)) => n, Ok(Err(_)) => 22, Err(_) => 23,
+    }
+}

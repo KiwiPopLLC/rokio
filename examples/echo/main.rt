@@ -16,7 +16,7 @@ async fn echo(mut stream: TcpStream) {
     }
 }
 
-async fn worker(listener: &TcpListener) {
+pub async fn worker(listener: &TcpListener) {
     loop {
         match listener.accept().await {
             Ok(stream) => echo(stream).await,

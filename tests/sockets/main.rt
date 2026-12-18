@@ -1,0 +1,73 @@
+use rokio::net::{SocketAddr, TcpSocket, TcpStream, UdpSocket};
+use rokio::runtime::Runtime;
+use rokio::time::timeout;
+
+async fn udp() -> u8 {
+    let mut a = match UdpSocket::bind(0).await { Ok(s) => s, Err(_) => return 1 };
+    let mut b = match UdpSocket::bind(SocketAddr::new([127u8, 0, 0, 1], 0)).await {
+        Ok(s) => s, Err(_) => return 2,
+    };
+    let local = match a.local_addr() { Ok(a) => a, Err(_) => return 3 };
+    let dest = match b.local_addr() { Ok(a) => a, Err(_) => return 4 };
+    if let Err(_) = a.set_ttl(37) { return 5; }
+    match a.ttl() { Ok(37) => {}, _ => return 6 }
+    if let Err(_) = a.set_broadcast(false) { return 7; }
+    match a.broadcast() { Ok(false) => {}, _ => return 8 }
+    let mut buf = [0u8; 8];
+    match a.try_recv(&mut buf) { Err(-11) => {}, _ => return 9 }
+    if let Ok(_) = timeout(5, a.recv_from(&mut buf)).await { return 10; }
+    if let Ok(_) = a.try_send_to(b"ab", 3, dest) { return 11; }
+    match a.send_to(b"ab", 2, dest).await { Ok(2) => {}, _ => return 12 }
+    if let Err(_) = b.readable().await { return 13; }
+    match b.peek_from(&mut buf).await {
+        Ok((2, from)) => if from.port() != local.port() || buf[1] != b'b' { return 14; },
+        _ => return 15,
+    }
+    match b.try_recv_from(&mut buf) { Ok((2, _)) => {}, _ => return 16 }
+    if let Err(_) = a.connect(dest).await { return 17; }
+    if let Err(_) = b.connect(local).await { return 18; }
+    match a.peer_addr() { Ok(p) => if p.port() != dest.port() { return 19; }, Err(_) => return 20 }
+    if let Err(_) = a.writable().await { return 21; }
+    match a.send(b"ping", 4).await { Ok(4) => {}, _ => return 22 }
+    let mut small = [0u8; 1];
+    match b.peek(&mut small).await { Ok(1) => if small[0] != b'p' { return 23; }, _ => return 24 }
+    match b.recv(&mut buf).await { Ok(4) => if buf[3] != b'g' { return 25; }, _ => return 26 }
+    match b.try_send(b"", 0) { Ok(0) => {}, _ => return 27 }
+    match a.recv(&mut buf).await { Ok(0) => 0, _ => 28 }
+}
+
+async fn tcp() -> u8 {
+    let socket = match TcpSocket::new_v4() { Ok(s) => s, Err(_) => return 31 };
+    if let Err(_) = socket.set_reuseaddr(true) { return 32; }
+    if let Err(_) = socket.set_keepalive(true) { return 33; }
+    if let Err(_) = socket.set_recv_buffer_size(8192) { return 34; }
+    if let Err(_) = socket.set_send_buffer_size(8192) { return 35; }
+    match socket.reuseaddr() { Ok(true) => {}, _ => return 36 }
+    match socket.keepalive() { Ok(true) => {}, _ => return 37 }
+    match socket.recv_buffer_size() { Ok(n) => if n < 8192 { return 38; }, _ => return 39 }
+    if let Err(_) = socket.bind(0) { return 40; }
+    let listener = match socket.listen(4) { Ok(s) => s, Err(_) => return 41 };
+    let addr = match listener.local_addr() { Ok(a) => a, Err(_) => return 42 };
+    let mut a = match TcpStream::connect(addr).await { Ok(s) => s, Err(_) => return 43 };
+    let mut b = match listener.accept().await { Ok(s) => s, Err(_) => return 44 };
+    match a.peer_addr() { Ok(p) => if p.port() != addr.port() { return 45; }, Err(_) => return 46 }
+    if let Err(_) = a.set_nodelay(true) { return 47; }
+    match a.nodelay() { Ok(true) => {}, _ => return 48 }
+    if let Err(_) = a.writable().await { return 49; }
+    if let Ok(_) = timeout(3, b.readable()).await { return 50; }
+    match a.try_write(b"x", 1) { Ok(1) => {}, _ => return 51 }
+    let mut buf = [0u8; 8];
+    match b.peek(&mut buf).await { Ok(1) => if buf[0] != b'x' { return 52; }, _ => return 53 }
+    match b.try_read(&mut buf) { Ok(1) => {}, _ => return 54 }
+    if let Err(_) = a.shutdown().await { return 55; }
+    match b.read(&mut buf).await { Ok(0) => 0, _ => 56 }
+}
+
+fn main() -> u8 {
+    match Runtime::new().block_on(timeout(1000, udp())) {
+        Ok(Ok(0)) => {}, Ok(Ok(n)) => return n, _ => return 60,
+    }
+    match Runtime::new().block_on(timeout(1000, tcp())) {
+        Ok(Ok(n)) => n, _ => 61,
+    }
+}

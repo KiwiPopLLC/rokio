@@ -1,0 +1,125 @@
+//! Nonblocking IPv4 datagrams. A successful send is one datagram, including
+//! empty payloads. Short receive buffers discard the remainder of a datagram.
+use super::{SocketAddr, Socket, ToSocketAddrs, Readiness, unit, size,
+            READABLE, WRITABLE, MSG_PEEK, MSG_NOSIGNAL};
+
+#[derive(Drop)]
+pub struct UdpSocket { pub(crate) socket: Socket }
+
+impl UdpSocket {
+    pub async fn bind<A: ToSocketAddrs + Drop>(address: A) -> Result<UdpSocket, isize> {
+        let socket = match Socket::new(2) { Ok(s) => s, Err(e) => return Err(e) };
+        if let Err(e) = socket.bind(address.to_socket_addrs()) { return Err(e); }
+        Ok(UdpSocket { socket })
+    }
+
+    pub fn local_addr(&self) -> Result<SocketAddr, isize> { self.socket.address(false) }
+    pub fn peer_addr(&self) -> Result<SocketAddr, isize> { self.socket.address(true) }
+
+    pub async fn connect<A: ToSocketAddrs + Drop>(&mut self, address: A) -> Result<(), isize> {
+        let addr = address.to_socket_addrs().native();
+        // IPv4 sockaddr_in lives through this datagram peer selection.
+        unit(unsafe { os::connect(self.socket.fd, &raw const addr as *const u8, 16) })
+    }
+
+    pub async fn readable(&mut self) -> Result<(), isize> {
+        Readiness { fd: self.socket.fd, flags: READABLE }.await
+    }
+
+    pub async fn writable(&mut self) -> Result<(), isize> {
+        Readiness { fd: self.socket.fd, flags: WRITABLE }.await
+    }
+
+    pub fn try_send<const N: usize>(&self, data: &[u8; N], len: usize) -> Result<usize, isize> {
+        self.socket.send(data, len)
+    }
+
+    pub fn try_send_to<const N: usize, A: ToSocketAddrs>(&self, data: &[u8; N], len: usize, address: A)
+        -> Result<usize, isize> {
+        if len > N { return Err(-22); }
+        let addr = address.to_socket_addrs().native();
+        // The payload prefix and 16-byte destination are borrowed until return.
+        size(unsafe { os::send(self.socket.fd, &raw const *data as *const u8,
+                                len, MSG_NOSIGNAL, &raw const addr as *const u8, 16) })
+    }
+
+    pub async fn send<const N: usize>(&mut self, data: &[u8; N], len: usize) -> Result<usize, isize> {
+        loop {
+            match self.try_send(data, len) {
+                Err(-11) => if let Err(e) = self.writable().await { return Err(e); },
+                Err(-4) => crate::task::yield_now().await,
+                result => return result,
+            }
+        }
+    }
+
+    pub async fn send_to<const N: usize, A: ToSocketAddrs + Drop>(
+        &mut self, data: &[u8; N], len: usize, address: A,
+    ) -> Result<usize, isize> {
+        let dest = address.to_socket_addrs();
+        loop {
+            match self.try_send_to(data, len, dest) {
+                Err(-11) => if let Err(e) = self.writable().await { return Err(e); },
+                Err(-4) => crate::task::yield_now().await,
+                result => return result,
+            }
+        }
+    }
+
+    fn receive<const N: usize>(&self, buf: &mut [u8; N], flags: u32)
+        -> Result<(usize, SocketAddr), isize> {
+        let mut addr = [0u8; 128];
+        let mut len = 128u32;
+        // N writable payload bytes plus a separate sized sockaddr_storage.
+        let n = unsafe { os::recvfrom(self.socket.fd, &raw mut *buf as *mut u8, N, flags,
+                                       &raw mut addr as *mut u8, &raw mut len as *mut u8) };
+        if n < 0 { return Err(n); }
+        match SocketAddr::from_native(&addr, len) {
+            Ok(a) => Ok((n as usize, a)),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn receive_from<const N: usize>(&mut self, buf: &mut [u8; N], flags: u32)
+        -> Result<(usize, SocketAddr), isize> {
+        loop {
+            match self.receive(buf, flags) {
+                Err(-11) => if let Err(e) = self.readable().await { return Err(e); },
+                Err(-4) => crate::task::yield_now().await,
+                result => return result,
+            }
+        }
+    }
+
+    pub fn try_recv_from<const N: usize>(&self, buf: &mut [u8; N]) -> Result<(usize, SocketAddr), isize> {
+        self.receive(buf, 0)
+    }
+
+    pub fn try_peek_from<const N: usize>(&self, buf: &mut [u8; N]) -> Result<(usize, SocketAddr), isize> {
+        self.receive(buf, MSG_PEEK)
+    }
+
+    pub async fn recv_from<const N: usize>(&mut self, buf: &mut [u8; N]) -> Result<(usize, SocketAddr), isize> {
+        self.receive_from(buf, 0).await
+    }
+
+    pub async fn peek_from<const N: usize>(&mut self, buf: &mut [u8; N]) -> Result<(usize, SocketAddr), isize> {
+        self.receive_from(buf, MSG_PEEK).await
+    }
+
+    pub fn try_recv<const N: usize>(&self, buf: &mut [u8; N]) -> Result<usize, isize> {
+        self.socket.receive(buf, 0)
+    }
+
+    pub fn try_peek<const N: usize>(&self, buf: &mut [u8; N]) -> Result<usize, isize> {
+        self.socket.receive(buf, MSG_PEEK)
+    }
+
+    pub async fn recv<const N: usize>(&mut self, buf: &mut [u8; N]) -> Result<usize, isize> {
+        match self.recv_from(buf).await { Ok((n, _)) => Ok(n), Err(e) => Err(e) }
+    }
+
+    pub async fn peek<const N: usize>(&mut self, buf: &mut [u8; N]) -> Result<usize, isize> {
+        match self.peek_from(buf).await { Ok((n, _)) => Ok(n), Err(e) => Err(e) }
+    }
+}

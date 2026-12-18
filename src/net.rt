@@ -7,6 +7,10 @@ const NONBLOCK_CLOEXEC: u32 = 526336;
 const READABLE: u32 = 1;
 const WRITABLE: u32 = 4;
 const MSG_NOSIGNAL: u32 = 16384;
+const MSG_PEEK: u32 = 2;
+mod options;
+mod udp;
+pub use udp::UdpSocket;
 
 #[repr(C)]
 struct Address { family: u16, port: u16, ip: u32, padding: u64 }
@@ -17,42 +21,82 @@ fn swap(port: u16) -> u16
     (port % 256) * 256 + port / 256
 }
 
-fn loopback(port: u16) -> Address {
-    Address { family: 2, port: swap(port), ip: 0x0100007f, padding: 0 }
-}
-
-/// The local IPv4 endpoint, with the port in host byte order.
-#[derive(Drop)]
+/// A numeric IPv4 endpoint. The port is in host byte order.
+#[derive(Copy, Drop)]
 pub struct SocketAddr { ip: [u8; 4], port: u16 }
 
 impl SocketAddr {
+    pub fn new(ip: [u8; 4], port: u16) -> SocketAddr { SocketAddr { ip, port } }
     pub fn ip(&self) -> [u8; 4] { self.ip }
     pub fn port(&self) -> u16 { self.port }
+
+    fn native(&self) -> Address {
+        let bytes = self.ip;
+        let ip = (bytes[0] as u32) | ((bytes[1] as u32) << 8) | ((bytes[2] as u32) << 16)
+            | ((bytes[3] as u32) << 24);
+        Address { family: 2, port: swap(self.port), ip, padding: 0 }
+    }
+
+    fn from_native(raw: &[u8; 128], len: u32) -> Result<SocketAddr, isize> {
+        if len != 16 || raw[0] != 2 || raw[1] != 0 { return Err(-97); }
+        let port = (raw[2] as u16) * 256 + raw[3] as u16;
+        Ok(SocketAddr::new([raw[4], raw[5], raw[6], raw[7]], port))
+    }
+}
+
+pub trait ToSocketAddrs {
+    fn to_socket_addrs(self) -> SocketAddr;
+}
+
+impl ToSocketAddrs for SocketAddr {
+    fn to_socket_addrs(self) -> SocketAddr { self }
+}
+impl ToSocketAddrs for u16 {
+    fn to_socket_addrs(self) -> SocketAddr { SocketAddr::new([127u8, 0, 0, 1], self) }
 }
 
 struct Socket { fd: u32 }
 
+fn unit(rc: isize) -> Result<(), isize> { if rc < 0 { Err(rc) } else { Ok(()) } }
+fn size(rc: isize) -> Result<usize, isize> { if rc < 0 { Err(rc) } else { Ok(rc as usize) } }
+
 impl Socket {
-    fn local_addr(&self) -> Result<SocketAddr, isize> {
-        let mut addr = Address { family: 0, port: 0, ip: 0, padding: 0 };
-        let mut len = 16u32;
-        // Both outputs live through getsockname. len bounds its sockaddr_in write.
+    fn new(kind: u32) -> Result<Socket, isize> {
+        let fd = unsafe { os::socket(2, NONBLOCK_CLOEXEC | kind, 0) };
+        if fd < 0 { Err(fd) } else { Ok(Socket { fd: fd as u32 }) }
+    }
+
+    fn bind(&self, address: SocketAddr) -> Result<(), isize> {
+        let addr = address.native();
+        // The borrowed object has the C layout of a complete IPv4 sockaddr_in.
+        unit(unsafe { os::bind(self.fd, &raw const addr as *const u8, 16) })
+    }
+
+    fn address(&self, peer: bool) -> Result<SocketAddr, isize> {
+        let mut addr = [0u8; 128];
+        let mut len = 128u32;
+        // Both outputs live through the call. len bounds the sockaddr write.
         let n = unsafe {
-            os::getsockname(self.fd, &raw mut addr as *mut u8, &raw mut len as *mut u8)
+            if peer {
+                os::getpeername(self.fd, &raw mut addr as *mut u8, &raw mut len as *mut u8)
+            } else {
+                os::getsockname(self.fd, &raw mut addr as *mut u8, &raw mut len as *mut u8)
+            }
         };
         if n < 0 { return Err(n); }
-        if len != 16 || addr.family != 2 { return Err(-97); }
-        let ip = addr.ip;
-        Ok(SocketAddr {
-            ip: [ip as u8, (ip >> 8) as u8, (ip >> 16) as u8, (ip >> 24) as u8],
-            port: swap(addr.port),
-        })
+        SocketAddr::from_native(&addr, len)
     }
-}
 
-fn tcp() -> Result<Socket, isize> {
-    let fd = unsafe { os::socket(2, NONBLOCK_CLOEXEC | 1, 0) };
-    if fd < 0 { Err(fd) } else { Ok(Socket { fd: fd as u32 }) }
+    fn receive<const N: usize>(&self, buf: &mut [u8; N], flags: u32) -> Result<usize, isize> {
+        // The borrow covers N writable bytes, and no source address was requested.
+        size(unsafe { os::recvfrom_no_address(self.fd, &raw mut *buf as *mut u8, N, flags, 0) })
+    }
+
+    fn send<const N: usize>(&self, buf: &[u8; N], len: usize) -> Result<usize, isize> {
+        if len > N { return Err(-22); }
+        // Send a valid prefix without a destination on this connected socket.
+        size(unsafe { os::send(self.fd, &raw const *buf as *const u8, len, MSG_NOSIGNAL, 0 as *const u8, 0) })
+    }
 }
 
 impl Drop for Socket {
@@ -68,24 +112,15 @@ pub struct TcpListener { socket: Socket }
 pub struct TcpStream { socket: Socket }
 
 impl TcpListener {
-    /// Bind to 127.0.0.1. Port zero asks the kernel to choose a free port.
-    pub async fn bind(port: u16) -> Result<TcpListener, isize> {
-        TcpListener::bind_loopback(port)
+    pub async fn bind<A: ToSocketAddrs + Drop>(addr: A) -> Result<TcpListener, isize> {
+        listen(addr.to_socket_addrs())
     }
 
-    /// Synchronous entry point for callers setting up a scoped runtime.
     pub fn bind_loopback(port: u16) -> Result<TcpListener, isize> {
-        let socket = match tcp() { Ok(s) => s, Err(code) => return Err(code) };
-        let addr = loopback(port);
-        // A complete 16-byte sockaddr_in on x86-64.
-        let b = unsafe { os::bind(socket.fd, &raw const addr as *const u8, 16) };
-        if b < 0 { return Err(b); }
-        let n = unsafe { os::listen(socket.fd, 128) };
-        if n < 0 { return Err(n); }
-        Ok(TcpListener { socket })
+        listen(port.to_socket_addrs())
     }
 
-    pub fn local_addr(&self) -> Result<SocketAddr, isize> { self.socket.local_addr() }
+    pub fn local_addr(&self) -> Result<SocketAddr, isize> { self.socket.address(false) }
 
     pub fn local_port(&self) -> Result<u16, isize> {
         match self.local_addr() { Ok(addr) => Ok(addr.port()), Err(code) => Err(code) }
@@ -115,36 +150,63 @@ impl<'a> Future for Accept<'a> {
     fn finish(pin self) {}
 }
 
+#[repr(C)]
+struct PollFd { fd: u32, events: u16, revents: u16 }
+
 #[derive(Drop)]
-struct Writable { fd: u32, armed: bool }
+struct Readiness { fd: u32, flags: u32 }
 
-impl Future for Writable {
-    type Output = ();
-
-    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<()> {
-        if self.armed { return Poll::Ready(()); }
-        self.armed = true;
-        *cx.0 = Wait::Io(self.fd, WRITABLE);
+impl Future for Readiness {
+    type Output = Result<(), isize>;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // A timeout or a different branch may poll before the I/O event.
+        // Probe without blocking. Linux poll and epoll share IN and OUT bits.
+        let mut entry = PollFd { fd: self.fd, events: self.flags as u16, revents: 0 };
+        let rc = unsafe { os::poll(&raw mut entry as *mut u8, 1, 0) };
+        if rc > 0 { return Poll::Ready(Ok(())); }
+        if rc == -4 { cx.wake_by_ref(); }
+        else if rc < 0 { return Poll::Ready(Err(rc)); }
+        else { *cx.0 = Wait::Io(self.fd, self.flags); }
         Poll::Pending
     }
 
     fn finish(pin self) {}
 }
 
-impl TcpStream {
-    pub fn local_addr(&self) -> Result<SocketAddr, isize> { self.socket.local_addr() }
+fn listen(address: SocketAddr) -> Result<TcpListener, isize> {
+    let sock = match TcpSocket::new_v4() { Ok(s) => s, Err(e) => return Err(e) };
+    if let Err(e) = sock.bind(address) { return Err(e); }
+    sock.listen(128)
+}
 
-    pub async fn connect_loopback(port: u16) -> Result<TcpStream, isize> {
-        TcpStream::connect(port).await
+#[derive(Drop)]
+pub struct TcpSocket { socket: Socket }
+
+impl TcpSocket {
+    pub fn new_v4() -> Result<TcpSocket, isize> {
+        match Socket::new(1) { Ok(socket) => Ok(TcpSocket { socket }), Err(e) => Err(e) }
     }
 
-    /// Connect to 127.0.0.1 and check SO_ERROR on readiness.
-    pub async fn connect(port: u16) -> Result<TcpStream, isize> {
-        let socket = match tcp() { Ok(s) => s, Err(code) => return Err(code) };
-        let addr = loopback(port);
+    pub fn bind<A: ToSocketAddrs>(&self, address: A) -> Result<(), isize> {
+        self.socket.bind(address.to_socket_addrs())
+    }
+
+    pub fn local_addr(&self) -> Result<SocketAddr, isize> { self.socket.address(false) }
+
+    pub fn listen(self, backlog: u32) -> Result<TcpListener, isize> {
+        if backlog > 2147483647 { return Err(-22); }
+        let n = unsafe { os::listen(self.socket.fd, backlog) };
+        if n < 0 { return Err(n); }
+        Ok(TcpListener { socket: self.socket })
+    }
+
+    pub async fn connect<A: ToSocketAddrs + Drop>(self, address: A) -> Result<TcpStream, isize> {
+        let socket = self.socket;
+        let addr = address.to_socket_addrs().native();
         let rc = unsafe { os::connect(socket.fd, &raw const addr as *const u8, 16) };
         if rc == -115 {
-            Writable { fd: socket.fd, armed: false }.await;
+            let ready = Readiness { fd: socket.fd, flags: WRITABLE };
+            if let Err(e) = ready.await { return Err(e); }
             // Writable after EINPROGRESS can mean success or failure. Always
             // read SO_ERROR before handing ownership to the caller.
             let mut error = 0u32;
@@ -158,6 +220,51 @@ impl TcpStream {
             return Err(rc);
         }
         Ok(TcpStream { socket })
+    }
+
+}
+
+impl TcpStream {
+    pub fn local_addr(&self) -> Result<SocketAddr, isize> { self.socket.address(false) }
+    pub fn peer_addr(&self) -> Result<SocketAddr, isize> { self.socket.address(true) }
+
+    pub async fn connect_loopback(port: u16) -> Result<TcpStream, isize> {
+        TcpStream::connect(port).await
+    }
+
+    pub async fn connect<A: ToSocketAddrs + Drop>(address: A) -> Result<TcpStream, isize> {
+        let sock = match TcpSocket::new_v4() { Ok(s) => s, Err(e) => return Err(e) };
+        sock.connect(address).await
+    }
+
+    pub async fn readable(&mut self) -> Result<(), isize> {
+        Readiness { fd: self.socket.fd, flags: READABLE }.await
+    }
+
+    pub async fn writable(&mut self) -> Result<(), isize> {
+        Readiness { fd: self.socket.fd, flags: WRITABLE }.await
+    }
+
+    pub fn try_read<const N: usize>(&self, buf: &mut [u8; N]) -> Result<usize, isize> {
+        self.socket.receive(buf, 0)
+    }
+
+    pub fn try_write<const N: usize>(&self, buf: &[u8; N], len: usize) -> Result<usize, isize> {
+        self.socket.send(buf, len)
+    }
+
+    pub async fn peek<const N: usize>(&mut self, buf: &mut [u8; N]) -> Result<usize, isize> {
+        loop {
+            match self.socket.receive(buf, MSG_PEEK) {
+                Err(-11) => if let Err(e) = self.readable().await { return Err(e); },
+                Err(-4) => crate::task::yield_now().await,
+                result => return result,
+            }
+        }
+    }
+
+    pub async fn shutdown(&mut self) -> Result<(), isize> {
+        unit(unsafe { os::shutdown(self.socket.fd, 1) })
     }
 
     // Keep existing callers working without an extension trait import.

@@ -56,3 +56,24 @@ impl Drop for isize { fn drop(&mut self) {} }
 impl Drop for bool { fn drop(&mut self) {} }
 impl<'a, T> Drop for &'a T { fn drop(&mut self) {} }
 impl<'a, T> Drop for &'a mut T { fn drop(&mut self) {} }
+
+// Field names produced by derive macros borrow static UTF-8 bytes.
+#[macro_export]
+macro_rules! stringify {
+    ($field:ident) => { builtin # stringify };
+}
+#[lang = "ref_slice"]
+#[derive(Copy)]
+pub struct RefSlice<'a, T> {
+    data: *const T,
+    len: usize,
+}
+#[lang = "ref_str"]
+#[derive(Copy)]
+pub struct RefStr<'a> {
+    bytes: &'a [u8],
+}
+impl<'a> RefStr<'a> {
+    pub fn len(self) -> usize { self.bytes.len }
+    pub fn as_bytes(self) -> &'a [u8] { self.bytes }
+}

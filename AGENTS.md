@@ -1,5 +1,6 @@
 # Rattle library conventions
 
+- Keep all executable code in this port, including tests, examples and tooling, in Rattle (`.rt`). Use plain Stage 0 crate manifests for build inputs. Keep host automation and generated artifacts outside the repository.
 - Use snake_case for functions, fields, modules and crate names. Use PascalCase for types and variants and SCREAMING_SNAKE_CASE for constants. Map a hyphenated repository name to an underscored crate name.
 - For Rokio ports, follow Tokio's public module paths, type names and function names. Prefer the same async call shape. Use the upstream names in examples and exercise them in compiled tests. Document Rattle-specific signatures or behavior and preserve existing callers. Reserve new names for distinct operations.
 - Keep the public entry point in `src/lib.rt`. Expose the smallest interface that serves the examples. Document ownership, cancellation, capacity and input limits. Use explicit borrowed buffers and lengths where the bootstrap core lacks slices.
