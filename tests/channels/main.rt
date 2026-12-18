@@ -1,0 +1,80 @@
+mod oneshot;
+use rokio::sync::mpsc::{channel, Sender, Receiver, Storage};
+use rokio::sync::mpsc::error::{SendError, TrySendError, TryRecvError, RecvError};
+use rokio::time::{sleep, timeout};
+use rokio::runtime::Runtime;
+
+async fn produce(tx: Sender<'_, u32, 3>, base: u32) {
+    let mut i = 0u32;
+    while i < 100 {
+        if let Err(_) = tx.send(base + i).await { return; }
+        i += 1;
+    }
+}
+
+async fn consume(mut rx: Receiver<'_, u32, 3>) -> u8 {
+    let mut a = 0u32;
+    let mut b = 1000u32;
+    loop {
+        match rx.recv().await {
+            Ok(value) => {
+                if value == a { a += 1; }
+                else if value == b { b += 1; }
+                else { return 1; }
+            }
+            Err(RecvError::Disconnected) => break,
+            Err(_) => return 2,
+        }
+    }
+    if a != 100 || b != 1100 || !rx.is_closed() || !rx.is_empty() { return 3; }
+    0
+}
+
+async fn close(mut rx: Receiver<'_, u32, 1>) {
+    sleep(5).await;
+    rx.close();
+}
+
+async fn blocked(tx: Sender<'_, u32, 1>) -> u8 {
+    if let Err(_) = tx.try_send(1) { return 4; }
+    if tx.capacity() != 0 || tx.max_capacity() != 1 { return 5; }
+    match tx.try_send(2) { Err(TrySendError::Full(2)) => {}, _ => return 6 }
+    if let Ok(_) = timeout(1, tx.send(2)).await { return 7; }
+    match tx.send(3).await { Err(SendError::Closed(3)) => {}, _ => return 8 }
+    if !tx.is_closed() { return 9; }
+    0
+}
+
+async fn drain() -> u8 {
+    let mut storage = Storage::<u32, 2>::new();
+    let (tx, mut rx) = match channel(&mut storage) { Ok(p) => p, _ => return 10 };
+    match rx.try_recv() { Err(TryRecvError::Empty) => {}, _ => return 11 }
+    if let Ok(_) = timeout(1, rx.recv()).await { return 12; }
+    if let Err(_) = tx.try_send(4) { return 13; }
+    if let Err(_) = tx.send(5).await { return 14; }
+    rx.close();
+    if rx.len() != 2 || !rx.is_closed() { return 15; }
+    match tx.try_send(6) { Err(TrySendError::Closed(6)) => {}, _ => return 16 }
+    match rx.try_recv() { Ok(4) => {}, _ => return 17 }
+    match rx.recv().await { Ok(5) => {}, _ => return 18 }
+    match rx.recv().await { Err(RecvError::Disconnected) => {}, _ => return 19 }
+    0
+}
+
+fn main() -> u8 {
+    let code = oneshot::run();
+    if code != 0 { return code; }
+    let mut storage = Storage::<u32, 3>::new();
+    let (tx, rx) = match channel(&mut storage) { Ok(p) => p, _ => return 20 };
+    let other = tx.clone();
+    match Runtime::new().spawn(produce(tx, 0)).spawn(produce(other, 1000))
+        .block_on(timeout(2000, consume(rx))) {
+        Ok(Ok(0)) => {}, Ok(Ok(n)) => return n, _ => return 21,
+    }
+    let mut one = Storage::<u32, 1>::new();
+    let (sender, receiver) = match channel(&mut one) { Ok(p) => p, _ => return 22 };
+    match Runtime::new().spawn(close(receiver)).block_on(timeout(2000, blocked(sender))) {
+        Ok(Ok(0)) => {}, Ok(Ok(n)) => return n, _ => return 23,
+    }
+    match rokio::block_on(timeout(2000, drain())) { Ok(Ok(n)) => n, _ => 24 }
+}

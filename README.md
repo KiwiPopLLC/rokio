@@ -144,6 +144,40 @@ acquisitions or a full queue yield `AcquireError::Capacity`. The
 [tests](tests/sync/main.rt) exercise closing, cancellation at the queue
 head, permit accounting, mutual exclusion across yields and writer order.
 
+### Channels
+
+Use caller-owned storage for both channel families. A channel borrows
+the storage exclusively until all endpoints are dropped. Storage can
+then be reused. Constructors return `Result` because each channel needs
+nonblocking event descriptors. See the [multi-producer](tests/channels/main.rt)
+and [one-shot](tests/channels/oneshot.rt) tests.
+
+```rattle
+use rokio::sync::mpsc::{Storage, channel};
+
+async fn deliver() -> bool {
+    let mut storage = Storage::<u32, 4>::new();
+    let (tx, mut rx) = match channel(&mut storage) { Ok(c) => c, Err(_) => return false };
+    if let Err(_) = tx.send(42).await { return false; }
+    match rx.recv().await { Ok(42) => true, _ => false }
+}
+```
+
+- `sync::mpsc` uses a fixed ring of copyable values. Clone a sender to
+  add a producer. `send` waits for space and `try_send` returns the value
+  on failure. `recv` waits for an item and `try_recv` reports `Empty`
+  when senders are still live. On `close`, new sends fail and blocked
+  senders wake. Buffered messages remain available until drained, then
+  reads report `Disconnected`. Dropping the last sender also lets the
+  receiver drain. Cancellation while waiting drops a pending send's
+  value and leaves an unread message in place for a pending receive.
+- `sync::oneshot` transports one owned value, including non-copyable
+  values with a destructor. Use `oneshot::Storage::<T>::new()` and
+  `oneshot::channel(&mut storage)`. `send(value)` consumes the sender
+  synchronously. Await the receiver directly, or use `try_recv`. The
+  sender can await `closed()` or call `is_closed()`. Closing the receiver
+  preserves a previously sent message. Dropping it releases unread data.
+
 ### Stream I/O
 
 ```rattle
@@ -269,6 +303,7 @@ Use each manifest in place of `crates` with a fresh work directory.
 | --- | --- |
 | [crates](crates) | Scheduler, cancellation, partial writes and drop order. Expect `DFD` |
 | [crates-time](crates-time) | Intervals, nested deadlines and shared acceptors |
+| [crates-channels](crates-channels) | Bounded queues, closure, cancellation and one-shot ownership |
 | [crates-sync](crates-sync) | Semaphore queues and scoped lock guards |
 | [crates-join](crates-join) | Inline joins, error propagation, polling order and owned result cleanup |
 | [crates-select](crates-select) | Simultaneous socket waits, deadlines and reuse of canceled acceptors |

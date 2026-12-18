@@ -1,0 +1,125 @@
+//! One owned message in borrowed storage. Waiting never borrows the payload.
+use super::Signal;
+use core::UnsafeCell;
+
+pub mod error {
+    #[derive(Copy, Drop)]
+    pub struct RecvError {}
+    #[derive(Copy, Drop)]
+    pub enum TryRecvError { Empty, Closed }
+}
+use error::{RecvError, TryRecvError};
+
+#[derive(Drop)]
+struct State<T> { value: Result<T, ()>, sending: bool, receiving: bool }
+
+#[derive(Drop)]
+struct Channel<T> { state: UnsafeCell<State<T>>, signal: Signal }
+
+#[derive(Drop)]
+pub struct Storage<T> { channel: Result<Channel<T>, ()> }
+
+impl<T> Storage<T> {
+    pub fn new() -> Storage<T> { Storage { channel: Err(()) } }
+}
+
+pub struct Sender<'a, T> { channel: &'a Channel<T> }
+pub struct Receiver<'a, T: Drop> { channel: &'a Channel<T> }
+
+pub fn channel<'a, T: Drop>(storage: &'a mut Storage<T>)
+    -> Result<(Sender<'a, T>, Receiver<'a, T>), isize> {
+    let signal = match Signal::new() { Ok(s) => s, Err(e) => return Err(e) };
+    let state = UnsafeCell::new(State { value: Err(()), sending: true, receiving: true });
+    storage.channel = Ok(Channel { state, signal });
+    match &storage.channel {
+        Ok(channel) => Ok((Sender { channel }, Receiver { channel })),
+        Err(_) => Err(-22),
+    }
+}
+
+// Each access is synchronous and ends before invoking a payload destructor.
+// Sending consumes the only sender. Both terminal transitions wake a waiter.
+impl<'a, T> Sender<'a, T> {
+    pub fn is_closed(&self) -> bool { unsafe { !(*self.channel.state.get()).receiving } }
+
+    pub fn send(self, value: T) -> Result<(), T> {
+        if self.is_closed() { return Err(value); }
+        // The slot is empty because no earlier send could have consumed self.
+        unsafe { (*self.channel.state.get()).value = Ok(value); }
+        Ok(())
+    }
+
+    pub fn closed(&mut self) -> Closed<'_, T> { Closed { channel: self.channel } }
+}
+
+impl<'a, T> Drop for Sender<'a, T> {
+    fn drop(&mut self) {
+        unsafe { (*self.channel.state.get()).sending = false; }
+        self.channel.signal.set(true);
+    }
+}
+
+#[derive(Drop)]
+pub struct Closed<'a, T> { channel: &'a Channel<T> }
+
+impl<'a, T> Future for Closed<'a, T> {
+    type Output = ();
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if unsafe { !(*self.channel.state.get()).receiving } { return Poll::Ready(()); }
+        self.channel.signal.wait(cx);
+        Poll::Pending
+    }
+    fn finish(pin self) {}
+}
+
+impl<T> Channel<T> {
+    fn take(&self) -> Result<T, TryRecvError> {
+        let state = unsafe { &mut *self.state.get() };
+        match core::mem::replace(&mut state.value, Err(())) {
+            Ok(v) => { state.receiving = false; Ok(v) }
+            Err(_) => if state.sending && state.receiving {
+                Err(TryRecvError::Empty)
+            } else {
+                Err(TryRecvError::Closed)
+            }
+        }
+    }
+}
+
+impl<'a, T: Drop> Receiver<'a, T> {
+    pub fn close(&mut self) {
+        unsafe { (*self.channel.state.get()).receiving = false; }
+        self.channel.signal.set(true);
+    }
+    pub fn try_recv(&mut self) -> Result<T, TryRecvError> { self.channel.take() }
+    pub fn is_empty(&self) -> bool {
+        match unsafe { &(*self.channel.state.get()).value } { Err(_) => true, Ok(_) => false }
+    }
+    pub fn is_terminated(&self) -> bool {
+        let state = unsafe { &*self.channel.state.get() };
+        (!state.sending || !state.receiving) && self.is_empty()
+    }
+}
+
+impl<'a, T: Drop> Drop for Receiver<'a, T> {
+    fn drop(&mut self) {
+        self.close();
+        // Move out an unread payload before running its destructor.
+        let unread = self.channel.take();
+    }
+}
+
+impl<'a, T: Drop> Future for Receiver<'a, T> {
+    type Output = Result<T, RecvError>;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match self.channel.take() {
+            Ok(value) => Poll::Ready(Ok(value)),
+            Err(TryRecvError::Closed) => Poll::Ready(Err(RecvError {})),
+            Err(TryRecvError::Empty) => {
+                self.channel.signal.wait(cx);
+                Poll::Pending
+            }
+        }
+    }
+    fn finish(pin self) {}
+}

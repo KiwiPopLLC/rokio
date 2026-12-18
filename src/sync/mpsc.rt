@@ -1,0 +1,164 @@
+//! Scoped bounded multi-producer, single-consumer channels.
+use core::{UnsafeCell, Copy};
+use super::{Semaphore, SemaphorePermit, TryAcquireError, AcquireError};
+
+pub mod error {
+    #[derive(Drop)]
+    pub enum SendError<T> { Closed(T), Capacity(T), Io(T, isize) }
+    #[derive(Drop)]
+    pub enum TrySendError<T> { Full(T), Closed(T), Io(T, isize) }
+    #[derive(Drop)]
+    pub enum TryRecvError { Empty, Disconnected, Io(isize) }
+    #[derive(Drop)]
+    pub enum RecvError { Disconnected, Io(isize) }
+}
+use error::{SendError, TrySendError, TryRecvError, RecvError};
+
+#[derive(Copy, Drop)]
+enum Entry<T> { Empty, Value(T) }
+
+#[derive(Drop)]
+struct Ring<T, const N: usize> {
+    entries: [Entry<T>; N],
+    head: usize,
+    len: usize,
+    senders: usize,
+    closed: bool,
+}
+
+#[derive(Drop)]
+struct Channel<T, const N: usize> {
+    ring: UnsafeCell<Ring<T, N>>,
+    spaces: Semaphore,
+    items: Semaphore,
+}
+
+#[derive(Drop)]
+pub struct Storage<T, const N: usize> { channel: Result<Channel<T, N>, ()> }
+
+impl<T, const N: usize> Storage<T, N> {
+    pub fn new() -> Self { Storage { channel: Err(()) } }
+}
+
+pub struct Sender<'a, T, const N: usize> { channel: &'a Channel<T, N> }
+pub struct Receiver<'a, T, const N: usize> { channel: &'a Channel<T, N> }
+
+/// The array and both event descriptors stay in storage until reuse or drop.
+/// The endpoint lifetimes prevent reinitialization while either is live.
+pub fn channel<'a, T: Copy + Drop, const N: usize>(storage: &'a mut Storage<T, N>)
+    -> Result<(Sender<'a, T, N>, Receiver<'a, T, N>), isize> {
+    if N == 0 { return Err(-22); }
+    let spaces = match Semaphore::new(N) { Ok(s) => s, Err(e) => return Err(e) };
+    let items = match Semaphore::new(0) { Ok(s) => s, Err(e) => return Err(e) };
+    let ring = Ring { entries: [Entry::Empty; N], head: 0, len: 0, senders: 1, closed: false };
+    storage.channel = Ok(Channel { ring: UnsafeCell::new(ring), spaces, items });
+    match &storage.channel {
+        Ok(channel) => Ok((Sender { channel }, Receiver { channel })),
+        Err(_) => Err(-22),
+    }
+}
+
+// Ring accesses run synchronously on the one driver thread. They never
+// span an await, a caller callback or a user-defined drop operation.
+impl<T, const N: usize> Channel<T, N> {
+    fn close(&self) {
+        let ring = unsafe { &mut *self.ring.get() };
+        ring.closed = true;
+        self.spaces.close();
+        if ring.len == 0 { self.items.close(); }
+    }
+
+    fn pop(&self, permit: SemaphorePermit<'_>) -> Result<T, isize> {
+        let ring = unsafe { &mut *self.ring.get() };
+        if ring.len == 0 { return Err(-22); }
+        let slot = core::mem::replace(&mut ring.entries[ring.head], Entry::Empty);
+        let value = match slot { Entry::Value(v) => v, _ => return Err(-22) };
+        ring.head = (ring.head + 1) % N;
+        ring.len -= 1;
+        permit.forget();
+        self.spaces.add_permits(1);
+        if ring.len == 0 && (ring.closed || ring.senders == 0) { self.items.close(); }
+        Ok(value)
+    }
+
+    fn push(&self, value: T, permit: SemaphorePermit<'_>) {
+        let ring = unsafe { &mut *self.ring.get() };
+        let index = (ring.head + ring.len) % N;
+        ring.entries[index] = Entry::Value(value);
+        ring.len += 1;
+        permit.forget();
+        self.items.add_permits(1);
+    }
+}
+
+impl<'a, T, const N: usize> Sender<'a, T, N> {
+    pub fn clone(&self) -> Sender<'a, T, N> {
+        let ring = unsafe { &mut *self.channel.ring.get() };
+        ring.senders += 1;
+        Sender { channel: self.channel }
+    }
+
+    pub fn is_closed(&self) -> bool { self.channel.spaces.is_closed() }
+    pub fn capacity(&self) -> usize { self.channel.spaces.available_permits() }
+    pub fn max_capacity(&self) -> usize { N }
+
+    pub fn try_send(&self, value: T) -> Result<(), TrySendError<T>> {
+        match self.channel.spaces.try_acquire() {
+            Ok(p) => { self.channel.push(value, p); Ok(()) }
+            Err(TryAcquireError::NoPermits) => Err(TrySendError::Full(value)),
+            Err(TryAcquireError::Closed) => Err(TrySendError::Closed(value)),
+            Err(TryAcquireError::Io(code)) => Err(TrySendError::Io(value, code)),
+        }
+    }
+
+    pub async fn send(&self, value: T) -> Result<(), SendError<T>> {
+        match self.channel.spaces.acquire().await {
+            Ok(p) => { self.channel.push(value, p); Ok(()) }
+            Err(AcquireError::Closed) => Err(SendError::Closed(value)),
+            Err(AcquireError::Capacity) => Err(SendError::Capacity(value)),
+            Err(AcquireError::Io(code)) => Err(SendError::Io(value, code)),
+        }
+    }
+}
+
+impl<'a, T, const N: usize> Drop for Sender<'a, T, N> {
+    fn drop(&mut self) {
+        let ring = unsafe { &mut *self.channel.ring.get() };
+        ring.senders -= 1;
+        if ring.senders == 0 && ring.len == 0 { self.channel.items.close(); }
+    }
+}
+
+impl<'a, T, const N: usize> Receiver<'a, T, N> {
+    pub fn close(&mut self) { self.channel.close(); }
+    pub fn is_closed(&self) -> bool {
+        let ring = unsafe { &*self.channel.ring.get() };
+        ring.closed || ring.senders == 0
+    }
+    pub fn len(&self) -> usize { unsafe { (*self.channel.ring.get()).len } }
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+    pub fn capacity(&self) -> usize { self.channel.spaces.available_permits() }
+    pub fn max_capacity(&self) -> usize { N }
+
+    pub fn try_recv(&mut self) -> Result<T, TryRecvError> {
+        match self.channel.items.try_acquire() {
+            Ok(p) => match self.channel.pop(p) { Ok(v) => Ok(v), Err(e) => Err(TryRecvError::Io(e)) },
+            Err(TryAcquireError::NoPermits) => Err(TryRecvError::Empty),
+            Err(TryAcquireError::Closed) => Err(TryRecvError::Disconnected),
+            Err(TryAcquireError::Io(code)) => Err(TryRecvError::Io(code)),
+        }
+    }
+
+    pub async fn recv(&mut self) -> Result<T, RecvError> {
+        match self.channel.items.acquire().await {
+            Ok(p) => match self.channel.pop(p) { Ok(v) => Ok(v), Err(e) => Err(RecvError::Io(e)) },
+            Err(AcquireError::Closed) => Err(RecvError::Disconnected),
+            Err(AcquireError::Capacity) => Err(RecvError::Io(-28)),
+            Err(AcquireError::Io(code)) => Err(RecvError::Io(code)),
+        }
+    }
+}
+
+impl<'a, T, const N: usize> Drop for Receiver<'a, T, N> {
+    fn drop(&mut self) { self.channel.close(); }
+}
