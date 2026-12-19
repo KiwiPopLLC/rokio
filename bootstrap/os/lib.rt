@@ -61,6 +61,26 @@ pub unsafe fn setsockopt_keepalive(fd: u32, level: u32, key: u32, value: *const 
 pub unsafe fn getsockopt_ip_ttl(fd: u32, level: u32, key: u32, value: *mut u8, len: *mut u8) -> isize;
 #[system_call = "setsockopt_ip_ttl"]
 pub unsafe fn setsockopt_ip_ttl(fd: u32, level: u32, key: u32, value: *const u8, len: u32) -> isize;
+#[system_call = "getsockopt_ip_multicast_ttl"]
+pub unsafe fn getsockopt_ip_multicast_ttl(fd: u32, level: u32, key: u32, value: *mut u8, len: *mut u8) -> isize;
+#[system_call = "setsockopt_ip_multicast_ttl"]
+pub unsafe fn setsockopt_ip_multicast_ttl(fd: u32, level: u32, key: u32, value: *const u8, len: u32) -> isize;
+#[system_call = "getsockopt_ip_multicast_loop"]
+pub unsafe fn getsockopt_ip_multicast_loop(fd: u32, level: u32, key: u32, value: *mut u8, len: *mut u8) -> isize;
+#[system_call = "setsockopt_ip_multicast_loop"]
+pub unsafe fn setsockopt_ip_multicast_loop(fd: u32, level: u32, key: u32, value: *const u8, len: u32) -> isize;
+#[system_call = "getsockopt_ipv6_multicast_loop"]
+pub unsafe fn getsockopt_ipv6_multicast_loop(fd: u32, level: u32, key: u32, value: *mut u8, len: *mut u8) -> isize;
+#[system_call = "setsockopt_ipv6_multicast_loop"]
+pub unsafe fn setsockopt_ipv6_multicast_loop(fd: u32, level: u32, key: u32, value: *const u8, len: u32) -> isize;
+#[system_call = "setsockopt_ip_add_membership"]
+pub unsafe fn setsockopt_ip_add_membership(fd: u32, level: u32, key: u32, value: *const u8, len: u32) -> isize;
+#[system_call = "setsockopt_ip_drop_membership"]
+pub unsafe fn setsockopt_ip_drop_membership(fd: u32, level: u32, key: u32, value: *const u8, len: u32) -> isize;
+#[system_call = "setsockopt_ipv6_add_membership"]
+pub unsafe fn setsockopt_ipv6_add_membership(fd: u32, level: u32, key: u32, value: *const u8, len: u32) -> isize;
+#[system_call = "setsockopt_ipv6_drop_membership"]
+pub unsafe fn setsockopt_ipv6_drop_membership(fd: u32, level: u32, key: u32, value: *const u8, len: u32) -> isize;
 #[system_call = "getsockopt_rcvbuf"]
 pub unsafe fn getsockopt_rcvbuf(fd: u32, level: u32, key: u32, value: *mut u8, len: *mut u8) -> isize;
 #[system_call = "setsockopt_rcvbuf"]

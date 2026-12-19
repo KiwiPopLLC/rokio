@@ -631,6 +631,20 @@ Use `peek_from` to inspect the sender before consuming a message.
 See the [socket tests](tests/sockets/main.rt) for examples of changing
 TTL, TCP_NODELAY, reuse and buffer settings before or after binding.
 
+For IPv4 multicast, pass the group and local interface as four octets
+each to `join_multicast_v4` and `leave_multicast_v4`. For IPv6, pass a
+borrowed 16-byte group and the interface index to `join_multicast_v6`
+and `leave_multicast_v6`. Use the same interface when leaving. The
+kernel releases memberships when the socket closes. Invalid addresses
+and repeated operations return negative Linux errors.
+
+The `multicast_loop_v4` and `multicast_loop_v6` getters and their
+`set_` methods control local delivery of outbound multicast. Set the
+IPv4 multicast TTL separately with `set_multicast_ttl_v4` (0 through
+255) and read it with `multicast_ttl_v4`. TTL zero keeps traffic on
+the host. The [membership tests](tests/sockets/main.rt) use Linux
+loopback with IPv6 interface index 1.
+
 ## Child processes
 
 The [optional process manifest](process/README.md) provides

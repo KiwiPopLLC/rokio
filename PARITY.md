@@ -75,6 +75,15 @@ receive batch and semaphore acquisition. The UDP test checks 1,024
 loopback datagrams and progress of a competing task. Initial socket
 readiness can change the exact number of turns.
 
+[UDP membership and option tests](tests/sockets/main.rt) extend
+[Tokio's multicast tests](https://github.com/tokio-rs/tokio/blob/acee7320aab8c8c1a359dd3eb1b87d17b0e8d03a/tokio/tests/udp.rs#L750).
+Compared 260 TTL inputs, loopback flags for both families and IPv4
+and IPv6 membership transitions including duplicate joins, absent
+memberships and unicast addresses. The comparison mapped Rust
+`InvalidInput` without an OS code to `-EINVAL`. Both receivers also
+accepted 32 binary datagrams sent to 239.255.31.9 via 127.0.0.1 at TTL
+zero. IPv6 payload delivery was not tested.
+
 ## Remaining differences
 
 * Automatic operation budgeting covers [selected APIs](README.md#cooperative-scheduling).

@@ -96,6 +96,7 @@ async fn ipv6() -> u8 {
 }
 
 async fn udp() -> u8 {
+    let code = multicast().await; if code != 0 { return code; }
     let v6 = ipv6().await;
     if v6 != 0 { return v6; }
     let code = addresses().await;
@@ -219,5 +220,37 @@ fn numeric() -> u8 {
     if let Ok(_) = IpAddr::from_str(b"[::1]") { return 187; }
     if let Ok(_) = IpAddr::from_str(b"127.0.01.1") { return 188; }
     if let Ok(_) = IpAddr::from_slice(b"::1", 4) { return 189; }
+    0
+}
+
+async fn multicast() -> u8 {
+    let a = match UdpSocket::bind(b"127.0.0.1:0").await { Ok(s) => s, _ => return 1 };
+    let b = match UdpSocket::bind(b"[::1]:0").await { Ok(s) => s, _ => return 2 };
+    let mut i = 0u32;
+    while i < 256 {
+        if let Err(_) = a.set_multicast_ttl_v4(i) { return 3; }
+        match a.multicast_ttl_v4() { Ok(v) => if v != i { return 4; }, _ => return 5 }
+        let on = i % 2 == 1;
+        if let Err(_) = a.set_multicast_loop_v4(on) { return 6; }
+        if let Err(_) = b.set_multicast_loop_v6(on) { return 7; }
+        match a.multicast_loop_v4() { Ok(v) => if v != on { return 8; }, _ => return 9 }
+        match b.multicast_loop_v6() { Ok(v) => if v != on { return 10; }, _ => return 11 }
+        i += 1;
+    }
+    match a.set_multicast_ttl_v4(256) { Err(-22) => {}, _ => return 12 }
+    let group = [239u8, 255, 31, 9];
+    let local = [127u8, 0, 0, 1];
+    if let Ok(_) = a.join_multicast_v4(local, local) { return 13; }
+    if let Err(_) = a.join_multicast_v4(group, local) { return 14; }
+    if let Ok(_) = a.join_multicast_v4(group, local) { return 15; }
+    if let Err(_) = a.leave_multicast_v4(group, local) { return 16; }
+    if let Ok(_) = a.leave_multicast_v4(group, local) { return 17; }
+    // The Linux loopback device has interface index 1.
+    let group6 = [255u8, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 9];
+    if let Ok(_) = b.join_multicast_v6(&[0u8; 16], 1) { return 18; }
+    if let Err(_) = b.join_multicast_v6(&group6, 1) { return 19; }
+    if let Ok(_) = b.join_multicast_v6(&group6, 1) { return 20; }
+    if let Err(_) = b.leave_multicast_v6(&group6, 1) { return 21; }
+    if let Ok(_) = b.leave_multicast_v6(&group6, 1) { return 22; }
     0
 }
