@@ -71,3 +71,6 @@ impl<F: Future + Drop> Task<F> {
 
 pub(crate) mod blocking;
 pub use blocking::{spawn_blocking, BlockingJoinHandle};
+
+mod parallel;
+pub use parallel::{spawn_parallel, ParallelJoinHandle};

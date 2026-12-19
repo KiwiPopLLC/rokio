@@ -241,7 +241,7 @@ struct ArrayRoom<T>;
 #[intrinsic = "uninit"]
 unsafe fn uninit<Room>() -> Room;
 #[intrinsic = "with_addr"]
-fn with_addr<T>(pointer: *const T, address: usize) -> *mut T;
+pub fn with_addr<T>(pointer: *const T, address: usize) -> *mut T;
 
 pub fn empty_slots<T, const N: usize>() -> [Option<T>; N] {
     unsafe {
@@ -361,4 +361,13 @@ pub mod convert {
     impl TryFrom<i64> for isize {
         fn try_from(value: i64) -> Result<Self, ()> { Ok(value as isize) }
     }
+}
+
+// C callback addresses carry their signature as a zero-sized type marker.
+#[lang = "extern_fn"]
+pub struct ExternFn<F>(&'static (), PhantomData<F>);
+impl<F> Copy for ExternFn<F> {}
+#[lang = "extern_fn_new"]
+pub const fn callback<F: 'static>(item: &'static ((), F), signature: PhantomData<F>) -> ExternFn<F> {
+    ExternFn(&item.0, signature)
 }

@@ -157,7 +157,7 @@ impl<A: Drop, T: Drop> BlockingJoinHandle<A, T> {
             }
         }
     }
-    fn result(&self, cx: &mut Context<'_>) -> Poll<Result<T, JoinError>> {
+    pub(super) fn result(&self, cx: &mut Context<'_>) -> Poll<Result<T, JoinError>> {
         if mem::addr(self.job) == 0 { return Poll::Ready(Err(self.error)); }
         // The handle owns this reference through polling. Only this
         // thread takes the output and only after observing DONE.

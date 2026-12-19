@@ -741,6 +741,26 @@ The [filesystem test](tests/fs/main.rt) requires a writable current directory
 and creates its own temporary `.rokio-fs-test` directory. It fails if the
 directory already exists.
 
+## Parallel async jobs
+
+Use `unsafe { rokio::task::spawn_parallel(future) }` to transfer an owned,
+unpolled future to a native worker. Registration returns a Result. Await
+the returned handle for the result or a JoinError. The [parallel test](tests/parallel/main.rt)
+shows concurrent jobs with nested tasks, timers and cancellation.
+
+Each job occupies one blocking pool thread and runs its own epoll driver.
+Use `Builder::max_blocking_threads` to bound parallelism. Local tasks
+spawned by a job stay on its driver and are cancelled when it finishes.
+Jobs do not migrate. A full queue returns an error. Avoid jobs that wait
+for another job in the same pool when all workers can be occupied.
+
+Rattle does not enforce Send here. The future, output and destructors must
+be safe to transfer between threads. Keep local handles, borrowed driver
+state and non-atomic shared data out of these jobs. Calling `abort()` or
+dropping the handle cancels queued work or wakes the worker to cancel at
+the next poll. A blocking poll cannot be interrupted. This differs from
+the detach behavior of ordinary JoinHandle.
+
 ## Blocking work
 
 ```rattle
@@ -969,6 +989,7 @@ Set `manifest` to the desired filename and repeat the commands above.
 | [crates](crates) | Scheduler, cancellation, partial writes and drop order. Expect `DFD` |
 | [crates-join-set](crates-join-set) | Completion order and IDs, capacity, timeout, detach and shutdown |
 | [crates-inputs](crates-inputs) | Loader block bounds. Also run with `ROKIO_CHECK=one=two` and arguments `"two words" "" end` |
+| [crates-parallel](crates-parallel) | Simultaneous worker drivers, cancellation and reuse |
 | [crates-spawn](crates-spawn) | Nested spawning, detachment, result ownership, abort and shutdown |
 | [crates-time](crates-time) | Intervals, nested deadlines and shared acceptors |
 | [crates-owned](crates-owned) | Spawned producers and consumers, shutdown and owned channel cleanup |

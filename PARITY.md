@@ -108,8 +108,11 @@ zero. IPv6 payload delivery was not tested.
   simple bindings and common Option and Result patterns. Unbiased
   selection samples the clock. An exhausted selection without a fallback
   reports `-22` through the runtime. See [inline concurrency](README.md#inline-concurrency).
-* Async scheduling is single-driver. Native blocking workers do not provide
-  a multi-thread work-stealing executor. `spawn_blocking` is unsafe and
+* Ordinary spawn stays on the current driver. The optional
+  [parallel API](README.md#parallel-async-jobs) runs independent drivers
+  on worker threads. It has no task migration or work stealing. One hundred
+  runs checked distinct OS thread IDs, a shared atomic rendezvous, nested
+  tasks, timers, cancellation and worker reuse. `spawn_blocking` is unsafe and
   requires isolation from driver state. Cancellation cannot interrupt a
   running blocking callback.
 * [Process support](process/README.md) requires an optional glibc build.
