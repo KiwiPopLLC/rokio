@@ -1,0 +1,187 @@
+//! Nonblocking Linux pipes. A descriptor has exactly one owner.
+use crate::io::{AsyncRead, AsyncWrite, Interest, Ready};
+use crate::net::{PollFd, READABLE, WRITABLE, NONBLOCK_CLOEXEC, size};
+use crate::net::{probe, poll_ready, poll_result, Event, Readiness};
+
+pub struct OwnedFd { fd: u32 }
+impl Drop for OwnedFd {
+    fn drop(&mut self) {
+        // No other owner can close this descriptor. Never retry a Linux close.
+        unsafe { os::close(self.fd); }
+    }
+}
+
+impl OwnedFd {
+    /// The caller transfers sole ownership of a live descriptor. No other
+    /// user may change its blocking mode while an endpoint is active.
+    pub unsafe fn from_raw_fd(fd: u32) -> Self { OwnedFd { fd } }
+    pub fn as_raw_fd(&self) -> u32 { self.fd }
+
+    fn flags(&self) -> Result<u32, isize> {
+        let rc = unsafe { os::fcntl_getfl(self.fd, 3) };
+        if rc < 0 { Err(rc) } else { Ok(rc as u32) }
+    }
+
+    pub fn is_nonblocking(&self) -> Result<bool, isize> {
+        match self.flags() { Ok(flags) => Ok(flags & 2048 != 0), Err(e) => Err(e) }
+    }
+
+    fn mode(self, nonblocking: bool) -> Result<Self, isize> {
+        let enable = if nonblocking { 1u32 } else { 0u32 };
+        // FIONBIO reads a single int and preserves unrelated status flags.
+        let rc = unsafe { os::ioctl_fionbio(self.fd, 21537, &raw const enable as *const u8) };
+        if rc < 0 { Err(rc) } else { Ok(self) }
+    }
+
+    fn check(&self) -> Result<(), isize> {
+        let mut data = [0u8; 144];
+        // One Linux x86-64 stat record, decoded only on success.
+        let rc = unsafe { os::fstat(self.fd, &raw mut data[0]) };
+        match crate::fs::decode(&data, rc) {
+            Ok(m) => if m.is_fifo() { Ok(()) } else { Err(-22) },
+            Err(e) => Err(e),
+        }
+    }
+
+    fn prepare(self, write: bool) -> Result<Self, isize> {
+        if let Err(e) = self.check() { return Err(e); }
+        let flags = match self.flags() { Ok(f) => f, Err(e) => return Err(e) };
+        let access = flags & 3;
+        if access != 2 && access != (if write { 1 } else { 0 }) { return Err(-22); }
+        if flags & 2048 == 0 { self.mode(true) } else { Ok(self) }
+    }
+}
+
+#[derive(Drop)]
+pub struct Sender { inner: OwnedFd }
+#[derive(Drop)]
+pub struct Receiver { inner: OwnedFd }
+
+pub fn pipe() -> Result<(Sender, Receiver), isize> {
+    let mut pair = [0u32; 2];
+    // pipe2 initializes both descriptors atomically, read end first.
+    let rc = unsafe { os::pipe2(&raw mut pair[0] as *mut u8, NONBLOCK_CLOEXEC) };
+    if rc < 0 { return Err(rc); }
+    Ok((Sender { inner: OwnedFd { fd: pair[1] } }, Receiver { inner: OwnedFd { fd: pair[0] } }))
+}
+
+#[derive(Drop)]
+pub struct OpenOptions { both: bool, skip_check: bool }
+impl OpenOptions {
+    pub fn new() -> Self { OpenOptions { both: false, skip_check: false } }
+    pub fn read_write(&mut self, yes: bool) -> &mut Self { self.both = yes; self }
+    pub fn unchecked(&mut self, yes: bool) -> &mut Self { self.skip_check = yes; self }
+
+    fn open<const N: usize>(&self, path: &[u8; N], access: u32) -> Result<OwnedFd, isize> {
+        let name = match crate::fs::path(path) { Ok(p) => p, Err(e) => return Err(e) };
+        let flags = NONBLOCK_CLOEXEC | (if self.both { 2 } else { access });
+        // The checked path includes a terminating NUL. Never create or truncate.
+        let rc = unsafe { os::openat(crate::fs::CWD, &raw const name[0], flags, 0, N + 1) };
+        if rc < 0 { return Err(rc); }
+        let fd = OwnedFd { fd: rc as u32 };
+        if !self.skip_check {
+            if let Err(e) = fd.check() { return Err(e); }
+        }
+        Ok(fd)
+    }
+
+    pub fn open_sender<const N: usize>(&self, path: &[u8; N]) -> Result<Sender, isize> {
+        match self.open(path, 1) { Ok(inner) => Ok(Sender { inner }), Err(e) => Err(e) }
+    }
+    pub fn open_receiver<const N: usize>(&self, path: &[u8; N]) -> Result<Receiver, isize> {
+        match self.open(path, 0) { Ok(inner) => Ok(Receiver { inner }), Err(e) => Err(e) }
+    }
+}
+
+macro_rules! endpoint {
+    ($name:ident, $write:expr, $interest:ident, $wait:ident, $poll:ident) => {
+        impl $name {
+            pub fn from_owned_fd(fd: OwnedFd) -> Result<Self, isize> {
+                match fd.prepare($write) { Ok(inner) => Ok($name { inner }), Err(e) => Err(e) }
+            }
+            /// The descriptor must already be a nonblocking pipe with the
+            /// correct access mode. The caller guarantees those invariants.
+            pub unsafe fn from_owned_fd_unchecked(inner: OwnedFd) -> Result<Self, isize> {
+                Ok($name { inner })
+            }
+            pub fn as_raw_fd(&self) -> u32 { self.inner.fd }
+            pub fn into_nonblocking_fd(self) -> Result<OwnedFd, isize> { Ok(self.inner) }
+            pub fn into_blocking_fd(self) -> Result<OwnedFd, isize> { self.inner.mode(false) }
+
+            pub async fn ready(&self, interest: Interest) -> Result<Ready, isize> {
+                if interest.0 & $interest == 0 { return Err(-22); }
+                Event { fd: self.inner.fd, flags: $interest }.await
+            }
+            pub async fn $wait(&self) -> Result<(), isize> {
+                Readiness { fd: self.inner.fd, flags: $interest }.await
+            }
+            pub fn $poll(&self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+                poll_ready(self.inner.fd, $interest, cx)
+            }
+            pub fn try_io<T>(&self, f: fn(u32) -> Result<T, isize>) -> Result<T, isize> {
+                match probe(self.inner.fd, $interest) { Ok(_) => f(self.inner.fd), Err(e) => Err(e) }
+            }
+        }
+    };
+}
+
+endpoint!(Sender, true, WRITABLE, writable, poll_write_ready);
+endpoint!(Receiver, false, READABLE, readable, poll_read_ready);
+
+impl Receiver {
+    fn read_range<const N: usize>(&self, buf: &mut [u8; N], offset: usize, len: usize) -> Result<usize, isize> {
+        if offset > N || len > N - offset { return Err(-22); }
+        if len == 0 { return Ok(0); }
+        // Before a FIFO has ever had a writer, Linux read returns zero
+        // without POLLHUP. Wait for data or an actual writer disconnect.
+        if let Err(e) = probe(self.inner.fd, READABLE) { return Err(e); }
+        // A live nonblocking fd writes only into the checked range.
+        size(unsafe { os::read(self.inner.fd, &raw mut buf[offset], len) })
+    }
+    pub fn try_read<const N: usize>(&self, buf: &mut [u8; N]) -> Result<usize, isize> {
+        self.read_range(buf, 0, N)
+    }
+}
+
+impl Sender {
+    fn write_range<const N: usize>(&self, buf: &[u8; N], offset: usize, len: usize) -> Result<usize, isize> {
+        if offset > N || len > N - offset { return Err(-22); }
+        if len == 0 { return Ok(0); }
+        // A single write preserves Linux PIPE_BUF atomicity. The runtime
+        // ignores SIGPIPE so a dropped reader reports -EPIPE.
+        size(unsafe { os::write(self.inner.fd, &raw const buf[offset], len) })
+    }
+    pub fn try_write<const N: usize>(&self, buf: &[u8; N], len: usize) -> Result<usize, isize> {
+        self.write_range(buf, 0, len)
+    }
+}
+
+impl AsyncRead for Receiver {
+    fn poll_read<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; N])
+        -> Poll<Result<usize, isize>> {
+        self.poll_read_range(cx, buf, 0, N)
+    }
+    fn poll_read_range<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; N],
+        offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+        poll_result(self.read_range(buf, offset, len), self.inner.fd, READABLE, cx)
+    }
+}
+
+impl AsyncWrite for Sender {
+    fn poll_write<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &[u8; N],
+        offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+        poll_result(self.write_range(buf, offset, len), self.inner.fd, WRITABLE, cx)
+    }
+}
+
+impl Sender {
+    pub fn try_write_vectored<const N: usize>(&self, bufs: &[crate::io::IoSlice<'_>; N]) -> Result<usize, isize> {
+        crate::net::write_vectored(self.inner.fd, bufs)
+    }
+}
+
+impl Receiver {
+    pub fn try_read_vectored<const N: usize>(&self, bufs: &mut [crate::io::IoSliceMut<'_>; N]) -> Result<usize, isize> {
+        crate::net::read_vectored(self.inner.fd, bufs)
+    }
+}

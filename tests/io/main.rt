@@ -1,4 +1,7 @@
-use rokio::io::{AsyncRead, AsyncWrite, AsyncReadExt, AsyncWriteExt, copy, empty, repeat, sink};
+mod adapters;
+mod lines;
+mod memory;
+use rokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader, BufWriter, AsyncRead, AsyncWrite, AsyncReadExt, AsyncWriteExt, copy, empty, repeat, sink};
 
 #[derive(Drop)]
 struct ShortReader { next: u8, pause: bool }
@@ -43,6 +46,15 @@ impl AsyncWrite for Writer {
 }
 
 async fn exercise() -> u8 {
+    let whole = whole_stream().await; if whole != 0 { return whole; }
+    match rokio::time::timeout(1000, adapters::run()).await { Ok(0) => {}, Ok(n) => return n, _ => return 200 }
+    let rc = lines::run().await;
+    if rc != 0 { return rc; }
+    match rokio::time::timeout(1000, memory::run()).await { Ok(0) => {}, Ok(n) => return n, _ => return 190 }
+    let code = buffered().await;
+    if code != 0 { return code; }
+    let result = numbers().await;
+    if result != 0 { return result; }
     let mut reader = ShortReader { next: 0, pause: true };
     let mut bytes = [255u8; 5];
     match reader.read_exact(&mut bytes).await { Ok(5) => {}, _ => return 1 }
@@ -83,4 +95,127 @@ async fn exercise() -> u8 {
 
 fn main() -> u8 {
     match rokio::block_on(exercise()) { Ok(code) => code, Err(_) => 99 }
+}
+
+#[derive(Drop)]
+struct Capture { data: [u8; 32], len: usize }
+
+impl AsyncWrite for Capture {
+    fn poll_write<const N: usize>(&mut self, _cx: &mut Context<'_>, bytes: &[u8; N],
+        offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+        if self.len == 32 || offset >= N || len == 0 { return Poll::Ready(Err(-22)); }
+        self.data[self.len] = bytes[offset];
+        self.len += 1;
+        Poll::Ready(Ok(1))
+    }
+}
+
+async fn numbers() -> u8 {
+    let mut reader = ShortReader { next: 0, pause: true };
+    match reader.read_u16().await { Ok(1) => {}, _ => return 51 }
+    match reader.read_i16_le().await { Ok(770) => {}, _ => return 52 }
+    match reader.read_u32().await { Ok(0x04050607) => {}, _ => return 53 }
+    match reader.read_u8().await { Err(-61) => {}, _ => return 54 }
+    let mut negative = repeat(255);
+    match negative.read_i128_le().await { Ok(-1) => {}, _ => return 55 }
+    let mut capture = Capture { data: [0u8; 32], len: 0 };
+    if let Err(_) = capture.write_i16(-2).await { return 56; }
+    if let Err(_) = capture.write_u32_le(0x01020304).await { return 57; }
+    if let Err(_) = capture.write_f32(f32::from_bits(0x80000000)).await { return 58; }
+    if capture.len != 10 || capture.data[0] != 255 || capture.data[1] != 254 { return 59; }
+    if capture.data[2] != 4 || capture.data[5] != 1 || capture.data[6] != 128 { return 60; }
+    0
+}
+
+async fn buffered() -> u8 {
+    let rc = delimiters().await;
+    if rc != 0 { return rc; }
+    let mut reader = BufReader::<_, 4>::new(repeat(7).take(5));
+    let mut data = [0u8; 2];
+    match reader.read(&mut data).await { Ok(2) => {}, _ => return 220 }
+    if reader.buffer().2 != 2 || reader.get_ref().limit() != 1 { return 221; }
+    match reader.read(&mut data).await { Ok(2) => {}, _ => return 222 }
+    match reader.read(&mut data).await { Ok(1) => {}, _ => return 223 }
+    match reader.read(&mut data).await { Ok(0) => {}, _ => return 224 }
+    if data[0] != 7 { return 225; }
+    let mut writer = BufWriter::<_, 4>::new(Writer {
+        n: 0, flushed: false, closed: false, block: true, zero: false,
+    });
+    if let Err(_) = writer.write_all(&[42u8; 3], 3).await { return 226; }
+    if writer.buffer().2 != 3 || writer.get_ref().n != 0 { return 227; }
+    if let Err(_) = writer.write_all(&[42u8; 2], 2).await { return 228; }
+    if writer.get_ref().n != 3 || writer.buffer().2 != 2 { return 229; }
+    writer.get_mut().zero = true;
+    match writer.flush().await { Err(-32) => {}, _ => return 230 }
+    if writer.buffer().2 != 2 { return 231; }
+    writer.get_mut().zero = false;
+    if let Err(_) = writer.shutdown().await { return 232; }
+    let inner = writer.into_inner();
+    if !inner.closed || inner.n != 5 { return 233; }
+    0
+}
+
+async fn delimiters() -> u8 {
+    let mut r = BufReader::<_, 4>::new(repeat(42).take(6));
+    match r.fill_buf().await { Ok(4) => {}, _ => return 190 }
+    r.consume(1);
+    match r.fill_buf().await { Ok(3) => {}, _ => return 191 }
+    let mut out = [0u8; 4];
+    let mut n = 1usize;
+    match r.read_until(42, &mut out, &mut n).await { Ok(1) => {}, _ => return 192 }
+    if n != 2 || out[0] != 0 || out[1] != 42 { return 193; }
+    match r.read_until(0, &mut out, &mut n).await { Err(-28) => {}, _ => return 194 }
+    if n != 4 || r.buffer().2 != 2 { return 195; }
+    n = 0;
+    match r.read_until(0, &mut out, &mut n).await { Ok(2) => {}, _ => return 196 }
+    match r.read_until(0, &mut out, &mut n).await { Ok(0) => {}, _ => return 197 }
+    let mut slow = BufReader::<_, 3>::new(ShortReader { next: 0, pause: false });
+    n = 0;
+    if let Ok(_) = rokio::time::timeout(0, slow.read_until(3, &mut out, &mut n)).await { return 198; }
+    if n != 1 { return 199; }
+    match slow.read_until(3, &mut out, &mut n).await { Ok(3) => {}, _ => return 200 }
+    if n != 4 || out[0] != 0 || out[1] != 1 || out[2] != 2 || out[3] != 3 { return 201; }
+    0
+}
+
+#[derive(Drop)]
+struct Interrupted { state: u8 }
+impl AsyncRead for Interrupted {
+    fn poll_read<const N: usize>(&mut self, _cx: &mut Context<'_>, buf: &mut [u8; N])
+        -> Poll<Result<usize, isize>> {
+        if N == 0 { return Poll::Ready(Ok(0)); }
+        if self.state == 0 { self.state = 1; return Poll::Ready(Err(-4)); }
+        if self.state == 1 { self.state = 2; buf[0] = 97; return Poll::Ready(Ok(1)); }
+        Poll::Ready(Err(-5))
+    }
+}
+
+async fn whole_stream() -> u8 {
+    let mut out = [0u8; 9];
+    out[0] = 65;
+    let mut n = 1usize;
+    let mut rd = ShortReader { next: 0, pause: false };
+    if let Ok(_) = rokio::time::timeout(0, rd.read_to_end(&mut out, &mut n)).await { return 221; }
+    if n != 2 || out[1] != 0 { return 222; }
+    match rd.read_to_end(&mut out, &mut n).await { Ok(7) => {}, _ => return 223 }
+    if n != 9 || out[0] != 65 || out[8] != 7 { return 224; }
+    match rd.read_to_end(&mut out, &mut n).await { Ok(0) => {}, _ => return 225 }
+    let mut extra = repeat(5).take(2);
+    match extra.read_to_end(&mut out, &mut n).await { Err(-105) => {}, _ => return 226 }
+    if extra.limit() != 1 { return 227; }
+    n = 1;
+    let mut valid = repeat(195).take(1).chain(repeat(169).take(1));
+    match valid.read_to_string(&mut out, &mut n).await { Ok(2) => {}, _ => return 228 }
+    if n != 3 || out[1] != 195 || out[2] != 169 { return 229; }
+    let mut invalid = repeat(169).take(1);
+    match invalid.read_to_string(&mut out, &mut n).await { Err(-84) => {}, _ => return 230 }
+    let mut text = Interrupted { state: 0 };
+    match text.read_to_string(&mut out, &mut n).await { Err(-5) => {}, _ => return 231 }
+    if n != 3 || out[0] != 65 || out[2] != 169 { return 232; }
+    let mut raw = Interrupted { state: 0 };
+    match raw.read_to_end(&mut out, &mut n).await { Err(-5) => {}, _ => return 233 }
+    if n != 4 || out[3] != 97 { return 234; }
+    n = 10;
+    match rd.read_to_end(&mut out, &mut n).await { Err(-22) => {}, _ => return 235 }
+    0
 }

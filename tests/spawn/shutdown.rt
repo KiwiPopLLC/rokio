@@ -1,0 +1,95 @@
+use core::{worker, UnsafeCell};
+use rokio::runtime::{Builder, Handle};
+use rokio::task::{BlockingJoinHandle, spawn_blocking, yield_now};
+use rokio::time::{Duration, Instant};
+use rokio::fs::{self, File};
+use rokio::io::AsyncWriteExt;
+
+// Use atomics only. A new driver must be able to run a worker and release
+// this one even if both pools have a thread limit of one.
+static GATE: UnsafeCell<u32> = UnsafeCell::new(0);
+
+fn wait(value: u32) -> u32 {
+    unsafe {
+        worker::store(GATE.get(), 1);
+        while worker::load(GATE.get()) == 1 { worker::wait(GATE.get(), 1); }
+    }
+    value
+}
+
+fn release() {
+    unsafe { worker::store(GATE.get(), 2); }
+    worker::wake_all(GATE.get());
+}
+
+fn identity(n: u32) -> u32 { n }
+
+#[derive(Drop)]
+struct Jobs {
+    running: BlockingJoinHandle<u32, u32>,
+    queued: BlockingJoinHandle<u32, u32>,
+    canceled: BlockingJoinHandle<u32, u32>,
+}
+
+async fn schedule(mut file: File) -> Result<Jobs, u8> {
+    let running = unsafe { spawn_blocking(wait, 42) };
+    while unsafe { worker::load(GATE.get()) } == 0 {
+        if running.is_finished() { return Err(141); }
+        yield_now().await;
+    }
+    let queued = unsafe { spawn_blocking(identity, 77) };
+    if let Err(_) = file.write_all(b"ok", 2).await { release(); return Err(142); }
+    let canceled = unsafe { spawn_blocking(identity, 99) };
+    canceled.abort();
+    Ok(Jobs { running, queued, canceled })
+}
+
+async fn check(jobs: Jobs) -> u8 {
+    let h = match Handle::current() { Ok(h) => h, _ => { release(); return 143; } };
+    if h.metrics().num_blocking_threads() != 0 || jobs.running.is_finished() {
+        release();
+        return 144;
+    }
+    let fresh = unsafe { spawn_blocking(identity, 7) };
+    let answer = fresh.await;
+    release();
+    match answer { Ok(7) => {}, _ => return 145 }
+    match jobs.running.await { Ok(42) => {}, _ => return 146 }
+    match jobs.queued.await { Ok(77) => {}, _ => return 147 }
+    match jobs.canceled.await { Err(e) => if !e.is_cancelled() { return 148; }, _ => return 149 }
+    let mut data = [0u8; 3];
+    match fs::read(b".rokio-shutdown-test", &mut data).await {
+        Ok(2) => if data[0] != b'o' || data[1] != b'k' { return 150; }, _ => return 151,
+    }
+    0
+}
+
+fn round(file: File, background: bool) -> u8 {
+    unsafe { worker::store(GATE.get(), 0); }
+    let mut b = Builder::new_current_thread();
+    let rt = match b.max_blocking_threads(1).start_paused(true).build() {
+        Ok(rt) => rt, _ => return 152,
+    };
+    let rt = if background { rt.shutdown_background() }
+        else { rt.shutdown_timeout(Duration::from_millis(5)) };
+    let start = Instant::now();
+    let jobs = match rt.spawn(yield_now()).block_on(schedule(file)) {
+        Ok(Ok(j)) => j, Ok(Err(n)) => return n, _ => { release(); return 153; },
+    };
+    if !background && start.elapsed().as_millis() < 5 { release(); return 154; }
+    let next = match b.start_paused(false).build() { Ok(rt) => rt, _ => { release(); return 155; } };
+    match next.block_on(check(jobs)) { Ok(n) => n, _ => { release(); 156 } }
+}
+
+pub fn run() -> u8 {
+    let path = b".rokio-shutdown-test";
+    let mut i = 0usize;
+    while i < 2 {
+        let file = match rokio::block_on(File::create_new(path)) { Ok(Ok(f)) => f, _ => return 157 };
+        let n = round(file, i == 0);
+        match rokio::block_on(fs::remove_file(path)) { Ok(Ok(())) => {}, _ => return 158 }
+        if n != 0 { return n; }
+        i += 1;
+    }
+    0
+}

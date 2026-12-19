@@ -1,0 +1,194 @@
+// Local fixture. No upstream DNS or machine-specific hosts entries needed.
+use core::Option::Some;
+use rokio::net::{lookup_host_with, SocketAddr, TcpStream, TcpListener, UdpSocket};
+
+fn append<const N: usize>(packet: &mut [u8; 256], start: usize, bytes: &[u8; N]) -> usize {
+    let mut i = 0usize;
+    while i < N { packet[start + i] = bytes[i]; i += 1; }
+    start + N
+}
+
+async fn serve(mut socket: UdpSocket, mode: u8) -> bool {
+    let mut kind = 1u8;
+    loop {
+        let mut packet = [0u8; 256];
+        let (n, client) = match socket.recv_from(&mut packet).await { Ok(v) => v, _ => return false };
+        // 12-byte header, api.test, type and class.
+        if n != 26 || packet[2] != 1 || packet[5] != 1 || packet[23] != kind { return false; }
+        let mut expected = [0u8; 256];
+        append(&mut expected, 12, b"\x03api\x04test\x00");
+        let mut i = 12usize;
+        while i < 22 { if packet[i] != expected[i] { return false; } i += 1; }
+        packet[2] = 129;
+        packet[3] = 128;
+        let mut end = n;
+        if mode == 1 { packet[3] = 131; }
+        else if mode == 2 {
+            // Self-referential compression pointer.
+            packet[7] = 1;
+            end = append(&mut packet, n, &[192u8,26]);
+        } else if mode == 3 {
+            packet[13] = b'x';
+        } else if mode == 4 {
+            packet[2] = 131;
+        } else {
+            packet[7] = 2;
+            // CNAME api.test -> srv.test. The next RR points into RDATA.
+            end = append(&mut packet, n, &[192u8,12,0,5,0,1,0,0,0,10,0,6,3,115,114,118,192,16]);
+            if kind == 1 {
+                end = append(&mut packet, end, &[192u8,38,0,1,0,1,0,0,0,10,0,4,127,0,0,1]);
+                if mode == 5 { packet[7] = 3; }
+            } else {
+                end = append(&mut packet, end, &[192u8,38,0,28,0,1,0,0,0,10,0,16]);
+                end = append(&mut packet, end, &[0u8,0,0,0,0,0,0,0,0,0,0,0,0,0,0,1]);
+                if mode == 5 { packet[7] = 3; }
+            }
+            // A stray response from the correct port must be ignored.
+            packet[0] = packet[0] ^ 1;
+            if let Err(_) = socket.send_to(&packet, end, client).await { return false; }
+            packet[0] = packet[0] ^ 1;
+        }
+        if let Err(_) = socket.send_to(&packet, end, client).await { return false; }
+        if kind == 28 || mode == 1 { return true; }
+        kind = 28;
+    }
+}
+
+async fn nameserver(mode: u8) -> Result<(SocketAddr, rokio::task::JoinHandle<bool>), isize> {
+    let socket = match UdpSocket::bind(0u16).await { Ok(s) => s, Err(e) => return Err(e) };
+    let server = match socket.local_addr() { Ok(s) => s, Err(e) => return Err(e) };
+    Ok((server, rokio::spawn(serve(socket, mode))))
+}
+
+pub async fn run() -> u8 {
+    let rc = lists().await; if rc != 0 { return rc; }
+    let (server, task) = match nameserver(0).await { Ok(v) => v, _ => return 181 };
+    let mut hosts = match lookup_host_with(b"Api.TeSt.:3030", server).await { Ok(v) => v, _ => return 182 };
+    match task.await { Ok(true) => {}, _ => return 183 }
+    match hosts.next() { Some(a) => if a.port() != 3030 || a.ip()[0] != 127 { return 184; }, _ => return 185 }
+    match hosts.next() { Some(a) => if a.port() != 3030 || !a.is_ipv6() { return 186; }, _ => return 187 }
+    if let Some(_) = hosts.next() { return 188; }
+    let mut mode = 1u8;
+    while mode <= 5 {
+        if mode == 4 { mode += 1; continue; }
+        let (server, task) = match nameserver(mode).await { Ok(v) => v, _ => return 189 };
+        let expected = if mode == 1 { -2isize } else { -71 };
+        match lookup_host_with((b"api.test", 80u16), server).await {
+            Err(e) => if e != expected { return 190 + mode; }, _ => return 196,
+        }
+        match task.await { Ok(true) => {}, _ => return 197 }
+        mode += 1;
+    }
+    let rc = truncated().await; if rc != 0 { return rc; }
+    let silent = match UdpSocket::bind(0u16).await { Ok(s) => s, _ => return 198 };
+    let addr = match silent.local_addr() { Ok(a) => a, _ => return 199 };
+    match rokio::time::timeout(10u32, lookup_host_with(b"api.test:80", addr)).await {
+        Err(_) => {}, _ => return 200,
+    }
+    if let Ok(_) = lookup_host_with(b"api..test:80", addr).await { return 201; }
+    if let Ok(_) = lookup_host_with(b"bad-.test:80", addr).await { return 202; }
+    let listener = match TcpListener::bind(b"[::1]:0").await {
+        Ok(l) => l, Err(-97) => return 0, Err(-99) => return 0, _ => return 203,
+    };
+    let port = match listener.local_addr() { Ok(a) => a.port(), _ => return 204 };
+    let (server, task) = match nameserver(0).await { Ok(v) => v, _ => return 205 };
+    let hosts = match lookup_host_with((b"api.test", port), server).await { Ok(v) => v, _ => return 206 };
+    match task.await { Ok(true) => {}, _ => return 207 }
+    let stream = match TcpStream::connect(hosts).await { Ok(v) => v, _ => return 208 };
+    match stream.peer_addr() { Ok(a) => if a.is_ipv6() { 0 } else { 209 }, _ => 210 }
+}
+
+// Only requested in an isolated namespace with the fixture resolver and
+// hosts entry. The normal suite never depends on the machine's network.
+pub async fn system() -> u8 {
+    let mut hosts = match rokio::net::lookup_host(b"RoKio.Fixture:99").await { Ok(v) => v, _ => return 211 };
+    match hosts.next() { Some(a) => if a.port() != 99 || a.ip()[3] != 3 { return 212; }, _ => return 213 }
+    let mut dns = match rokio::net::lookup_host(b"api.test:8080").await { Ok(v) => v, _ => return 214 };
+    match dns.next() { Some(a) => if a.port() != 8080 || a.ip()[0] != 127 { return 215; }, _ => return 216 }
+    match dns.next() { Some(a) => if a.is_ipv6() { 0 } else { 217 }, _ => 218 }
+}
+
+pub fn requested() -> bool {
+    let args = core::process::arguments();
+    let mut i = 0usize;
+    while i < args.len() && args.byte(i) != 0 { i += 1; }
+    if i + 12 != args.len() { return false; }
+    let mut j = 0usize;
+    while j < 10 {
+        if args.byte(i + j + 1) != b"--resolver"[j] { return false; }
+        j += 1;
+    }
+    true
+}
+
+async fn lists() -> u8 {
+    use rokio::net::lookup_host;
+    let local = SocketAddr::new([127u8,0,0,1], 8080);
+    let mut padded = match lookup_host((b"localhost:bad", 9usize, 81u16)).await {
+        Ok(v) => v, _ => return 235,
+    };
+    match padded.next() { Some(a) => if a.port() != 81 || a.ip()[0] != 127 { return 236; }, _ => return 237 }
+    match lookup_host((b"::1", 4usize, 80u16)).await { Err(-22) => {}, _ => return 238 }
+    match lookup_host((b"unused", 0usize, 80u16)).await { Err(-22) => {}, _ => return 239 }
+    let mut v6 = match lookup_host((b"::1x", 3usize, 82u16)).await { Ok(v) => v, _ => return 240 };
+    match v6.next() { Some(a) => if a.port() != 82 || !a.is_ipv6() { return 241; }, _ => return 242 }
+    let empty = [local; 0];
+    let mut iter = match lookup_host(&empty).await { Ok(v) => v, _ => return 220 };
+    if let Some(_) = iter.next() { return 221; }
+    match TcpStream::connect(&empty).await { Err(-22) => {}, _ => return 222 }
+    let too_many = [local; 17];
+    match lookup_host(&too_many).await { Err(-105) => {}, _ => return 223 }
+    let mut ip = [0u8; 16];
+    ip[15] = 1;
+    let mut v6 = match lookup_host((ip, 3000u16)).await { Ok(v) => v, _ => return 224 };
+    let other = match v6.next() { Some(a) => a, _ => return 225 };
+    let pair = [local, other];
+    let mut both = match lookup_host(&pair).await { Ok(v) => v, _ => return 226 };
+    match both.next() { Some(a) => if a.port() != 8080 || a.is_ipv6() { return 227; }, _ => return 228 }
+    match both.next() { Some(a) => if a.port() != 3000 || !a.is_ipv6() { return 229; }, _ => return 230 }
+    if let Some(_) = both.next() { return 231; }
+    let mut local = match lookup_host(b"LOCALHOST.:80").await { Ok(v) => v, _ => return 232 };
+    match local.next() { Some(a) => if a.ip()[0] == 127 { 0 } else { 233 }, _ => 234 }
+}
+
+async fn fallback(listener: TcpListener) -> bool {
+    use rokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut i = 0usize;
+    while i < 2 {
+        let mut conn = match listener.accept().await { Ok(s) => s, _ => return false };
+        match conn.read_u16().await { Ok(26) => {}, _ => return false }
+        let mut question = [0u8; 26];
+        if let Err(_) = conn.read_exact(&mut question).await { return false; }
+        question[2] = 129;
+        question[3] = 128;
+        if i == 0 { question[7] = 1; }
+        let len = if i == 0 { 42u16 } else { 26u16 };
+        if let Err(_) = conn.write_u16(len).await { return false; }
+        if let Err(_) = conn.write_all(&question, 26).await { return false; }
+        if i == 0 {
+            rokio::task::yield_now().await;
+            let answer = [192u8,12,0,1,0,1,0,0,0,10,0,4,127,0,0,9];
+            if let Err(_) = conn.write_all(&answer, 16).await { return false; }
+        }
+        i += 1;
+    }
+    true
+}
+
+async fn truncated() -> u8 {
+    let mut tries = 0usize;
+    while tries < 8 {
+        tries += 1;
+        let listener = match TcpListener::bind_loopback(0) { Ok(l) => l, _ => return 235 };
+        let addr = match listener.local_addr() { Ok(a) => a, _ => return 236 };
+        let socket = match UdpSocket::bind(addr).await { Ok(s) => s, Err(-98) => continue, _ => return 237 };
+        let udp = rokio::spawn(serve(socket, 4));
+        let tcp = rokio::spawn(fallback(listener));
+        let mut hosts = match lookup_host_with(b"api.test:88", addr).await { Ok(h) => h, _ => return 238 };
+        match hosts.next() { Some(a) => if a.ip()[3] != 9 || a.port() != 88 { return 239; }, _ => return 240 }
+        if let Some(_) = hosts.next() { return 241; }
+        match udp.await { Ok(true) => {}, _ => return 242 }
+        match tcp.await { Ok(true) => return 0, _ => return 243 }
+    }
+    244
+}

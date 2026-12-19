@@ -1,0 +1,115 @@
+use super::{SslStream, ffi::*};
+use rokio::io::{AsyncRead, AsyncWrite};
+
+const WANT_READ: i32 = 2;
+const WANT_WRITE: i32 = 3;
+const ZERO_RETURN: i32 = 6;
+
+impl SslStream {
+    fn retry<T>(&mut self, cx: &mut Context<'_>, reason: i32) -> Poll<Result<T, isize>> {
+        let ready = match reason {
+            WANT_READ => self.socket.poll_read_ready(cx),
+            WANT_WRITE => self.socket.poll_write_ready(cx),
+            _ => { self.failed = true; return Poll::Ready(Err(-71)); }
+        };
+        match ready {
+            Poll::Ready(Err(e)) => { self.failed = true; Poll::Ready(Err(e)) }
+            Poll::Ready(Ok(())) => { cx.wake_by_ref(); Poll::Pending }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    // Keep the same bytes until SSL_write_ex succeeds. Partial write mode
+    // is disabled. A canceled flush can resume after the stream moves.
+    fn submit(&mut self) -> i32 {
+        if self.used == 0 { return 0; }
+        let mut n = 0usize;
+        let ssl = self.session.ssl;
+        // used is bounded by queued.len and the caller retains no buffer.
+        unsafe {
+            ERR_clear_error();
+            let rc = SSL_write_ex(ssl, &raw const self.queued[0], self.used, &raw mut n);
+            if rc != 1 { return SSL_get_error(ssl, rc); }
+        }
+        if n != self.used { return -1; }
+        self.used = 0;
+        0
+    }
+}
+
+impl AsyncWrite for SslStream {
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        if self.failed { return Poll::Ready(Err(-71)); }
+        let code = self.submit();
+        if code == 0 { Poll::Ready(Ok(())) } else { self.retry(cx, code) }
+    }
+
+    fn poll_write<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &[u8; N],
+        offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+        if offset > N || len > N - offset { return Poll::Ready(Err(-22)); }
+        if len == 0 { return Poll::Ready(Ok(0)); }
+        if self.closed { return Poll::Ready(Err(-32)); }
+        match self.poll_flush(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            _ => {},
+        }
+        let size = if len > 4096 { 4096usize } else { len };
+        let mut i = 0usize;
+        while i < size { self.queued[i] = buf[offset + i]; i += 1; }
+        self.used = size;
+        match self.submit() {
+            0 | WANT_READ | WANT_WRITE => Poll::Ready(Ok(size)),
+            _ => { self.failed = true; Poll::Ready(Err(-71)) }
+        }
+    }
+
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        if self.closed { return Poll::Ready(Ok(())); }
+        match self.poll_flush(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            _ => {},
+        }
+        let ssl = self.session.ssl;
+        // Zero means our close_notify was sent. Do not wait for the peer.
+        let reason = unsafe {
+            ERR_clear_error();
+            let rc = SSL_shutdown(ssl);
+            if rc >= 0 { 0 } else { SSL_get_error(ssl, rc) }
+        };
+        if reason != 0 { return self.retry(cx, reason); }
+        self.closed = true;
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncRead for SslStream {
+    fn poll_read<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; N])
+        -> Poll<Result<usize, isize>> {
+        self.poll_read_range(cx, buf, 0, N)
+    }
+
+    fn poll_read_range<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; N],
+        offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+        if offset > N || len > N - offset { return Poll::Ready(Err(-22)); }
+        if len == 0 { return Poll::Ready(Ok(0)); }
+        match self.poll_flush(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            _ => {},
+        }
+        let mut n = 0usize;
+        let ssl = self.session.ssl;
+        // OpenSSL may already have decrypted bytes. Try it before polling
+        // the descriptor. The validated output range is exclusively borrowed.
+        let reason = unsafe {
+            ERR_clear_error();
+            let rc = SSL_read_ex(ssl, &raw mut buf[offset], len, &raw mut n);
+            if rc == 1 { return Poll::Ready(Ok(n)); }
+            SSL_get_error(ssl, rc)
+        };
+        if reason == ZERO_RETURN { return Poll::Ready(Ok(0)); }
+        self.retry(cx, reason)
+    }
+}

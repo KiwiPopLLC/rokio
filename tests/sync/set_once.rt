@@ -1,0 +1,44 @@
+use core::Option::{Some, None};
+use rokio::sync::{SetOnce, SetOnceError};
+use rokio::time::{sleep, timeout};
+use rokio::future::join;
+
+async fn publish(cell: &SetOnce<u32>) -> bool {
+    sleep(3).await;
+    match cell.set(42) { Ok(()) => true, _ => false }
+}
+
+async fn checks() -> u8 {
+    let mut cell = SetOnce::<u32>::new();
+    let empty = cell.clone();
+    if cell.initialized() { return 180; }
+    if let Ok(_) = timeout(2, cell.wait()).await { return 181; }
+    let ((a, b), won) = join(join(cell.wait(), cell.wait()), publish(&cell)).await;
+    if !won || *a != 42 || *b != 42 || !cell.initialized() { return 182; }
+    match cell.set(9) { Err(SetOnceError(9)) => {}, _ => return 183 }
+    if empty.initialized() { return 184; }
+    let snapshot = cell.clone();
+    match cell.get_mut() { Some(value) => *value += 1, None => return 185 }
+    if *snapshot.wait().await != 42 || *cell.wait().await != 43 { return 186; }
+    match cell.into_inner() { Some(43) => {}, _ => return 187 }
+    let ready = SetOnce::new_with(Some(8u32));
+    if *ready.wait().await != 8 { return 188; }
+    let unused = SetOnce::<u32>::default();
+    match unused.into_inner() { None => 0, Some(_) => 189 }
+}
+
+struct Probe<'a> { drops: &'a mut u32 }
+impl<'a> Drop for Probe<'a> {
+    fn drop(&mut self) { *self.drops += 1; }
+}
+
+pub fn run() -> u8 {
+    let mut a = 0u32;
+    let mut b = 0u32;
+    {
+        let cell = SetOnce::from(Probe { drops: &mut a });
+        match cell.set(Probe { drops: &mut b }) { Err(SetOnceError(v)) => {}, _ => return 190 }
+    }
+    if a != 1 || b != 1 { return 191; }
+    match rokio::block_on(timeout(500, checks())) { Ok(Ok(n)) => n, _ => 192 }
+}

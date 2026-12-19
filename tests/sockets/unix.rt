@@ -1,0 +1,111 @@
+use rokio::io::Interest;
+use rokio::net::{UnixListener, UnixStream};
+use rokio::net::unix::SocketAddr;
+use rokio::io::{AsyncReadExt, AsyncWriteExt};
+use rokio::time::timeout;
+
+async fn transfer(mut client: UnixStream, mut server: UnixStream) -> u8 {
+    use rokio::io::{IoSlice, IoSliceMut};
+    let parts = [IoSlice::new(b"one"), IoSlice::new(b"2")];
+    match client.try_write_vectored(&parts) { Ok(4) => {}, _ => return 230 }
+    if let Err(_) = server.readable().await { return 231; }
+    let mut a = [0u8; 2];
+    let mut b = [0u8; 2];
+    match server.try_read_vectored(&mut [IoSliceMut::new(&mut a), IoSliceMut::new(&mut b)]) {
+        Ok(4) => {}, _ => return 232,
+    }
+    if a[0] != 111 || a[1] != 110 || b[0] != 101 || b[1] != 50 { return 233; }
+    let mut data = [0u8; 5];
+    match server.try_read(&mut data) { Err(-11) => {}, _ => return 141 }
+    if let Ok(_) = timeout(2, server.read(&mut data)).await { return 142; }
+    if let Err(_) = client.write_all(b"hello", 5).await { return 143; }
+    if let Err(_) = client.shutdown().await { return 144; }
+    match server.ready(Interest::READABLE).await {
+        Ok(ev) => if !ev.is_read_closed() || !ev.is_readable() { return 221; }, _ => return 222,
+    }
+    if let Err(_) = server.read_exact(&mut data).await { return 145; }
+    if data[0] != 104 || data[4] != 111 { return 146; }
+    match server.read(&mut data).await { Ok(0) => {}, _ => return 147 }
+    match server.try_write(b"ack", 3) { Ok(3) => {}, _ => return 148 }
+    match client.read(&mut data).await { Ok(3) => if data[2] != 107 { return 149; }, _ => return 150 }
+    0
+}
+
+async fn pathname(listener: &UnixListener) -> u8 {
+    if let Ok(_) = timeout(2, listener.accept()).await { return 151; }
+    let client = match UnixStream::connect(b"rokio-test-uds.sock").await { Ok(s) => s, _ => return 152 };
+    let (server, addr) = match listener.accept().await { Ok(v) => v, _ => return 153 };
+    if !addr.is_unnamed() { return 154; }
+    let peer = match client.peer_addr() { Ok(v) => v, _ => return 155 };
+    let mut name = [0u8; 19];
+    match peer.as_pathname(&mut name) { Ok(19) => {}, _ => return 156 }
+    let mut i = 0usize;
+    while i < 19 {
+        if name[i] != b"rokio-test-uds.sock"[i] { return 157; }
+        i += 1;
+    }
+    transfer(client, server).await
+}
+
+pub async fn run() -> u8 {
+    let code = datagrams().await;
+    if code != 0 { return code; }
+    match SocketAddr::from_pathname_prefix(b"a", 2) { Err(-22) => {}, _ => return 201 }
+    match SocketAddr::from_pathname_prefix(b"a\0", 1) { Ok(_) => {}, _ => return 202 }
+    match UnixListener::bind(b"a\0b") { Err(-22) => {}, _ => return 158 }
+    match UnixListener::bind(&[65u8; 108]) { Err(-36) => {}, _ => return 159 }
+    let (a, b) = match UnixStream::pair() { Ok(pair) => pair, _ => return 160 };
+    match a.local_addr() { Ok(addr) => if !addr.is_unnamed() { return 161; }, _ => return 162 }
+    let code = transfer(a, b).await;
+    if code != 0 { return code; }
+    let path = b"rokio-test-uds.sock";
+    let listener = match UnixListener::bind(path) { Ok(l) => l, _ => return 163 };
+    let code = pathname(&listener).await;
+    if let Err(_) = rokio::fs::remove_file(path).await { return 164; }
+    if code != 0 { return code; }
+    match UnixStream::connect(path).await { Err(-2) => {}, _ => return 165 }
+    let addr = match SocketAddr::from_abstract_name(b"rokio\0abstract") { Ok(v) => v, _ => return 166 };
+    let l = match UnixListener::bind_addr(&addr) { Ok(l) => l, _ => return 167 };
+    match UnixListener::bind_addr(&addr) { Err(-98) => {}, _ => return 168 }
+    let bound = match l.local_addr() { Ok(v) => v, _ => return 169 };
+    let mut small = [0u8; 2];
+    match bound.as_abstract_name(&mut small) { Err(-28) => {}, _ => return 170 }
+    let mut name = [0u8; 14];
+    match bound.as_abstract_name(&mut name) { Ok(14) => if name[5] != 0 { return 171; }, _ => return 172 }
+    let c = match UnixStream::connect_addr(&bound).await { Ok(s) => s, _ => return 173 };
+    let s = match l.accept().await { Ok((s, _)) => s, _ => return 174 };
+    transfer(c, s).await
+}
+
+async fn datagrams() -> u8 {
+    use rokio::net::UnixDatagram;
+    let (mut a, mut b) = match UnixDatagram::pair() { Ok(v) => v, _ => return 176 };
+    let mut buf = [0u8; 4];
+    match a.try_recv(&mut buf) { Err(-11) => {}, _ => return 177 }
+    if let Ok(_) = timeout(2, a.recv_from(&mut buf)).await { return 178; }
+    match b.send(b"", 0).await { Ok(0) => {}, _ => return 179 }
+    match a.ready(Interest::READABLE).await {
+        Ok(ev) => if ev.is_read_closed() || !ev.is_readable() { return 223; }, _ => return 224,
+    }
+    match b.send(b"abcdef", 6).await { Ok(6) => {}, _ => return 180 }
+    match a.recv_from(&mut buf).await {
+        Ok((0, addr)) => if !addr.is_unnamed() { return 181; }, _ => return 182,
+    }
+    match a.recv(&mut buf).await { Ok(4) => if buf[3] != 100 { return 183; }, _ => return 184 }
+    match a.try_recv(&mut buf) { Err(-11) => {}, _ => return 185 }
+    let sa = match SocketAddr::from_abstract_name(b"rokio-server") { Ok(v) => v, _ => return 186 };
+    let ca = match SocketAddr::from_abstract_name(b"rokio-client") { Ok(v) => v, _ => return 187 };
+    let mut server = match UnixDatagram::bind(&sa) { Ok(s) => s, _ => return 188 };
+    let mut client = match UnixDatagram::bind(&ca) { Ok(s) => s, _ => return 189 };
+    if let Err(_) = client.connect(&sa) { return 190; }
+    match client.send(b"ECHO", 4).await { Ok(4) => {}, _ => return 191 }
+    let src = match server.recv_from(&mut buf).await { Ok((4, v)) => v, _ => return 192 };
+    match server.send_to(&buf, 4, &src).await { Ok(4) => {}, _ => return 193 }
+    match client.recv(&mut buf).await { Ok(4) => if buf[3] != 79 { return 194; }, _ => return 195 }
+    let mut anon = match UnixDatagram::unbound() { Ok(s) => s, _ => return 196 };
+    match anon.send_to(b"x", 1, &sa).await { Ok(1) => {}, _ => return 197 }
+    match server.recv_from(&mut buf).await {
+        Ok((1, v)) => if !v.is_unnamed() { return 198; }, _ => return 199,
+    }
+    0
+}

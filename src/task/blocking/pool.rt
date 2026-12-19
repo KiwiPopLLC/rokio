@@ -1,0 +1,249 @@
+//! One FIFO per active runtime. Only the driver submits. A worker takes
+//! ownership of a job before invoking it, outside the pool lock.
+use core::{UnsafeCell, worker, mem, Option};
+
+#[derive(Copy, Drop)]
+struct Work { ptr: *mut u8, run: fn(*mut u8, *mut Shared, bool), mandatory: bool }
+fn empty(_ptr: *mut u8, _pool: *mut Shared, _cancel: bool) {}
+
+struct Pool {
+    queue: [Work; 128],
+    head: usize,
+    len: usize,
+    busy: usize,
+    threads: usize,
+    limit: usize,
+    keep_alive: u64,
+    closing: bool,
+    cancel: bool,
+    detached: bool,
+}
+
+// The driver and each live worker own one share. Queue state and the last
+// release are serialized by LOCK. The futex words are accessed atomically
+// even when the queue is locked.
+pub(super) struct Shared { ready: u32, stopped: u32, pool: Pool }
+static LOCK: UnsafeCell<u32> = UnsafeCell::new(0);
+
+#[derive(Copy, Drop)]
+struct Driver { ptr: *mut Shared, limit: usize, keep_alive: u64 }
+#[thread_local]
+static ACTIVE: core::ThreadLocal<Driver>;
+
+fn active_driver() -> *mut Driver {
+    unsafe { ACTIVE.get_or_init(Driver { ptr: 0 as *mut Shared, limit: 0, keep_alive: 0 }) }
+}
+
+fn pages() -> usize { ((mem::size_of::<Shared>() + 4095) / 4096) * 4096 }
+
+// 0 unlocked, 1 uncontended, 2 possibly contended. A waking waiter
+// acquires with 2 so that unlock hands off to the next sleeper.
+struct Guard { ptr: *mut Shared }
+fn lock(ptr: *mut Shared) -> Guard {
+    let p = LOCK.get();
+    unsafe {
+        if worker::compare_exchange(p, 0, 1) == 0 { return Guard { ptr }; }
+        loop {
+            if worker::compare_exchange(p, 0, 2) == 0 { return Guard { ptr }; }
+            worker::compare_exchange(p, 1, 2);
+            worker::wait(p, 2);
+        }
+    }
+}
+
+impl Guard {
+    fn get(&mut self) -> &mut Pool {
+        // The sole guard bounds this borrow. All pool fields are protected.
+        unsafe { &mut (*self.ptr).pool }
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let p = LOCK.get();
+        unsafe {
+            if worker::compare_exchange(p, 1, 0) != 1 {
+                worker::store(p, 0);
+                worker::wake(p, 1);
+            }
+        }
+    }
+}
+
+pub(crate) fn start(limit: usize, keep_alive: u64) {
+    unsafe { *active_driver() = Driver { ptr: 0 as *mut Shared, limit, keep_alive }; }
+}
+
+// Only the driver uses ACTIVE. Allocate on first submission so async-only
+// runtimes do not need a queue mapping.
+fn current() -> *mut Shared { unsafe { (*active_driver()).ptr } }
+
+fn allocate() -> *mut Shared {
+    unsafe {
+        let driver = &mut *active_driver();
+        if mem::addr(driver.ptr) == 0 {
+            let ptr = mem::map_pages(pages()) as *mut Shared;
+            if mem::addr(ptr) == 0 { return ptr; }
+            mem::store(ptr, Shared { ready: 0, stopped: 1, pool: Pool {
+                queue: [Work { ptr: 0 as *mut u8, run: empty, mandatory: false }; 128],
+                head: 0, len: 0, busy: 0, threads: 0, limit: driver.limit,
+                keep_alive: driver.keep_alive, closing: false, cancel: false, detached: false,
+            } });
+            driver.ptr = ptr;
+        }
+        driver.ptr
+    }
+}
+
+/// The caller transfers one live job reference on success. The callback
+/// matches its original type and must call completed once before returning.
+pub(super) unsafe fn submit(ptr: *mut u8, run: fn(*mut u8, *mut Shared, bool), mandatory: bool) -> Result<(), isize> {
+    let shared = allocate();
+    if mem::addr(shared) == 0 { return Err(-12); }
+    let mut guard = lock(shared);
+    let state = guard.get();
+    if state.closing || state.len + state.busy >= 128 { return Err(-11); }
+    if state.threads < state.limit && state.len + state.busy >= state.threads {
+        // The worker owns a share until retirement. It must acquire
+        // this lock before touching the queue. No task callback runs here.
+        if unsafe { worker::spawn(serve, shared, 0) } {
+            state.threads += 1;
+            unsafe { worker::store(&raw mut (*shared).stopped, 0); }
+        } else if state.threads == 0 {
+            return Err(-11);
+        }
+    }
+    let tail = (state.head + state.len) % 128;
+    state.queue[tail] = Work { ptr, run, mandatory };
+    state.len += 1;
+    unsafe { worker::store(&raw mut (*shared).ready, 1); }
+    worker::wake(unsafe { &raw mut (*shared).ready }, 1);
+    Ok(())
+}
+
+enum Action { Run(Work, bool, bool), Park(u64), Stop(bool) }
+
+fn take(shared: *mut Shared, expired: bool, parked: bool) -> Action {
+    let mut guard = lock(shared);
+    let state = guard.get();
+    if state.len != 0 {
+        let head = state.head;
+        let item = state.queue[head];
+        state.queue[head] = Work { ptr: 0 as *mut u8, run: empty, mandatory: false };
+        state.head = (head + 1) % 128;
+        state.len -= 1;
+        state.busy += 1;
+        if state.len == 0 && !state.closing { unsafe { worker::store(&raw mut (*shared).ready, 0); } }
+        // Tokio drains a busy worker's FIFO normally. A parked worker
+        // woken by shutdown instead cancels ordinary queued callbacks.
+        let cleanup = parked && state.cancel;
+        return Action::Run(item, cleanup, cleanup && !item.mandatory);
+    }
+    // Retire only under the queue lock. An arriving job either keeps
+    // this worker alive or observes a free slot and starts a new one.
+    if !expired && !state.closing && state.keep_alive > 0 { return Action::Park(state.keep_alive); }
+    state.threads -= 1;
+    if state.threads == 0 {
+        unsafe { worker::store(&raw mut (*shared).stopped, 1); }
+        worker::wake_all(unsafe { &raw mut (*shared).stopped });
+    }
+    Action::Stop(state.threads == 0 && state.detached)
+}
+
+unsafe fn serve(shared: *mut Shared) {
+    let ready = unsafe { &raw mut (*shared).ready };
+    let mut expired = false;
+    let mut parked = false;
+    loop {
+        match take(shared, expired, parked) {
+            Action::Run(item, cleanup, cancel) => {
+                parked = cleanup;
+                expired = false;
+                (item.run)(item.ptr, shared, cancel);
+            },
+            // READY stays set while work is available or shutdown is
+            // underway. The expected-value wait closes the wake-up race.
+            Action::Park(nanos) => {
+                parked = true;
+                // Worker retirement always follows the kernel clock.
+                let start = crate::time::real_now();
+                unsafe { worker::timed_wait(ready, 0, nanos); }
+                expired = match (start, crate::time::real_now()) {
+                    (Ok(a), Ok(b)) => b >= a && b - a >= nanos, _ => true,
+                };
+            },
+            Action::Stop(last) => {
+                if last { unsafe { mem::unmap_pages(shared as *mut u8, pages()); } }
+                return;
+            },
+        }
+    }
+}
+
+pub(super) fn completed(shared: *mut Shared, signal: &crate::sync::Signal) {
+    // Release capacity and wake the driver under the same lock. Otherwise
+    // the paused driver could observe an idle pool before the event is ready.
+    let mut guard = lock(shared);
+    guard.get().busy -= 1;
+    signal.set(true);
+}
+
+fn wait_for_workers(stopped: *mut u32, timeout: Option<u64>) {
+    match timeout {
+        Option::None => unsafe {
+            while worker::load(stopped) == 0 { worker::wait(stopped, 0); }
+        },
+        Option::Some(nanos) => {
+            if nanos == 0 { return; }
+            let start = match crate::time::real_now() { Ok(t) => t, _ => return };
+            while unsafe { worker::load(stopped) } == 0 {
+                let now = match crate::time::real_now() { Ok(t) => t, _ => return };
+                if now < start || now - start >= nanos { return; }
+                unsafe { worker::timed_wait(stopped, 0, nanos - (now - start)); }
+            }
+        },
+    }
+}
+
+pub(crate) fn drain(timeout: Option<u64>) {
+    let shared = current();
+    if mem::addr(shared) == 0 { return; }
+    unsafe { (*active_driver()).ptr = 0 as *mut Shared; }
+    {
+        let mut guard = lock(shared);
+        let state = guard.get();
+        state.closing = true;
+        if let Option::Some(_) = timeout { state.cancel = true; }
+        unsafe { worker::store(&raw mut (*shared).ready, 1); }
+    }
+    worker::wake_all(unsafe { &raw mut (*shared).ready });
+    wait_for_workers(unsafe { &raw mut (*shared).stopped }, timeout);
+    // Retired workers cannot access the mapping again. If any remain,
+    // the last one will release the mapping instead of the driver.
+    let last = {
+        let mut guard = lock(shared);
+        let state = guard.get();
+        state.detached = true;
+        state.threads == 0
+    };
+    if last { unsafe { mem::unmap_pages(shared as *mut u8, pages()); } }
+}
+
+pub(crate) fn snapshot() -> (usize, usize, usize) {
+    let shared = current();
+    if mem::addr(shared) == 0 { return (0, 0, 0); }
+    let mut guard = lock(shared);
+    let state = guard.get();
+    let occupied = state.busy + state.len;
+    let idle = if occupied >= state.threads { 0 } else { state.threads - occupied };
+    (state.threads, idle, state.len)
+}
+
+// A completed job has already signaled its waiter before this can be false.
+pub(crate) fn outstanding() -> bool {
+    let shared = current();
+    if mem::addr(shared) == 0 { return false; }
+    let mut guard = lock(shared);
+    let state = guard.get();
+    state.busy != 0 || state.len != 0
+}

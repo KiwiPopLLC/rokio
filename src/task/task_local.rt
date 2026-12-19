@@ -1,0 +1,125 @@
+//! Keys hold no task data. The polled wrapper owns the value and installs
+//! a shared view for exactly one synchronous call, poll or cancellation.
+use core::{mem, Option, Copy};
+use core::Option::{Some, None};
+
+#[macro_export]
+macro_rules! task_local {
+    ($($vis:vis static $name:ident: $ty:ty);+ $(;)?) => {
+        $(
+            mod $name {
+                use super::*;
+                #[thread_local]
+                static SLOT: core::ThreadLocal<*const $ty>;
+                pub fn slot() -> *mut *const $ty {
+                    // Only the current thread accesses this non-owning slot.
+                    unsafe { SLOT.get_or_init(0 as *const $ty) }
+                }
+            }
+            // The module supplies one distinct, initially empty TLS slot per key.
+            $vis static $name: $crate::task::LocalKey<$ty> =
+                unsafe { $crate::task::LocalKey::from_slot($name::slot) };
+        )+
+    };
+}
+
+#[derive(Copy, Drop)]
+pub struct AccessError {}
+
+pub struct LocalKey<T: 'static> { slot: fn() -> *mut *const T }
+
+impl<T: 'static> LocalKey<T> {
+    /// Safety: the function must return a private, initially null slot
+    /// on the calling thread, stable and exclusive to this key.
+    pub const unsafe fn from_slot(slot: fn() -> *mut *const T) -> Self {
+        LocalKey { slot }
+    }
+
+    pub fn try_with<R>(&'static self, f: fn(&T) -> R) -> Result<R, AccessError> {
+        // The owner cannot move during this synchronous callback. No
+        // reference to the slot itself survives a nested installation.
+        let p = unsafe { *(self.slot)() };
+        if mem::addr(p) == 0 { return Err(AccessError {}); }
+        Ok(f(unsafe { &*p }))
+    }
+
+    pub fn with<R>(&'static self, f: fn(&T) -> R) -> Result<R, AccessError> {
+        self.try_with(f)
+    }
+
+    fn enter<'a>(&'static self, value: &'a Option<T>) -> Restore<'a, T> {
+        let ptr = match value { Some(v) => &raw const *v, None => 0 as *const T };
+        let slot = (self.slot)();
+        let previous = unsafe { mem::replace(&mut *slot, ptr) };
+        Restore { slot, previous, value }
+    }
+}
+
+fn copy_value<T: Copy>(v: &T) -> T { *v }
+
+impl<T: Copy + 'static> LocalKey<T> {
+    pub fn try_get(&'static self) -> Result<T, AccessError> { self.try_with(copy_value::<T>) }
+    pub fn get(&'static self) -> Result<T, AccessError> { self.try_get() }
+}
+
+impl<T: Drop + 'static> LocalKey<T> {
+    pub fn sync_scope<R>(&'static self, value: T, f: fn() -> R) -> R {
+        let owned = Some(value);
+        let guard = self.enter(&owned);
+        f()
+    }
+
+    pub fn scope<F: Future + Drop>(&'static self, value: T, future: F) -> TaskLocalFuture<T, F> {
+        TaskLocalFuture { key: self, value: Some(value), inner: Inner::Active(future) }
+    }
+}
+
+struct Restore<'a, T> {
+    slot: *mut *const T,
+    previous: *const T,
+    value: &'a Option<T>,
+}
+impl<'a, T> Drop for Restore<'a, T> {
+    fn drop(&mut self) {
+        // Guards never escape or suspend. The previous owner is still
+        // live lower on this thread's call stack.
+        unsafe { *self.slot = self.previous; }
+    }
+}
+
+#[derive(Drop)]
+enum Inner<F> { Active(pin F), Done }
+
+pub struct TaskLocalFuture<T: Drop + 'static, F: Drop> {
+    key: &'static LocalKey<T>,
+    value: Option<T>,
+    pin inner: Inner<F>,
+}
+
+impl<T: Drop + 'static, F: Drop> TaskLocalFuture<T, F> {
+    pub fn take_value(&pin mut self) -> Option<T> {
+        mem::replace(&mut self.value, None)
+    }
+}
+
+impl<T: Drop + 'static, F: Drop> Drop for TaskLocalFuture<T, F> {
+    fn drop(&pin mut self) {
+        let guard = self.key.enter(&self.value);
+        self.inner = Inner::Done;
+    }
+}
+
+impl<T: Drop + 'static, F: Future + Drop> Future for TaskLocalFuture<T, F> {
+    type Output = F::Output;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let guard = self.key.enter(&self.value);
+        if let Inner::Active(ref pin mut future) = self.inner {
+            if let Poll::Ready(out) = F::poll(future, cx) {
+                self.inner = Inner::Done;
+                return Poll::Ready(out);
+            }
+        }
+        Poll::Pending
+    }
+    fn finish(pin self) {}
+}

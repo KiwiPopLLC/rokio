@@ -1,0 +1,205 @@
+//! Project a guard without releasing its permit. The callback's result
+//! borrows its input. Only guard borrows can expose the projected value.
+use core::ops::{Deref, DerefMut};
+use core::Option::{Some, None};
+use super::{MutexGuard, RwLockReadGuard, SemaphorePermit};
+
+#[derive(Drop)]
+pub struct MappedMutexGuard<'a, T> { data: &'a mut T, permit: SemaphorePermit<'a> }
+pub type RwLockMappedWriteGuard<'a, T> = MappedMutexGuard<'a, T>;
+
+impl<'a, T> Deref for MappedMutexGuard<'a, T> {
+    type Target = T;
+    fn deref(&self) -> &T { &*self.data }
+}
+impl<'a, T> DerefMut for MappedMutexGuard<'a, T> {
+    fn deref_mut(&mut self) -> &mut T { &mut *self.data }
+}
+
+impl<'a, T> MutexGuard<'a, T> {
+    pub fn map<U>(this: Self, f: fn(&mut T) -> &mut U) -> MappedMutexGuard<'a, U> {
+        // The cell belongs to the borrowed lock. All its permits move
+        // into the projection, excluding other users for the entire borrow.
+        let data = f(unsafe { &mut *this.data.get() });
+        MappedMutexGuard { data, permit: this.permit }
+    }
+
+    pub fn try_map<U>(this: Self, f: fn(&mut T) -> core::Option<&mut U>)
+        -> Result<MappedMutexGuard<'a, U>, Self> {
+        // None retains no reference to the exclusively held cell.
+        match f(unsafe { &mut *this.data.get() }) {
+            Some(data) => Ok(MappedMutexGuard { data, permit: this.permit }),
+            None => Err(this),
+        }
+    }
+
+    pub fn downgrade(self) -> RwLockReadGuard<'a, T> {
+        // The cell stays protected by one reader permit.
+        read_guard(unsafe { &*self.data.get() }, self.permit)
+    }
+
+    pub fn downgrade_map<U>(this: Self, f: fn(&T) -> &U) -> RwLockReadGuard<'a, U> {
+        // Project while exclusive. Only shared access escapes.
+        let data = f(unsafe { &*this.data.get() });
+        read_guard(data, this.permit)
+    }
+
+    pub fn try_downgrade_map<U>(this: Self, f: fn(&T) -> core::Option<&U>)
+        -> Result<RwLockReadGuard<'a, U>, Self> {
+        // Keep every permit until the shared projection succeeds.
+        match f(unsafe { &*this.data.get() }) {
+            Some(data) => Ok(read_guard(data, this.permit)),
+            None => Err(this),
+        }
+    }
+}
+
+fn read_guard<'a, T>(data: &'a T, mut permit: SemaphorePermit<'a>) -> RwLockReadGuard<'a, T> {
+    // An exclusive guard always holds at least one permit. Drop only
+    // the excess, leaving the retained permit in the read guard.
+    let extra = permit.num_permits() - 1;
+    let _release = permit.split(extra);
+    RwLockReadGuard { data, permit }
+}
+
+impl<'a, T> MappedMutexGuard<'a, T> {
+    pub fn map<U>(this: Self, f: fn(&mut T) -> &mut U) -> MappedMutexGuard<'a, U> {
+        MappedMutexGuard { data: f(this.data), permit: this.permit }
+    }
+
+    pub fn try_map<U>(this: Self, f: fn(&mut T) -> core::Option<&mut U>)
+        -> Result<MappedMutexGuard<'a, U>, Self> {
+        match f(this.data) {
+            Some(data) => Ok(MappedMutexGuard { data, permit: this.permit }),
+            None => Err(this),
+        }
+    }
+}
+
+impl<'a, T> RwLockReadGuard<'a, T> {
+    pub fn map<U>(this: Self, f: fn(&T) -> &U) -> RwLockReadGuard<'a, U> {
+        RwLockReadGuard { data: f(this.data), permit: this.permit }
+    }
+
+    pub fn try_map<U>(this: Self, f: fn(&T) -> core::Option<&U>)
+        -> Result<RwLockReadGuard<'a, U>, Self> {
+        match f(this.data) {
+            Some(data) => Ok(RwLockReadGuard { data, permit: this.permit }),
+            None => Err(this),
+        }
+    }
+}
+
+use super::{OwnedMutexGuard, OwnedRwLockWriteGuard, OwnedRwLock};
+
+// The original guard keeps both the stable shared allocation and every
+// permit alive. Moving this wrapper cannot move the protected value.
+// The callback ties the projection to its input, and only the current
+// projection (never the enclosing value) is exposed while mapped.
+macro_rules! owned_mapping {
+    ($guard:ident, $mapped:ident) => {
+        #[derive(Drop)]
+        pub struct $mapped<T: Drop + 'static, U: 'static = T> { guard: $guard<T>, data: *mut U }
+
+        impl<T: Drop + 'static> $guard<T> {
+            pub fn map<U: 'static>(mut this: Self, f: fn(&mut T) -> &mut U) -> $mapped<T, U> {
+                let data = &raw mut *f(&mut *this);
+                $mapped { guard: this, data }
+            }
+
+            pub fn try_map<U: 'static>(mut this: Self, f: fn(&mut T) -> core::Option<&mut U>)
+                -> Result<$mapped<T, U>, Self> {
+                let data = match f(&mut *this) {
+                    Some(v) => &raw mut *v, None => return Err(this),
+                };
+                Ok($mapped { guard: this, data })
+            }
+        }
+
+        impl<T: Drop + 'static, U: 'static> $mapped<T, U> {
+            pub fn map<V: 'static>(mut this: Self, f: fn(&mut U) -> &mut V) -> $mapped<T, V> {
+                let data = &raw mut *f(&mut *this);
+                $mapped { guard: this.guard, data }
+            }
+
+            pub fn try_map<V: 'static>(mut this: Self, f: fn(&mut U) -> core::Option<&mut V>)
+                -> Result<$mapped<T, V>, Self> {
+                let data = match f(&mut *this) {
+                    Some(v) => &raw mut *v, None => return Err(this),
+                };
+                Ok($mapped { guard: this.guard, data })
+            }
+        }
+
+        impl<T: Drop + 'static, U: 'static> Deref for $mapped<T, U> {
+            type Target = U;
+            fn deref(&self) -> &U { unsafe { &*self.data } }
+        }
+        impl<T: Drop + 'static, U: 'static> DerefMut for $mapped<T, U> {
+            fn deref_mut(&mut self) -> &mut U { unsafe { &mut *self.data } }
+        }
+    };
+}
+owned_mapping!(OwnedMutexGuard, OwnedMappedMutexGuard);
+owned_mapping!(OwnedRwLockWriteGuard, OwnedRwLockMappedWriteGuard);
+
+struct ReadPermit<T: Drop + 'static> { owner: OwnedRwLock<T>, held: usize }
+
+impl<T: Drop + 'static> Drop for ReadPermit<T> {
+    fn drop(&mut self) { self.owner.inner.permits.return_held(self.held); }
+}
+
+#[derive(Drop)]
+pub struct OwnedRwLockReadGuard<T: Drop + 'static, U: 'static = T> {
+    permit: ReadPermit<T>,
+    data: *const U,
+}
+
+impl<T: Drop + 'static> OwnedRwLockReadGuard<T> {
+    pub(super) fn new(owner: OwnedRwLock<T>, held: usize) -> Self {
+        let data = owner.inner.data.get() as *const T;
+        OwnedRwLockReadGuard { permit: ReadPermit { owner, held }, data }
+    }
+}
+
+impl<T: Drop + 'static, U: 'static> Deref for OwnedRwLockReadGuard<T, U> {
+    type Target = U;
+    fn deref(&self) -> &U {
+        // The shared allocation stays put and the permit excludes writes.
+        unsafe { &*self.data }
+    }
+}
+
+impl<T: Drop + 'static, U: 'static> OwnedRwLockReadGuard<T, U> {
+    pub fn rwlock(this: &Self) -> &OwnedRwLock<T> { &this.permit.owner }
+
+    pub fn map<V: 'static>(this: Self, f: fn(&U) -> &V) -> OwnedRwLockReadGuard<T, V> {
+        let data = &raw const *f(&*this);
+        OwnedRwLockReadGuard { permit: this.permit, data }
+    }
+
+    pub fn try_map<V: 'static>(this: Self, f: fn(&U) -> core::Option<&V>)
+        -> Result<OwnedRwLockReadGuard<T, V>, Self> {
+        let data = match f(&*this) {
+            Some(v) => &raw const *v, None => return Err(this),
+        };
+        Ok(OwnedRwLockReadGuard { permit: this.permit, data })
+    }
+}
+
+impl<T: Drop + 'static> OwnedRwLockWriteGuard<T> {
+    pub fn downgrade_map<U: 'static>(this: Self, f: fn(&T) -> &U) -> OwnedRwLockReadGuard<T, U> {
+        let data = &raw const *f(&*this);
+        let guard = this.downgrade();
+        OwnedRwLockReadGuard { permit: guard.permit, data }
+    }
+
+    pub fn try_downgrade_map<U: 'static>(this: Self, f: fn(&T) -> core::Option<&U>)
+        -> Result<OwnedRwLockReadGuard<T, U>, Self> {
+        let data = match f(&*this) {
+            Some(v) => &raw const *v, None => return Err(this),
+        };
+        let guard = this.downgrade();
+        Ok(OwnedRwLockReadGuard { permit: guard.permit, data })
+    }
+}

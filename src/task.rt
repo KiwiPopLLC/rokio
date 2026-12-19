@@ -1,10 +1,16 @@
+pub mod coop;
+pub use coop::{consume_budget, unconstrained, Unconstrained};
+mod task_local;
+pub use task_local::{LocalKey, AccessError};
+pub mod futures { pub use super::task_local::TaskLocalFuture; }
 use core::Wait;
 use crate::driver::Turn;
 
 pub(crate) mod dynamic;
 mod join_set;
-pub use join_set::{JoinSet, JoinNext, JoinNextWithId};
-pub use dynamic::{spawn, JoinHandle, JoinError, AbortHandle, Id};
+pub use join_set::{JoinSet, Joined, JoinNext, JoinNextWithId, JoinSetWithCapacity, JoinedWithCapacity, JoinNextWithCapacity, JoinNextWithIdCapacity};
+pub use dynamic::local::{LocalSet, RunUntil, spawn_local};
+pub use dynamic::{spawn, id, try_id, JoinHandle, JoinError, AbortHandle, Id};
 
 #[derive(Drop)]
 pub struct Yield { yielded: bool }
@@ -48,6 +54,7 @@ impl<F: Future + Drop> Task<F> {
             if turn.ready(&*wait) {
                 *wait = Wait::Dormant;
                 let mut cx = Context(&mut *wait);
+                let scope = coop::budget();
                 if let Poll::Ready(out) = F::poll(future, &mut cx) {
                     // Drop the pinned frame in place. Even a wake issued
                     // during this poll cannot reach a completed future.
@@ -61,3 +68,9 @@ impl<F: Future + Drop> Task<F> {
         Poll::Pending
     }
 }
+
+pub(crate) mod blocking;
+pub use blocking::{spawn_blocking, BlockingJoinHandle};
+
+mod parallel;
+pub use parallel::{spawn_parallel, ParallelJoinHandle};

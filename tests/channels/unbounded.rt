@@ -1,0 +1,148 @@
+use rokio::sync::mpsc::{unbounded_channel, UnboundedSender, UnboundedReceiver};
+use rokio::sync::mpsc::error::{SendError, RecvError, TryRecvError};
+use rokio::time::{timeout, sleep};
+use rokio::runtime::Runtime;
+use core::Option;
+
+fn discard<T: Drop>(value: T) {}
+
+async fn fifo() -> u8 {
+    let (tx, mut rx) = match unbounded_channel::<usize>() { Ok(pair) => pair, _ => return 1 };
+    if !rx.is_empty() || rx.is_closed() || tx.is_closed() { return 2; }
+    match rx.try_recv() { Err(TryRecvError::Empty) => {}, _ => return 3 }
+    let mut output = [0usize; 39];
+    let mut used = 1usize;
+    output[0] = 777;
+    if let Ok(_) = timeout(1, rx.recv_many(&mut output, &mut used, 10)).await { return 4; }
+    if used != 1 || output[0] != 777 { return 5; }
+    let mut i = 0usize;
+    while i < 4097 {
+        if let Err(_) = tx.send(i) { return 6; }
+        i += 1;
+    }
+    if rx.len() != 4097 { return 7; }
+    rx.close();
+    rx.close();
+    if !tx.is_closed() || !rx.is_closed() || rx.len() != 4097 { return 8; }
+    match tx.send(91) { Err(SendError::Closed(91)) => {}, _ => return 9 }
+    if let Err(_) = tx.closed().await { return 10; }
+    match rx.recv_many(&mut output, &mut used, 0).await { Ok(0) => {}, _ => return 11 }
+    let mut next = 0usize;
+    while !rx.is_empty() {
+        let n = match rx.recv_many(&mut output, &mut used, 50).await { Ok(n) => n, _ => return 12 };
+        if n == 0 || used != n + 1 || output[0] != 777 { return 13; }
+        let mut j = 1usize;
+        while j < used {
+            if output[j] != next { return 14; }
+            next += 1;
+            j += 1;
+        }
+        if used == 39 {
+            match rx.recv_many(&mut output, &mut used, 1).await { Err(RecvError::Io(-28)) => {}, _ => return 15 }
+        }
+        used = 1;
+    }
+    if next != 4097 { return 16; }
+    match rx.recv_many(&mut output, &mut used, 1).await { Ok(0) => {}, _ => return 17 }
+    match rx.recv().await { Err(RecvError::Disconnected) => 0, _ => 18 }
+}
+
+fn owned_values() -> u8 {
+    let (probe, _sink) = match unbounded_channel::<u32>() { Ok(v) => v, _ => return 19 };
+    let (tx, mut rx) = match unbounded_channel::<UnboundedSender<u32>>() { Ok(v) => v, _ => return 20 };
+    let weak = tx.downgrade();
+    let copy = weak.clone();
+    if tx.weak_count() != 2 || rx.sender_weak_count() != 2 || weak.strong_count() != 1 { return 21; }
+    let other = match copy.upgrade() { Option::Some(v) => v, _ => return 22 };
+    if !tx.same_channel(&other) || rx.sender_strong_count() != 2 { return 23; }
+    discard(copy);
+    if weak.weak_count() != 1 { return 24; }
+    let mut i = 0usize;
+    while i < 99 {
+        if let Err(_) = tx.send(probe.clone()) { return 25; }
+        i += 1;
+    }
+    if probe.strong_count() != 100 { return 26; }
+    let first = match rx.try_recv() { Ok(v) => v, _ => return 27 };
+    if !first.same_channel(&probe) { return 28; }
+    discard(rx);
+    if probe.strong_count() != 2 || !other.is_closed() { return 29; }
+    match other.send(first) {
+        Err(SendError::Closed(v)) => if !v.same_channel(&probe) { return 30; }, _ => return 31,
+    }
+    if probe.strong_count() != 1 { return 32; }
+    discard(tx);
+    if let Option::None = weak.upgrade() { return 33; }
+    discard(other);
+    match weak.upgrade() { Option::None => 0, _ => 34 }
+}
+
+async fn produce(tx: UnboundedSender<u32>) {
+    sleep(6).await;
+    if let Err(_) = tx.send(42) { return; }
+    sleep(3).await;
+}
+
+async fn consume(mut rx: UnboundedReceiver<u32>) -> u8 {
+    if let Ok(_) = timeout(1, rx.recv()).await { return 35; }
+    match rx.recv().await { Ok(42) => {}, _ => return 36 }
+    match rx.recv().await { Err(RecvError::Disconnected) => {}, _ => return 37 }
+    if !rx.is_closed() || rx.sender_strong_count() != 0 { return 38; }
+    0
+}
+
+pub fn run() -> u8 {
+    let code = refill(); if code != 0 { return code; }
+    let (tx, rx) = match unbounded_channel::<usize>() { Ok(v) => v, _ => return 56 };
+    match Runtime::new().spawn(release(rx)).block_on(timeout(2000, observe(tx))) {
+        Ok(Ok(0)) => {}, Ok(Ok(n)) => return n, _ => return 57,
+    }
+    let code = owned_values(); if code != 0 { return code; }
+    match rokio::block_on(timeout(2000, fifo())) { Ok(Ok(0)) => {}, Ok(Ok(v)) => return v, _ => return 39 }
+    let (tx, rx) = match unbounded_channel::<u32>() { Ok(v) => v, _ => return 40 };
+    match Runtime::new().spawn(produce(tx)).block_on(timeout(2000, consume(rx))) {
+        Ok(Ok(n)) => n, _ => 41,
+    }
+}
+
+fn refill() -> u8 {
+    let (tx, mut rx) = match unbounded_channel::<usize>() { Ok(pair) => pair, _ => return 42 };
+    let mut wait = core::Wait::Dormant;
+    let mut cx = core::Context(&mut wait);
+    let mut round = 0usize;
+    while round < 100 {
+        match rx.poll_recv(&mut cx) { Poll::Pending => {}, _ => return 43 }
+        let mut n = 0usize;
+        while n <= round {
+            if let Err(_) = tx.send(n) { return 44; }
+            n += 1;
+        }
+        let mut i = 0usize;
+        while i < n {
+            match rx.try_recv() { Ok(v) => if v != i { return 45; }, _ => return 46 }
+            i += 1;
+        }
+        round += 1;
+    }
+    let mut used = 0usize;
+    let mut out = [0usize; 1];
+    match rx.poll_recv_many(&mut cx, &mut out, &mut used, 1) { Poll::Pending => {}, _ => return 47 }
+    if let Err(_) = tx.send(77) { return 48; }
+    discard(tx);
+    if !rx.is_closed() || rx.len() != 1 { return 49; }
+    match rx.poll_recv_many(&mut cx, &mut out, &mut used, 1) { Poll::Ready(Ok(1)) => {}, _ => return 50 }
+    if used != 1 || out[0] != 77 { return 51; }
+    match rx.try_recv() { Err(TryRecvError::Disconnected) => 0, _ => 52 }
+}
+
+async fn release(rx: UnboundedReceiver<usize>) {
+    sleep(5).await;
+    discard(rx);
+}
+
+async fn observe(tx: UnboundedSender<usize>) -> u8 {
+    if let Ok(_) = timeout(1, tx.closed()).await { return 53; }
+    if let Err(_) = tx.closed().await { return 54; }
+    if !tx.is_closed() { return 55; }
+    0
+}

@@ -12,7 +12,7 @@ pub mod error {
 use error::{RecvError, TryRecvError};
 
 #[derive(Drop)]
-struct State<T> { value: Result<T, ()>, sending: bool, receiving: bool }
+struct State<T> { value: Result<T, ()>, sending: bool, receiving: bool, terminated: bool }
 
 #[derive(Drop)]
 struct Channel<T> { state: UnsafeCell<State<T>>, signal: Signal }
@@ -38,7 +38,7 @@ pub fn channel<'a, T: Drop>(storage: &'a mut Storage<T>)
 
 fn create<T: Drop>() -> Result<Channel<T>, isize> {
     let signal = match Signal::new() { Ok(s) => s, Err(e) => return Err(e) };
-    let state = UnsafeCell::new(State { value: Err(()), sending: true, receiving: true });
+    let state = UnsafeCell::new(State { value: Err(()), sending: true, receiving: true, terminated: false });
     Ok(Channel { state, signal })
 }
 
@@ -55,11 +55,15 @@ pub fn owned_channel<T: Drop + 'static>()
 impl<'a, T> Sender<'a, T> {
     pub fn is_closed(&self) -> bool { unsafe { !(*self.channel.state.get()).receiving } }
 
-    pub fn send(self, value: T) -> Result<(), T> {
+    pub fn send(self, value: T) -> Result<(), T> where T: Drop {
         if self.is_closed() { return Err(value); }
         // The slot is empty because no earlier send could have consumed self.
         unsafe { (*self.channel.state.get()).value = Ok(value); }
         Ok(())
+    }
+
+    pub fn poll_closed(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        self.channel.poll_closed(cx)
     }
 
     pub fn closed(&mut self) -> Closed<'_, T> { Closed { channel: &*self.channel } }
@@ -72,27 +76,41 @@ impl<'a, T> Drop for Sender<'a, T> {
     }
 }
 
-#[derive(Drop)]
 pub struct Closed<'a, T> { channel: &'a Channel<T> }
+
+impl<'a, T> Drop for Closed<'a, T> {
+    fn drop(&mut self) {}
+}
 
 impl<'a, T> Future for Closed<'a, T> {
     type Output = ();
     fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<()> {
-        if unsafe { !(*self.channel.state.get()).receiving } { return Poll::Ready(()); }
-        self.channel.signal.wait(cx);
-        Poll::Pending
+        self.channel.poll_closed(cx)
     }
     fn finish(pin self) {}
 }
 
 impl<T> Channel<T> {
+    fn poll_closed(&self, cx: &mut Context<'_>) -> Poll<()> {
+        let permit = match crate::task::coop::poll_proceed(cx) {
+            Poll::Ready(p) => p, Poll::Pending => return Poll::Pending,
+        };
+        if unsafe { !(*self.state.get()).receiving } {
+            permit.made_progress();
+            return Poll::Ready(());
+        }
+        self.signal.wait(cx);
+        Poll::Pending
+    }
+
     fn take(&self) -> Result<T, TryRecvError> {
         let state = unsafe { &mut *self.state.get() };
         match core::mem::replace(&mut state.value, Err(())) {
-            Ok(v) => { state.receiving = false; Ok(v) }
+            Ok(v) => { state.receiving = false; state.terminated = true; Ok(v) }
             Err(_) => if state.sending && state.receiving {
                 Err(TryRecvError::Empty)
             } else {
+                state.terminated = true;
                 Err(TryRecvError::Closed)
             }
         }
@@ -109,8 +127,11 @@ impl<'a, T: Drop> Receiver<'a, T> {
         match unsafe { &(*self.channel.state.get()).value } { Err(_) => true, Ok(_) => false }
     }
     pub fn is_terminated(&self) -> bool {
-        let state = unsafe { &*self.channel.state.get() };
-        (!state.sending || !state.receiving) && self.is_empty()
+        // Closing either end is only observed on the next receive.
+        unsafe { (*self.channel.state.get()).terminated }
+    }
+    pub fn blocking_recv(self) -> Result<Result<T, RecvError>, isize> {
+        super::blocking(self)
     }
 }
 
@@ -125,9 +146,12 @@ impl<'a, T: Drop> Drop for Receiver<'a, T> {
 impl<'a, T: Drop> Future for Receiver<'a, T> {
     type Output = Result<T, RecvError>;
     fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let permit = match crate::task::coop::poll_proceed(cx) {
+            Poll::Ready(p) => p, Poll::Pending => return Poll::Pending,
+        };
         match self.channel.take() {
-            Ok(value) => Poll::Ready(Ok(value)),
-            Err(TryRecvError::Closed) => Poll::Ready(Err(RecvError {})),
+            Ok(value) => { permit.made_progress(); Poll::Ready(Ok(value)) },
+            Err(TryRecvError::Closed) => { permit.made_progress(); Poll::Ready(Err(RecvError {})) },
             Err(TryRecvError::Empty) => {
                 self.channel.signal.wait(cx);
                 Poll::Pending

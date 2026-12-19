@@ -1,3 +1,4 @@
+mod coop;
 use core::Option::{None, Some};
 use rokio::task::{JoinSet, yield_now};
 use rokio::time::{sleep, timeout};
@@ -5,7 +6,7 @@ use rokio::time::{sleep, timeout};
 async fn later(n: u32, ms: u32) -> u32 { sleep(ms).await; n }
 async fn first() -> u32 { 11 }
 
-async fn checks() -> u8 {
+async fn checks(stale: rokio::runtime::Handle) -> u8 {
     let mut set = JoinSet::new();
     if let Some(_) = set.join_next().await { return 1; }
     let slow = match set.spawn(later(22, 10000)) { Ok(h) => h, Err(_) => return 2 };
@@ -53,9 +54,235 @@ async fn checks() -> u8 {
     };
     yield_now().await;
     if !pending.is_finished() { return 25; }
+    let runtime = match rokio::runtime::Handle::current() { Ok(h) => h, _ => return 26 };
+    match set.spawn_on(first(), &stale) { Err(-125) => {}, _ => return 27 }
+    match set.join_all().await { Ok(v) => if !v.is_empty() { return 28; }, _ => return 29 }
+    let mut batch = JoinSet::new();
+    if let Err(_) = batch.spawn_on(later(22, 5), &runtime) { return 30; }
+    if let Err(_) = batch.spawn(first()) { return 31; }
+    let mut values = match batch.join_all().await { Ok(v) => v, Err(_) => return 32 };
+    if values.len() != 2 { return 33; }
+    match values.get(0) { Some(v) => if *v != 11 { return 34; }, _ => return 35 }
+    match values.get_mut(1) { Some(v) => *v += 1, _ => return 36 }
+    match values.next_back() { Some(23) => {}, _ => return 37 }
+    if let Some(_) = values.get(1) { return 38; }
+    match values.next() { Some(11) => {}, _ => return 39 }
+    if let Some(_) = values.next_back() { return 40; }
+    {
+        let mut full = JoinSet::new();
+        i = 0;
+        while i < 16 {
+            if let Err(_) = full.spawn_on(tracked(Guard {}, 0), &runtime) { return 41; }
+            i += 1;
+        }
+        match full.spawn_on(tracked(Guard {}, 0), &runtime) { Err(-28) => {}, _ => return 42 }
+        let mut outputs = match full.join_all().await { Ok(v) => v, _ => return 43 };
+        if outputs.len() != 16 || drops() != 1 { return 44; }
+        outputs.next();
+        if drops() != 2 { return 45; }
+    }
+    if drops() != 17 { return 46; }
+    let mut fail = JoinSet::new();
+    if let Err(_) = fail.spawn(tracked(Guard {}, 0)) { return 47; }
+    let cancelled = match fail.spawn(tracked(Guard {}, 10000)) {
+        Ok(h) => h.clone(), _ => return 48,
+    };
+    let other = match fail.spawn(tracked(Guard {}, 10000)) { Ok(h) => h, _ => return 49 };
+    yield_now().await;
+    cancelled.abort();
+    match fail.join_all().await {
+        Err(e) => if !e.is_cancelled() || e.id().as_u64() != cancelled.id().as_u64() { return 50; },
+        _ => return 51,
+    }
+    yield_now().await;
+    if !other.is_finished() || drops() != 20 { return 52; }
+    let mut timed = JoinSet::new();
+    let pending = match timed.spawn(tracked(Guard {}, 10000)) { Ok(h) => h, _ => return 53 };
+    if let Ok(_) = timeout(1, timed.join_all()).await { return 54; }
+    yield_now().await;
+    if !pending.is_finished() || drops() != 21 { return 55; }
+    let mut detached = JoinSet::new();
+    let clone = match detached.spawn(tracked(Guard {}, 10000)) {
+        Ok(h) => h.clone(), _ => return 56,
+    };
+    detached.detach_all();
+    clone.abort();
+    yield_now().await;
+    if !clone.is_finished() || drops() != 22 { return 57; }
     0
 }
 
+static DROPS: core::UnsafeCell<u32> = core::UnsafeCell::new(0);
+struct Guard {}
+impl Drop for Guard { fn drop(&mut self) { unsafe { *DROPS.get() += 1; } } }
+fn drops() -> u32 { unsafe { *DROPS.get() } }
+async fn tracked(guard: Guard, ms: u32) -> Guard { sleep(ms).await; guard }
+async fn capture() -> Result<rokio::runtime::Handle, rokio::runtime::TryCurrentError> {
+    rokio::runtime::Handle::current()
+}
+
 fn main() -> u8 {
-    match rokio::block_on(timeout(2000, checks())) { Ok(Ok(n)) => n, _ => 99 }
+    let code = coop::run(); if code != 0 { return code; }
+    match rokio::block_on(timeout(5000, reuse())) { Ok(Ok(0)) => {}, Ok(Ok(n)) => return n, _ => return 111 }
+    match rokio::block_on(timeout(2000, wide())) { Ok(Ok(0)) => {}, Ok(Ok(n)) => return n, _ => return 93 }
+    match rokio::block_on(timeout(2000, paired())) { Ok(Ok(0)) => {}, Ok(Ok(n)) => return n, Err(-28) => return 82, _ => return 83 }
+    let stale = match rokio::block_on(capture()) { Ok(Ok(h)) => h, _ => return 98 };
+    let mut builder = rokio::runtime::Builder::new_current_thread();
+    let rt = match builder.max_blocking_threads(1).build() { Ok(v) => v, _ => return 96 };
+    match rt.block_on(timeout(2000, mixed(stale))) { Ok(Ok(0)) => {}, Ok(Ok(n)) => return n, _ => return 97 }
+    match rokio::block_on(timeout(2000, checks(stale))) { Ok(Ok(n)) => n, _ => 99 }
+}
+
+use core::worker;
+static GATE: core::UnsafeCell<u32> = core::UnsafeCell::new(0);
+static CALLED: core::UnsafeCell<u32> = core::UnsafeCell::new(0);
+
+fn held(n: u32) -> u32 {
+    unsafe {
+        if worker::compare_exchange(GATE.get(), 0, 1) == 0 {
+            while worker::load(GATE.get()) == 1 { worker::wait(GATE.get(), 1); }
+        }
+    }
+    n + 1
+}
+fn queued(n: u8) -> u32 {
+    unsafe { worker::store(CALLED.get(), 1); }
+    n as u32
+}
+fn release() {
+    unsafe { worker::store(GATE.get(), 2); }
+    worker::wake_all(GATE.get());
+}
+struct Release {}
+impl Drop for Release { fn drop(&mut self) { release(); } }
+
+async fn mixed(stale: rokio::runtime::Handle) -> u8 {
+    let guard = Release {};
+    let rt = match rokio::runtime::Handle::current() { Ok(h) => h, _ => return 60 };
+    let mut set = JoinSet::new();
+    match unsafe { set.spawn_blocking_on(queued, 3u8, &stale) } { Err(-125) => {}, _ => return 61 }
+    let active = match unsafe { set.spawn_blocking(held, 41u32) } { Ok(h) => h, _ => return 62 };
+    while unsafe { worker::load(GATE.get()) } == 0 { yield_now().await; }
+    let waiting = match unsafe { set.spawn_blocking_on(queued, 7u8, &rt) } {
+        Ok(h) => h.clone(), _ => return 63,
+    };
+    active.abort();
+    waiting.abort();
+    if let Err(_) = set.spawn(first()) { return 64; }
+    match set.join_next().await { Some(Ok(11)) => {}, _ => return 65 }
+    if let Ok(_) = timeout(2, set.join_next()).await { return 66; }
+    if set.len() != 2 || active.is_finished() { return 67; }
+    release();
+    let mut completed = false;
+    let mut cancelled = false;
+    while !set.is_empty() {
+        match set.join_next_with_id().await {
+            Some(Ok((id, 42))) => completed = id.as_u64() == active.id().as_u64(),
+            Some(Err(e)) => cancelled = e.is_cancelled() && e.id().as_u64() == waiting.id().as_u64(),
+            _ => return 68,
+        }
+    }
+    if !completed || !cancelled || unsafe { worker::load(CALLED.get()) } != 0 { return 69; }
+    active.abort();
+    if let Err(_) = unsafe { set.spawn_blocking_on(queued, 12u8, &rt) } { return 70; }
+    match set.join_all().await {
+        Ok(mut out) => match out.next() { Some(12) => {}, _ => return 71 },
+        _ => return 72,
+    }
+    unsafe { worker::store(GATE.get(), 0); }
+    let mut shutdown = JoinSet::new();
+    if let Err(_) = unsafe { shutdown.spawn_blocking(held, 1u32) } { return 73; }
+    while unsafe { worker::load(GATE.get()) } == 0 { yield_now().await; }
+    if let Ok(_) = timeout(2, shutdown.shutdown()).await { return 74; }
+    release();
+    shutdown.shutdown().await;
+    if !shutdown.is_empty() { return 75; }
+    0
+}
+
+// Waiting on multiple full sets must not exhaust the driver's 16 interests.
+async fn paired() -> u8 {
+    let mut a = JoinSet::new();
+    let mut b = JoinSet::new();
+    let mut i = 0u32;
+    while i < 16 {
+        if let Err(_) = a.spawn(later(i, 1)) { return 76; }
+        if let Err(_) = b.spawn(later(i + 16, 1)) { return 77; }
+        i += 1;
+    }
+    let (x, y) = rokio::join!(a.join_next(), b.join_next());
+    match (x, y) {
+        (Some(Ok(l)), Some(Ok(r))) => if l >= 16 || r < 16 { return 78; },
+        _ => return 79,
+    }
+    let (v, w) = rokio::join!(a.join_all(), b.join_all());
+    match (v, w) {
+        (Ok(m), Ok(n)) => if m.len() == 15 && n.len() == 15 { 0 } else { 80 },
+        _ => 81,
+    }
+}
+
+async fn wide() -> u8 {
+    let mut empty = JoinSet::<u32>::with_capacity::<0>();
+    match empty.spawn(first()) { Err(-28) => {}, _ => return 84 }
+    match empty.join_all().await { Ok(v) => if !v.is_empty() { return 85; }, _ => return 86 }
+    let mut set = JoinSet::with_capacity::<128>();
+    let mut i = 0u32;
+    while i < 128 {
+        if let Err(_) = set.spawn(later(i, 0)) { return 87; }
+        i += 1;
+    }
+    if set.capacity() != 128 || set.len() != 128 { return 88; }
+    match set.spawn(first()) { Err(-28) => {}, _ => return 89 }
+    let mut out = match set.join_all().await { Ok(v) => v, _ => return 90 };
+    if out.len() != 128 { return 91; }
+    let mut seen = [false; 128];
+    while let Some(value) = out.next_back() {
+        if value >= 128 || seen[value as usize] { return 92; }
+        seen[value as usize] = true;
+    }
+    0
+}
+
+// Reuse a set after a canceled wait and an entire batch of aborts. Check
+// that every completion is delivered once, with the submitted task ID.
+async fn reuse() -> u8 {
+    let mut set = JoinSet::with_capacity::<64>();
+    let mut ids = [0u64; 64];
+    let mut round = 0usize;
+    while round < 12 {
+        let mut i = 0usize;
+        while i < 64 {
+            let handle = match set.spawn(later(i as u32, 10000)) { Ok(h) => h, _ => return 101 };
+            ids[i] = handle.id().as_u64();
+            i += 1;
+        }
+        if let Ok(_) = timeout(1, set.join_next_with_id()).await { return 102; }
+        if set.len() != 64 { return 103; }
+        set.abort_all();
+        while let Some(result) = set.join_next_with_id().await {
+            let id = match result {
+                Err(e) => if e.is_cancelled() { e.id().as_u64() } else { return 104; },
+                Ok(_) => return 105,
+            };
+            let mut j = 0usize;
+            while j < 64 && ids[j] != id { j += 1; }
+            if j == 64 || id == 0 { return 106; }
+            ids[j] = 0;
+        }
+        i = 0;
+        while i < 64 {
+            if ids[i] != 0 { return 107; }
+            if let Err(_) = set.spawn(later(i as u32, 0)) { return 108; }
+            i += 1;
+        }
+        yield_now().await;
+        let mut total = 0u32;
+        while let Some(value) = set.try_join_next() {
+            match value { Ok(n) => total += n, Err(_) => return 109 }
+        }
+        if total != 2016 || !set.is_empty() { return 110; }
+        round += 1;
+    }
+    0
 }

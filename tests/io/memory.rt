@@ -1,0 +1,98 @@
+use rokio::io::{duplex, simplex, AsyncReadExt, AsyncWriteExt, DuplexStream};
+use rokio::time::timeout;
+use rokio::future::join;
+
+async fn ping(mut a: DuplexStream) -> u8 {
+    if let Err(_) = a.write_all(b"ping", 4).await { return 151; }
+    let mut out = [0u8; 4];
+    match a.read_exact(&mut out).await { Ok(4) => {}, _ => return 152 }
+    if out[1] != b'o' || out[3] != b'g' { return 153; }
+    match a.read(&mut out).await { Ok(0) => 0, _ => 154 }
+}
+
+async fn pong(mut b: DuplexStream) -> u8 {
+    let mut out = [0u8; 4];
+    match b.read_exact(&mut out).await { Ok(4) => {}, _ => return 155 }
+    if out[1] != b'i' || out[3] != b'g' { return 156; }
+    match b.write_all(b"pong", 4).await { Ok(()) => 0, _ => 157 }
+}
+
+async fn disconnect(_b: DuplexStream) { rokio::task::yield_now().await; }
+
+pub async fn run() -> u8 {
+    let rc = relay().await;
+    if rc != 0 { return rc; }
+    if let Ok(_) = simplex(8193) { return 158; }
+    let (a, b) = match duplex(1) { Ok(v) => v, _ => return 159 };
+    match join(ping(a), pong(b)).await { (0, 0) => {}, _ => return 160 }
+    let (mut a, b) = match duplex(2) { Ok(v) => v, _ => return 161 };
+    match join(a.write_all(b"ping", 4), disconnect(b)).await {
+        (Err(-32), ()) => {}, _ => return 162,
+    }
+    match a.write(b"", 0).await { Err(-32) => {}, _ => return 163 }
+    let (mut a, mut b) = match duplex(3) { Ok(v) => v, _ => return 164 };
+    let mut out = [0u8; 3];
+    if let Ok(_) = timeout(2, b.read(&mut out)).await { return 165; }
+    match a.write(b"abcd", 4).await { Ok(3) => {}, _ => return 166 }
+    if let Ok(_) = timeout(2, a.write(b"d", 1)).await { return 167; }
+    match a.write(b"", 0).await { Ok(0) => {}, _ => return 168 }
+    match b.read_u8().await { Ok(97) => {}, _ => return 169 }
+    if let Err(_) = a.write_u8(100).await { return 170; }
+    if let Err(_) = a.shutdown().await { return 171; }
+    match b.read_exact(&mut out).await { Ok(3) => {}, _ => return 172 }
+    if out[0] != 98 || out[1] != 99 || out[2] != 100 { return 173; }
+    match b.read(&mut out).await { Ok(0) => {}, _ => return 174 }
+    if let Err(_) = b.write_all(b"ok", 2).await { return 175; }
+    match a.read_u16().await { Ok(28523) => {}, _ => return 176 }
+    let (mut rx, mut tx) = match simplex(0) { Ok(v) => v, _ => return 177 };
+    if let Ok(_) = timeout(2, tx.write(b"x", 1)).await { return 178; }
+    if let Err(_) = tx.shutdown().await { return 179; }
+    match rx.read(&mut out).await { Ok(0) => 0, _ => 180 }
+}
+
+async fn client<S: rokio::io::AsyncRead + rokio::io::AsyncWrite + Drop>(mut s: S) -> u8 {
+    if let Err(_) = s.write_all(b"hello", 5).await { return 181; }
+    if let Err(_) = s.shutdown().await { return 182; }
+    let mut reply = [0u8; 2];
+    match s.read_exact(&mut reply).await { Ok(2) => {}, _ => return 183 }
+    if reply[0] != 111 || reply[1] != 107 { return 184; }
+    match s.read(&mut reply).await { Ok(0) => 0, _ => 185 }
+}
+
+async fn server<S: rokio::io::AsyncRead + rokio::io::AsyncWrite + Drop>(mut s: S) -> u8 {
+    let mut data = [0u8; 5];
+    match s.read_exact(&mut data).await { Ok(5) => {}, _ => return 186 }
+    if data[0] != b'h' || data[4] != b'o' { return 187; }
+    match s.read(&mut data).await { Ok(0) => {}, _ => return 188 }
+    if let Err(_) = s.write_all(b"ok", 2).await { return 189; }
+    match s.shutdown().await { Ok(()) => 0, _ => 191 }
+}
+
+async fn relay() -> u8 {
+    use rokio::io::{copy_bidirectional, copy_bidirectional_with_sizes};
+    use rokio::net::{TcpListener, TcpStream};
+    let (a, mut b) = match duplex(1) { Ok(v) => v, _ => return 192 };
+    let (mut c, d) = match duplex(2) { Ok(v) => v, _ => return 193 };
+    match copy_bidirectional_with_sizes(&mut b, &mut c, 0, 1).await { Err(-22) => {}, _ => return 194 }
+    if let Ok(_) = timeout(2, copy_bidirectional(&mut b, &mut c)).await { return 195; }
+    let relay = copy_bidirectional_with_sizes(&mut b, &mut c, 3, 1);
+    match join(relay, join(client(a), server(d))).await {
+        (Ok((5, 2)), (0, 0)) => {}, _ => return 196,
+    }
+    let l = match TcpListener::bind(0u16).await { Ok(v) => v, _ => return 197 };
+    let addr = match l.local_addr() { Ok(v) => v, _ => return 198 };
+    let a = match TcpStream::connect(addr).await { Ok(v) => v, _ => return 199 };
+    let mut b = match l.accept().await { Ok(v) => v, _ => return 200 };
+    let mut c = match TcpStream::connect(addr).await { Ok(v) => v, _ => return 201 };
+    let d = match l.accept().await { Ok(v) => v, _ => return 202 };
+    match join(copy_bidirectional(&mut b, &mut c), join(client(a), server(d))).await {
+        (Ok((5, 2)), (0, 0)) => {}, _ => return 203,
+    }
+    let (mut a, mut b) = match duplex(1) { Ok(v) => v, _ => return 204 };
+    let mut c = {
+        let (s, peer) = match duplex(1) { Ok(v) => v, _ => return 205 };
+        s
+    };
+    if let Err(_) = a.write_u8(1).await { return 206; }
+    match copy_bidirectional(&mut b, &mut c).await { Err(-32) => 0, _ => 207 }
+}

@@ -1,3 +1,4 @@
+mod mapped;
 //! Move all four channel types across dynamically spawned tasks.
 use core::Option;
 use rokio::sync::{watch, broadcast, oneshot, mpsc};
@@ -33,6 +34,10 @@ async fn listen(mut rx: broadcast::Receiver<'static, u32, 2>) -> u32 {
 }
 
 async fn check() -> u8 {
+    let n = notifications().await; if n != 0 { return n; }
+    let rc = locks().await; if rc != 0 { return rc; }
+    let permits = semaphore().await;
+    if permits != 0 { return permits; }
     let (tx, a) = match watch::owned_channel(1u32) { Ok(p) => p, _ => return 1 };
     let b = match tx.subscribe() { Ok(r) => r, _ => return 2 };
     let c = match a.clone() { Ok(r) => r, _ => return 3 };
@@ -110,6 +115,11 @@ async fn nested() -> u8 {
 }
 
 async fn run() -> u8 {
+    let mapped_rc = mapped::run().await; if mapped_rc != 0 { return mapped_rc; }
+    let weak_rc = weak_senders().await;
+    if weak_rc != 0 { return weak_rc; }
+    let rc = permits().await;
+    if rc != 0 { return rc; }
     if let Ok(_) = mpsc::owned_channel::<u32, 0>() { return 33; }
     if let Ok(_) = broadcast::owned_channel::<u32, 0>() { return 34; }
     let code = check().await;
@@ -121,4 +131,184 @@ async fn run() -> u8 {
 
 fn main() -> u8 {
     match rokio::block_on(timeout(3000, run())) { Ok(Ok(n)) => n, _ => 35 }
+}
+
+async fn deliver_reserved(permit: mpsc::OwnedPermit<'static, u32, 2>) -> bool {
+    yield_now().await;
+    let tx = permit.send(17);
+    tx.is_closed()
+}
+
+async fn permits() -> u8 {
+    let (tx, mut rx) = match mpsc::owned_channel::<u32, 2>() { Ok(p) => p, _ => return 180 };
+    let (other, _rx) = match mpsc::owned_channel::<u32, 2>() { Ok(p) => p, _ => return 181 };
+    let first = match tx.clone().reserve_owned().await { Ok(p) => p, _ => return 182 };
+    let second = match tx.clone().try_reserve_owned() { Ok(p) => p, _ => return 183 };
+    if !first.same_channel(&second) || first.same_channel_as_sender(&other) { return 184; }
+    if tx.capacity() != 0 || rx.sender_strong_count() != 3 { return 185; }
+    match tx.clone().try_reserve_owned() {
+        Err(mpsc::error::TrySendError::Full(back)) => if !back.same_channel(&tx) { return 186; },
+        _ => return 187,
+    }
+    if let Ok(_) = timeout(1, tx.clone().reserve_owned()).await { return 188; }
+    if rx.sender_strong_count() != 3 { return 189; }
+    let returned = second.release();
+    if returned.capacity() != 1 || returned.strong_count() != 3 { return 190; }
+    {
+        let _slot = match returned.reserve_owned().await { Ok(p) => p, _ => return 191 };
+    }
+    if tx.capacity() != 1 || rx.sender_strong_count() != 2 { return 192; }
+    rx.close();
+    let task = rokio::spawn(deliver_reserved(first));
+    match rx.recv().await { Ok(17) => {}, _ => return 193 }
+    match task.await { Ok(true) => {}, _ => return 194 }
+    if rx.sender_strong_count() != 1 { return 195; }
+    match tx.try_reserve_owned() { Err(mpsc::error::TrySendError::Closed(_)) => 0, _ => 196 }
+}
+
+async fn wait_closed(tx: mpsc::Sender<'static, u32, 1>) -> bool {
+    match tx.closed().await { Ok(()) => tx.is_closed(), Err(_) => false }
+}
+
+fn release<T: Drop>(_value: T) {}
+
+async fn weak_senders() -> u8 {
+    let (tx, mut rx) = match mpsc::owned_channel::<u32, 1>() { Ok(p) => p, _ => return 201 };
+    let weak = tx.downgrade();
+    {
+        let other = weak.clone();
+        if other.strong_count() != 1 || rx.sender_weak_count() != 2 || tx.weak_count() != 2 { return 202; }
+    }
+    if weak.weak_count() != 1 { return 203; }
+    if let Ok(_) = timeout(1, tx.closed()).await { return 204; }
+    let first = rokio::spawn(wait_closed(tx.clone()));
+    let second = rokio::spawn(wait_closed(tx.clone()));
+    let slot = match tx.clone().reserve_owned().await { Ok(p) => p, _ => return 205 };
+    yield_now().await;
+    rx.close();
+    if let Err(_) = tx.closed().await { return 206; }
+    match first.await { Ok(true) => {}, _ => return 207 }
+    match second.await { Ok(true) => {}, _ => return 208 }
+    match weak.upgrade() {
+        Option::Some(sender) => if !sender.is_closed() || !sender.same_channel(&tx) { return 209; },
+        _ => return 210,
+    }
+    release(tx);
+    if weak.strong_count() != 1 { return 211; }
+    match rx.try_recv() { Err(mpsc::error::TryRecvError::Empty) => {}, _ => return 212 }
+    release(slot.send(7));
+    if let Option::Some(_) = weak.upgrade() { return 213; }
+    match rx.recv().await { Ok(7) => {}, _ => return 214 }
+    match rx.recv().await { Err(mpsc::error::RecvError::Disconnected) => {}, _ => return 215 }
+    let (sender, receiver) = match mpsc::owned_channel::<u32, 1>() { Ok(p) => p, _ => return 216 };
+    let task = rokio::spawn(wait_closed(sender));
+    yield_now().await;
+    release(receiver);
+    match task.await { Ok(true) => 0, _ => 217 }
+}
+
+use rokio::sync::{OwnedSemaphore, OwnedSemaphorePermit, TryAcquireError, AcquireError};
+
+async fn hold_permit(p: OwnedSemaphorePermit) -> usize {
+    yield_now().await;
+    p.num_permits()
+}
+
+async fn semaphore() -> u8 {
+    let sem = match OwnedSemaphore::new(3) { Ok(v) => v, _ => return 220 };
+    {
+        let mut p = match sem.clone().acquire_many_owned(3).await { Ok(v) => v, _ => return 221 };
+        if let Ok(_) = p.split(4) { return 222; }
+        let s = match p.split(1) { Ok(v) => v, _ => return 223 };
+        if p.num_permits() != 2 || s.semaphore().available_permits() != 0 { return 224; }
+        if let Ok(_) = timeout(1, sem.clone().acquire_owned()).await { return 225; }
+        if let Err(_) = p.merge(s) { return 226; }
+        if p.num_permits() != 3 { return 227; }
+        match p.split(1) { Ok(v) => v.forget(), _ => return 228 }
+        let other = match OwnedSemaphore::new(1) { Ok(v) => v, _ => return 229 };
+        let foreign = match other.try_acquire_owned() { Ok(v) => v, _ => return 230 };
+        match p.merge(foreign) { Err(v) => if v.num_permits() != 1 { return 231; }, _ => return 232 }
+    }
+    if sem.available_permits() != 2 { return 233; }
+    let task = match sem.clone().try_acquire_many_owned(2) {
+        Ok(v) => rokio::spawn(hold_permit(v)), _ => return 234,
+    };
+    match sem.clone().try_acquire_owned() { Err(TryAcquireError::NoPermits) => {}, _ => return 235 }
+    match task.await { Ok(2) => {}, _ => return 236 }
+    if sem.available_permits() != 2 { return 237; }
+    sem.close();
+    match sem.acquire_owned().await { Err(AcquireError::Closed) => 0, _ => 238 }
+}
+
+use rokio::sync::{OwnedMutex, OwnedMutexGuard, OwnedRwLock, OwnedRwLockReadGuard, OwnedRwLockWriteGuard};
+
+async fn increment(mut g: OwnedMutexGuard<u32>) {
+    *g += 1;
+    yield_now().await;
+}
+
+async fn hold_lock(mut g: OwnedRwLockWriteGuard<u32>) {
+    *g = 12;
+    rokio::time::sleep(10000).await;
+}
+
+async fn locks() -> u8 {
+    let m = match OwnedMutex::new(0u32) { Ok(m) => m, _ => return 140 };
+    let g = match m.clone().try_lock_owned() { Ok(g) => g, _ => return 141 };
+    if let Ok(_) = OwnedMutexGuard::mutex(&g).clone().try_lock_owned() { return 142; }
+    let t = rokio::spawn(increment(g));
+    if let Ok(_) = m.try_lock() { return 143; }
+    if let Err(_) = t.await { return 144; }
+    match m.lock_owned().await { Ok(g) => if *g != 1 { return 145; }, _ => return 146 }
+
+    if let Ok(_) = OwnedRwLock::with_max_readers(1u32, 0) { return 147; }
+    let l = match OwnedRwLock::with_max_readers(7u32, 2) { Ok(l) => l, _ => return 148 };
+    let mut w = match l.clone().write_owned().await { Ok(w) => w, _ => return 149 };
+    *w = 9;
+    if let Ok(_) = OwnedRwLockWriteGuard::rwlock(&w).try_read() { return 150; }
+    let r = w.downgrade();
+    {
+        let r2 = match OwnedRwLockReadGuard::rwlock(&r).clone().try_read_owned() {
+            Ok(g) => g, _ => return 151,
+        };
+        if *r2 != 9 { return 152; }
+        if let Ok(_) = l.try_read() { return 153; }
+    }
+    let t = rokio::spawn(l.clone().write_owned());
+    yield_now().await;
+    if let Ok(_) = l.try_read() { return 154; }
+    t.abort();
+    match t.await { Err(e) => if !e.is_cancelled() { return 155; }, _ => return 156 }
+    match l.try_read() { Ok(g) => if *g != 9 { return 157; }, _ => return 158 }
+    if let Ok(_) = l.clone().try_write_owned() { return 159; }
+    release(r);
+    let w = match l.clone().try_write_owned() { Ok(w) => w, _ => return 160 };
+    let t = rokio::spawn(hold_lock(w));
+    yield_now().await;
+    t.abort();
+    match t.await { Err(e) => if !e.is_cancelled() { return 161; }, _ => return 162 }
+    match l.read_owned().await { Ok(g) => if *g == 12 { 0 } else { 163 }, _ => 164 }
+}
+
+async fn notifications() -> u8 {
+    let n = match rokio::sync::OwnedNotify::new() { Ok(v) => v, _ => return 163 };
+    let wait: rokio::sync::futures::OwnedNotified = n.clone().notified_owned();
+    n.notify_waiters();
+    let task = rokio::spawn(wait);
+    match task.await { Ok(Ok(())) => {}, _ => return 164 }
+    let mut second = n.clone().notified_owned();
+    {
+        let mut first = n.clone().notified_owned();
+        match first.enable() { Ok(false) => {}, _ => return 165 }
+        match second.enable() { Ok(false) => {}, _ => return 166 }
+        n.notify_one();
+    }
+    match second.enable() { Ok(true) => {}, _ => return 167 }
+    if let Ok(_) = timeout(1, n.clone().notified_owned()).await { return 168; }
+    let task = rokio::spawn(n.clone().notified_owned());
+    yield_now().await;
+    n.notify_last();
+    match task.await { Ok(Ok(())) => {}, _ => return 169 }
+    n.notify_one();
+    match n.notified_owned().await { Ok(()) => 0, _ => 170 }
 }

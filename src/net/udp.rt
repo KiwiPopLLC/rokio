@@ -1,25 +1,43 @@
-//! Nonblocking IPv4 datagrams. A successful send is one datagram, including
+//! Nonblocking IP datagrams. A successful send is one datagram, including
 //! empty payloads. Short receive buffers discard the remainder of a datagram.
-use super::{SocketAddr, Socket, ToSocketAddrs, Readiness, unit, size,
+use super::{SocketAddr, Socket, Resolve, Readiness, unit, size,
             READABLE, WRITABLE, MSG_PEEK, MSG_NOSIGNAL};
 
 #[derive(Drop)]
 pub struct UdpSocket { pub(crate) socket: Socket }
 
 impl UdpSocket {
-    pub async fn bind<A: ToSocketAddrs + Drop>(address: A) -> Result<UdpSocket, isize> {
-        let socket = match Socket::new(2) { Ok(s) => s, Err(e) => return Err(e) };
-        if let Err(e) = socket.bind(address.to_socket_addrs()) { return Err(e); }
+    pub async fn bind<A: Resolve + Drop>(address: A) -> Result<UdpSocket, isize> {
+        let mut addresses = match super::lookup_host(address).await { Ok(v) => v, Err(e) => return Err(e) };
+        let mut last = -22isize;
+        while let core::Option::Some(a) = addresses.next() {
+            match Self::bind_addr(a) { Ok(s) => return Ok(s), Err(e) => last = e }
+        }
+        Err(last)
+    }
+
+    pub(super) fn bind_addr(address: SocketAddr) -> Result<UdpSocket, isize> {
+        let socket = match Socket::new(2, address.family()) { Ok(s) => s, Err(e) => return Err(e) };
+        if let Err(e) = socket.bind(address) { return Err(e); }
         Ok(UdpSocket { socket })
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr, isize> { self.socket.address(false) }
     pub fn peer_addr(&self) -> Result<SocketAddr, isize> { self.socket.address(true) }
 
-    pub async fn connect<A: ToSocketAddrs + Drop>(&mut self, address: A) -> Result<(), isize> {
-        let addr = address.to_socket_addrs().native();
-        // IPv4 sockaddr_in lives through this datagram peer selection.
-        unit(unsafe { os::connect(self.socket.fd, &raw const addr as *const u8, 16) })
+    pub async fn connect<A: Resolve + Drop>(&mut self, address: A) -> Result<(), isize> {
+        let mut addresses = match super::lookup_host(address).await { Ok(v) => v, Err(e) => return Err(e) };
+        let mut last = -22isize;
+        while let core::Option::Some(a) = addresses.next() {
+            match self.connect_addr(a) { Ok(()) => return Ok(()), Err(e) => last = e }
+        }
+        Err(last)
+    }
+
+    pub(super) fn connect_addr(&mut self, address: SocketAddr) -> Result<(), isize> {
+        let addr = address.native();
+        // Socket address lives through this datagram peer selection.
+        unit(unsafe { os::connect(self.socket.fd, &raw const addr as *const u8, addr.len()) })
     }
 
     pub async fn readable(&mut self) -> Result<(), isize> {
@@ -34,16 +52,20 @@ impl UdpSocket {
         self.socket.send(data, len)
     }
 
-    pub fn try_send_to<const N: usize, A: ToSocketAddrs>(&self, data: &[u8; N], len: usize, address: A)
+    pub fn try_send_to<const N: usize, A: Resolve>(&self, data: &[u8; N], len: usize, address: A)
         -> Result<usize, isize> {
+        let addr = match address.resolve() { Ok(a) => a, Err(e) => return Err(e) }.native();
         if len > N { return Err(-22); }
-        let addr = address.to_socket_addrs().native();
-        // The payload prefix and 16-byte destination are borrowed until return.
+        // The payload prefix and destination are borrowed until return.
         size(unsafe { os::send(self.socket.fd, &raw const *data as *const u8,
-                                len, MSG_NOSIGNAL, &raw const addr as *const u8, 16) })
+                                len, MSG_NOSIGNAL, &raw const addr as *const u8, addr.len()) })
     }
 
     pub async fn send<const N: usize>(&mut self, data: &[u8; N], len: usize) -> Result<usize, isize> {
+        crate::task::coop::cooperative(self.send_inner(data, len)).await
+    }
+
+    async fn send_inner<const N: usize>(&mut self, data: &[u8; N], len: usize) -> Result<usize, isize> {
         loop {
             match self.try_send(data, len) {
                 Err(-11) => if let Err(e) = self.writable().await { return Err(e); },
@@ -53,10 +75,17 @@ impl UdpSocket {
         }
     }
 
-    pub async fn send_to<const N: usize, A: ToSocketAddrs + Drop>(
+    pub async fn send_to<const N: usize, A: Resolve + Drop>(
         &mut self, data: &[u8; N], len: usize, address: A,
     ) -> Result<usize, isize> {
-        let dest = address.to_socket_addrs();
+        crate::task::coop::cooperative(self.send_to_inner(data, len, address)).await
+    }
+
+    async fn send_to_inner<const N: usize, A: Resolve + Drop>(
+        &mut self, data: &[u8; N], len: usize, address: A,
+    ) -> Result<usize, isize> {
+        let mut addresses = match super::lookup_host(address).await { Ok(v) => v, Err(e) => return Err(e) };
+        let dest = match addresses.next() { core::Option::Some(v) => v, _ => return Err(-22) };
         loop {
             match self.try_send_to(data, len, dest) {
                 Err(-11) => if let Err(e) = self.writable().await { return Err(e); },
@@ -81,6 +110,11 @@ impl UdpSocket {
     }
 
     async fn receive_from<const N: usize>(&mut self, buf: &mut [u8; N], flags: u32)
+        -> Result<(usize, SocketAddr), isize> {
+        crate::task::coop::cooperative(self.receive_from_inner(buf, flags)).await
+    }
+
+    async fn receive_from_inner<const N: usize>(&mut self, buf: &mut [u8; N], flags: u32)
         -> Result<(usize, SocketAddr), isize> {
         loop {
             match self.receive(buf, flags) {
@@ -121,5 +155,24 @@ impl UdpSocket {
 
     pub async fn peek<const N: usize>(&mut self, buf: &mut [u8; N]) -> Result<usize, isize> {
         match self.peek_from(buf).await { Ok((n, _)) => Ok(n), Err(e) => Err(e) }
+    }
+}
+
+impl UdpSocket {
+    pub async fn ready(&mut self, interest: crate::io::Interest) -> Result<crate::io::Ready, isize> {
+        crate::net::Event { fd: self.socket.fd, flags: interest.0 }.await
+    }
+
+    pub fn poll_recv_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        crate::net::poll_ready(self.socket.fd, READABLE, cx)
+    }
+
+    pub fn poll_send_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        crate::net::poll_ready(self.socket.fd, WRITABLE, cx)
+    }
+
+    pub fn try_io<T>(&self, interest: crate::io::Interest, f: fn(u32) -> Result<T, isize>) -> Result<T, isize> {
+        let fd = self.socket.fd;
+        match crate::net::probe(fd, interest.0) { Ok(_) => f(fd), Err(e) => Err(e) }
     }
 }

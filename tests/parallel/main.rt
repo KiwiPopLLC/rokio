@@ -1,0 +1,64 @@
+use core::{worker, UnsafeCell};
+use rokio::task::{spawn_parallel, yield_now};
+use rokio::time::{sleep, timeout};
+
+static READY: UnsafeCell<u32> = UnsafeCell::new(0);
+fn ready() -> u32 { unsafe { worker::load(READY.get()) } }
+
+async fn number(n: u32) -> u32 { sleep(2).await; n + 1 }
+fn mark_ready() {
+    // Count distinct active jobs before allowing either to proceed.
+    loop {
+        let old = ready();
+        if unsafe { worker::compare_exchange(READY.get(), old, old + 1) } == old { break; }
+    }
+}
+async fn job(n: u32) -> (isize, u32) {
+    mark_ready();
+    while ready() < 2 { yield_now().await; }
+    let tid = unsafe { os::gettid() };
+    match rokio::spawn(number(n)).await { Ok(v) => (tid, v), _ => (0, 0) }
+}
+async fn parked() -> u32 {
+    mark_ready();
+    sleep(60000).await;
+    9
+}
+
+async fn test() -> u8 {
+    let driver = unsafe { os::gettid() };
+    // Jobs carry only numbers. Shared test state is exclusively atomic.
+    let a = match unsafe { spawn_parallel(job(1)) } { Ok(h) => h, _ => return 1 };
+    let b = match unsafe { spawn_parallel(job(2)) } { Ok(h) => h, _ => return 2 };
+    if a.id().as_u64() == b.id().as_u64() { return 3; }
+    let x = match a.await { Ok(v) => v, _ => return 4 };
+    let y = match b.await { Ok(v) => v, _ => return 5 };
+    if x.0 <= 0 || y.0 <= 0 || x.0 == y.0 || driver == x.0 || driver == y.0 { return 6; }
+    if x.1 != 2 || y.1 != 3 { return 7; }
+    let h = match unsafe { spawn_parallel(parked()) } { Ok(v) => v, _ => return 8 };
+    while ready() != 3 { yield_now().await; }
+    let other = match unsafe { spawn_parallel(parked()) } { Ok(v) => v, _ => return 17 };
+    while ready() != 4 { yield_now().await; }
+    // Both pool workers are occupied. Aborting the queued job must
+    // prevent even its first poll after a worker becomes available.
+    let queued = match unsafe { spawn_parallel(parked()) } { Ok(v) => v, _ => return 18 };
+    queued.abort();
+    queued.abort();
+    other.abort();
+    match other.await { Err(e) => if !e.is_cancelled() { return 19; }, Ok(_) => return 20 }
+    match queued.await { Err(e) => if !e.is_cancelled() { return 21; }, Ok(_) => return 22 }
+    if ready() != 4 { return 23; }
+    h.abort();
+    match h.await { Err(e) => if !e.is_cancelled() { return 9; }, Ok(_) => return 10 }
+    let reuse = match unsafe { spawn_parallel(number(41)) } { Ok(v) => v, _ => return 11 };
+    match reuse.await { Ok(42) => {}, _ => return 12 }
+    let _cancel_on_drop = match unsafe { spawn_parallel(parked()) } { Ok(v) => v, _ => return 13 };
+    0
+}
+fn main() -> u8 {
+    if let Ok(_) = unsafe { spawn_parallel(number(0)) } { return 14; }
+    let rt = match rokio::runtime::Builder::new_current_thread().max_blocking_threads(2).build() {
+        Ok(v) => v, _ => return 15,
+    };
+    match rt.block_on(timeout(2000, test())) { Ok(Ok(v)) => v, _ => 16 }
+}

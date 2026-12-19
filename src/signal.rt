@@ -1,0 +1,15 @@
+//! Linux signal listeners on the current driver.
+pub mod unix;
+
+/// Registration happens when first polled. Canceling this future drops
+/// the listener. The native thread keeps SIGINT blocked.
+pub async fn ctrl_c() -> Result<(), isize> {
+    let mut listener = match unix::signal(unix::SignalKind::interrupt()) {
+        Ok(v) => v, Err(e) => return Err(e),
+    };
+    match listener.recv().await {
+        Ok(core::Option::Some(())) => Ok(()),
+        Ok(core::Option::None) => Err(-5),
+        Err(e) => Err(e),
+    }
+}

@@ -39,6 +39,13 @@ async fn exchange() -> u8 {
         Ok(local) => if local.port() != port { return 17; },
         Err(_) => return 18,
     }
+    {
+        let (mut read, mut write) = match sender.split() { Ok(pair) => pair, Err(_) => return 31 };
+        if let Err(_) = write.write_u16(513).await { return 32; }
+        match receiver.read_u16().await { Ok(513) => {}, _ => return 33 }
+        if let Err(_) = receiver.write_u8(77).await { return 34; }
+        match read.read_u8().await { Ok(77) => {}, _ => return 35 }
+    }
     let sent = send(&mut sender).await;
     if sent != 0 { return sent; }
     let received = receive(&mut receiver).await;
@@ -68,5 +75,24 @@ async fn exchange() -> u8 {
 }
 
 fn main() -> u8 {
+    match rokio::block_on(rokio::time::timeout(1000, half_close())) {
+        Ok(Ok(0)) => {}, Ok(Ok(code)) => return code, _ => return 45,
+    }
     match Runtime::new().block_on(exchange()) { Ok(value) => value, Err(_) => 12 }
+}
+
+async fn half_close() -> u8 {
+    let listener = match TcpListener::bind(0).await { Ok(l) => l, Err(_) => return 36 };
+    let port = match listener.local_port() { Ok(p) => p, Err(_) => return 37 };
+    let client = match TcpStream::connect(port).await { Ok(s) => s, Err(_) => return 38 };
+    let mut peer = match listener.accept().await { Ok(s) => s, Err(_) => return 39 };
+    let mut reader = {
+        let (read, mut write) = match client.into_split() { Ok(pair) => pair, Err(_) => return 40 };
+        if let Err(_) = write.write_u8(85).await { return 41; }
+        read
+    };
+    match peer.read_u8().await { Ok(85) => {}, _ => return 42 }
+    match peer.read_u8().await { Err(-61) => {}, _ => return 43 }
+    let (read, write) = rokio::join!(reader.read_u16_le(), peer.write_u16(0x1234));
+    match (read, write) { (Ok(0x3412), Ok(())) => 0, _ => 44 }
 }

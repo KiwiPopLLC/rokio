@@ -53,6 +53,29 @@ pub fn run() -> u8 {
         { let unused = tx; }
         match rokio::block_on(rx) { Ok(Err(_)) => {}, _ => return 45 }
     }
+    {
+        let (mut tx, mut rx) = match channel(&mut slot) { Ok(c) => c, Err(_) => return 201 };
+        let mut wait = core::Wait::Dormant;
+        let mut cx = core::Context(&mut wait);
+        match tx.poll_closed(&mut cx) { Poll::Pending => {}, _ => return 202 }
+        rx.close();
+        if rx.is_terminated() || !rx.is_empty() { return 203; }
+        match tx.poll_closed(&mut cx) { Poll::Ready(()) => {}, _ => return 204 }
+        match rx.try_recv() { Err(TryRecvError::Closed) => {}, _ => return 205 }
+        if !rx.is_terminated() { return 206; }
+        match tx.send(99) { Err(99) => {}, _ => return 207 }
+    }
+    {
+        let (tx, mut rx) = match channel(&mut slot) { Ok(c) => c, Err(_) => return 208 };
+        { let unused = tx; }
+        if rx.is_terminated() { return 209; }
+        match rx.blocking_recv() { Ok(Err(_)) => {}, _ => return 210 }
+    }
+    {
+        let (tx, rx) = match channel(&mut slot) { Ok(c) => c, Err(_) => return 211 };
+        tx.send(12);
+        match rx.blocking_recv() { Ok(Ok(12)) => {}, _ => return 212 }
+    }
     let mut count = 0u32;
     {
         let mut payload = Storage::new();

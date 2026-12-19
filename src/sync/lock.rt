@@ -2,13 +2,16 @@
 //! all permits, so newly arriving readers cannot take its place.
 use core::ops::{Deref, DerefMut};
 use core::UnsafeCell;
+mod mapped;
+pub use mapped::{MappedMutexGuard, RwLockMappedWriteGuard, OwnedMappedMutexGuard,
+    OwnedRwLockMappedWriteGuard, OwnedRwLockReadGuard};
 use super::{Semaphore, SemaphorePermit, AcquireError, TryAcquireError};
 
 #[derive(Drop)]
 pub struct Mutex<T> { data: UnsafeCell<T>, permits: Semaphore }
 
 impl<T> Mutex<T> {
-    pub fn new(value: T) -> Result<Self, isize> {
+    pub fn new(value: T) -> Result<Self, isize> where T: Drop {
         let permits = match Semaphore::new(1) { Ok(s) => s, Err(e) => return Err(e) };
         Ok(Mutex { data: UnsafeCell::new(value), permits })
     }
@@ -21,6 +24,10 @@ impl<T> Mutex<T> {
             Ok(permit) => Ok(MutexGuard { data: &self.data, permit }),
             Err(e) => Err(e),
         }
+    }
+
+    pub fn blocking_lock(&self) -> Result<MutexGuard<'_, T>, AcquireError> {
+        super::blocking_guard(self.lock())
     }
 
     pub async fn lock(&self) -> Result<MutexGuard<'_, T>, AcquireError> {
@@ -53,11 +60,11 @@ impl<'a, T> DerefMut for MutexGuard<'a, T> {
 pub struct RwLock<T> { data: UnsafeCell<T>, permits: Semaphore, max: usize }
 
 impl<T> RwLock<T> {
-    pub fn new(value: T) -> Result<Self, isize> {
+    pub fn new(value: T) -> Result<Self, isize> where T: Drop {
         RwLock::with_max_readers(value, Semaphore::MAX_PERMITS)
     }
 
-    pub fn with_max_readers(value: T, max: usize) -> Result<Self, isize> {
+    pub fn with_max_readers(value: T, max: usize) -> Result<Self, isize> where T: Drop {
         if max == 0 { return Err(-22); }
         let permits = match Semaphore::new(max) { Ok(s) => s, Err(e) => return Err(e) };
         Ok(RwLock { data: UnsafeCell::new(value), permits, max })
@@ -68,14 +75,24 @@ impl<T> RwLock<T> {
 
     pub fn try_read(&self) -> Result<RwLockReadGuard<'_, T>, TryAcquireError> {
         match self.permits.try_acquire() {
-            Ok(permit) => Ok(RwLockReadGuard { data: &self.data, permit }),
+            Ok(permit) => {
+                // The reader permit excludes writes until the guard drops.
+                Ok(RwLockReadGuard { data: unsafe { &*self.data.get() }, permit })
+            },
             Err(e) => Err(e),
         }
     }
 
+    pub fn blocking_read(&self) -> Result<RwLockReadGuard<'_, T>, AcquireError> {
+        super::blocking_guard(self.read())
+    }
+
     pub async fn read(&self) -> Result<RwLockReadGuard<'_, T>, AcquireError> {
         match self.permits.acquire().await {
-            Ok(permit) => Ok(RwLockReadGuard { data: &self.data, permit }),
+            Ok(permit) => {
+                // The reader permit excludes writes until the guard drops.
+                Ok(RwLockReadGuard { data: unsafe { &*self.data.get() }, permit })
+            },
             Err(e) => Err(e),
         }
     }
@@ -85,6 +102,10 @@ impl<T> RwLock<T> {
             Ok(permit) => Ok(MutexGuard { data: &self.data, permit }),
             Err(e) => Err(e),
         }
+    }
+
+    pub fn blocking_write(&self) -> Result<RwLockWriteGuard<'_, T>, AcquireError> {
+        super::blocking_guard(self.write())
     }
 
     pub async fn write(&self) -> Result<RwLockWriteGuard<'_, T>, AcquireError> {
@@ -98,12 +119,117 @@ impl<T> RwLock<T> {
 pub type RwLockWriteGuard<'a, T> = MutexGuard<'a, T>;
 
 #[derive(Drop)]
-pub struct RwLockReadGuard<'a, T> { data: &'a UnsafeCell<T>, permit: SemaphorePermit<'a> }
+pub struct RwLockReadGuard<'a, T> { data: &'a T, permit: SemaphorePermit<'a> }
 
 impl<'a, T> Deref for RwLockReadGuard<'a, T> {
     type Target = T;
     fn deref(&self) -> &T {
-        // This permit excludes all writers for the lifetime of the borrow.
-        unsafe { &*self.data.get() }
+        self.data
+    }
+}
+
+use super::shared::Shared;
+
+// An owned handle keeps the original lock in a stable allocation. Borrowed
+// guards and owned guards contend for exactly the same FIFO permits.
+macro_rules! shared_lock {
+    ($lock:ident, $owned:ident) => {
+        #[derive(Drop)]
+        pub struct $owned<T: Drop + 'static> { inner: Shared<'static, $lock<T>> }
+
+        impl<T: Drop + 'static> $lock<T> {
+            pub fn into_owned(self) -> Result<$owned<T>, isize> {
+                match Shared::owned(self) { Ok(inner) => Ok($owned { inner }), Err(e) => Err(e) }
+            }
+        }
+
+        impl<T: Drop + 'static> $owned<T> {
+            pub fn new(value: T) -> Result<Self, isize> {
+                match $lock::new(value) { Ok(lock) => lock.into_owned(), Err(e) => Err(e) }
+            }
+            pub fn clone(&self) -> Self { $owned { inner: self.inner.clone() } }
+        }
+
+        impl<T: Drop + 'static> Deref for $owned<T> {
+            type Target = $lock<T>;
+            fn deref(&self) -> &$lock<T> { &*self.inner }
+        }
+    };
+}
+shared_lock!(Mutex, OwnedMutex);
+shared_lock!(RwLock, OwnedRwLock);
+
+impl<T: Drop + 'static> OwnedRwLock<T> {
+    pub fn with_max_readers(value: T, max: usize) -> Result<Self, isize> {
+        match RwLock::with_max_readers(value, max) { Ok(lock) => lock.into_owned(), Err(e) => Err(e) }
+    }
+}
+
+macro_rules! owned_guard {
+    ($guard:ident, $owner:ident, $accessor:ident, $acquire:ident, $attempt:ident, $blocking:ident, $count:ident) => {
+        impl<T: Drop + 'static> $owner<T> {
+            pub fn $blocking(self) -> Result<$guard<T>, AcquireError> {
+                super::blocking_guard(self.$acquire())
+            }
+
+            pub async fn $acquire(self) -> Result<$guard<T>, AcquireError> {
+                let n = owned_guard!(@count self $count);
+                let held = match self.inner.permits.acquire_many(n).await {
+                    Ok(p) => p.transfer(), Err(e) => return Err(e),
+                };
+                Ok($guard::new(self, held))
+            }
+
+            pub fn $attempt(self) -> Result<$guard<T>, TryAcquireError> {
+                let n = owned_guard!(@count self $count);
+                let held = match self.inner.permits.try_acquire_many(n) {
+                    Ok(p) => p.transfer(), Err(e) => return Err(e),
+                };
+                Ok($guard::new(self, held))
+            }
+        }
+
+        owned_guard!(@exclusive $guard $owner $accessor $count);
+    };
+    (@count $this:ident write) => { $this.inner.max };
+    (@count $this:ident $mode:ident) => { 1usize };
+    (@exclusive $guard:ident $owner:ident $accessor:ident read) => {};
+    (@exclusive $guard:ident $owner:ident $accessor:ident $mode:ident) => {
+        pub struct $guard<T: Drop + 'static> { owner: $owner<T>, held: usize }
+
+        impl<T: Drop + 'static> $guard<T> {
+            fn new(owner: $owner<T>, held: usize) -> Self { $guard { owner, held } }
+            pub fn $accessor(this: &Self) -> &$owner<T> { &this.owner }
+        }
+
+        impl<T: Drop + 'static> Drop for $guard<T> {
+            fn drop(&mut self) { self.owner.inner.permits.return_held(self.held); }
+        }
+
+        impl<T: Drop + 'static> Deref for $guard<T> {
+            type Target = T;
+            fn deref(&self) -> &T {
+                // Holding at least one permit excludes every other writer.
+                unsafe { &*self.owner.inner.data.get() }
+            }
+        }
+        impl<T: Drop + 'static> DerefMut for $guard<T> {
+            fn deref_mut(&mut self) -> &mut T {
+                // Mutex and write guards own all permits during this borrow.
+                unsafe { &mut *self.owner.inner.data.get() }
+            }
+        }
+    };
+}
+owned_guard!(OwnedMutexGuard, OwnedMutex, mutex, lock_owned, try_lock_owned, blocking_lock_owned, lock);
+owned_guard!(OwnedRwLockReadGuard, OwnedRwLock, rwlock, read_owned, try_read_owned, blocking_read_owned, read);
+owned_guard!(OwnedRwLockWriteGuard, OwnedRwLock, rwlock, write_owned, try_write_owned, blocking_write_owned, write);
+
+impl<T: Drop + 'static> OwnedRwLockWriteGuard<T> {
+    pub fn downgrade(mut self) -> OwnedRwLockReadGuard<T> {
+        // Keep one permit through the transition. Drop returns only the
+        // excess so a waiting writer cannot run between these guards.
+        self.held -= 1;
+        OwnedRwLockReadGuard::new(self.owner.clone(), 1)
     }
 }

@@ -1,0 +1,275 @@
+use super::ffi;
+use core::{mem, Option, Wait};
+use core::Option::{Some, None};
+use rokio_base::io::{AsyncRead, AsyncWrite};
+use rokio_base::net::unix::pipe::{OwnedFd, Sender};
+pub use rokio_base::net::unix::pipe::Receiver as ChildStdout;
+pub use rokio_base::net::unix::pipe::Receiver as ChildStderr;
+
+#[derive(Drop)]
+pub struct ChildStdin { pipe: Option<Sender> }
+
+impl ChildStdin {
+    pub(super) fn new(tx: Sender) -> ChildStdin { ChildStdin { pipe: Some(tx) } }
+}
+
+impl AsyncWrite for ChildStdin {
+    fn poll_write<const N: usize>(&mut self, cx: &mut Context<'_>, data: &[u8; N], at: usize, len: usize)
+        -> Poll<Result<usize, isize>> {
+        match &mut self.pipe {
+            Some(tx) => tx.poll_write(cx, data, at, len),
+            None => Poll::Ready(Err(-32)),
+        }
+    }
+
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        self.pipe = None;
+        Poll::Ready(Ok(()))
+    }
+}
+
+#[derive(Copy, Drop)]
+pub struct ExitStatus { raw: i32 }
+
+impl ExitStatus {
+    pub fn success(&self) -> bool { self.raw == 0 }
+    pub fn code(&self) -> Option<i32> {
+        if self.raw & 127 == 0 { Some((self.raw >> 8) & 255) } else { None }
+    }
+    pub fn signal(&self) -> Option<i32> {
+        if self.raw & 127 == 0 { None } else { Some(self.raw & 127) }
+    }
+    pub fn core_dumped(&self) -> bool { self.raw & 128 != 0 }
+    pub fn into_raw(self) -> i32 { self.raw }
+}
+
+#[derive(Drop)]
+struct Process {
+    pid: i32,
+    fd: Option<OwnedFd>,
+    status: Option<ExitStatus>,
+}
+
+impl Process {
+    fn try_wait(&mut self) -> Result<Option<ExitStatus>, isize> {
+        if let Some(s) = &self.status { return Ok(Some(*s)); }
+        let mut status = 0i32;
+        loop {
+            // WNOHANG. Only this owner waits on the positive child PID.
+            let n = unsafe { ffi::waitpid(self.pid, &raw mut status, 1) };
+            if n == 0 { return Ok(None); }
+            if n < 0 {
+                let e = ffi::errno();
+                if e == -4 { continue; }
+                return Err(e);
+            }
+            let result = ExitStatus { raw: status };
+            self.status = Some(result);
+            self.fd = None;
+            return Ok(Some(result));
+        }
+    }
+
+    fn poll_exit(&mut self, cx: &mut Context<'_>) -> Poll<Result<ExitStatus, isize>> {
+        match self.try_wait() {
+            Ok(Some(s)) => return Poll::Ready(Ok(s)),
+            Err(e) => return Poll::Ready(Err(e)),
+            Ok(None) => {},
+        }
+        if let Some(fd) = &self.fd {
+            // A pidfd is level-readable from exit until reaping.
+            *cx.0 = Wait::Io(fd.as_raw_fd(), 1);
+        } else {
+            // A child can start even when a pidfd cannot be allocated.
+            // Keep the child waitable without blocking a runtime thread.
+            let mut ts = [0u64; 2];
+            let rc = unsafe { os::clock_gettime(1, &raw mut ts[0] as *mut u8) };
+            if rc < 0 { return Poll::Ready(Err(rc)); }
+            if ts[0] > 18440000000 || ts[1] >= 1000000000 { return Poll::Ready(Err(-75)); }
+            *cx.0 = Wait::Until(ts[0] * 1000000000 + ts[1] + 2000000);
+        }
+        Poll::Pending
+    }
+}
+
+impl Future for Process {
+    type Output = Result<ExitStatus, isize>;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> { self.poll_exit(cx) }
+    fn finish(pin self) {}
+}
+
+pub struct Child {
+    pub stdin: Option<ChildStdin>,
+    pub stdout: Option<ChildStdout>,
+    pub stderr: Option<ChildStderr>,
+    process: Option<Process>,
+    kill: bool,
+}
+
+impl Child {
+    pub(super) fn new(pid: i32, kill: bool, stdin: Option<ChildStdin>,
+        stdout: Option<ChildStdout>, stderr: Option<ChildStderr>) -> Self {
+        // Only one owner of the newly returned descriptor.
+        let n = unsafe { ffi::pidfd_open(pid, 0) };
+        let fd = if n < 0 { None } else { Some(unsafe { OwnedFd::from_raw_fd(n as u32) }) };
+        Child { stdin, stdout, stderr, kill, process: Some(Process { pid, fd, status: None }) }
+    }
+
+    pub fn id(&self) -> Option<u32> {
+        match &self.process {
+            Some(p) => match &p.status { None => Some(p.pid as u32), _ => None },
+            None => None,
+        }
+    }
+
+    pub fn try_wait(&mut self) -> Result<Option<ExitStatus>, isize> {
+        match &mut self.process { Some(p) => p.try_wait(), None => Err(-10) }
+    }
+
+    pub fn start_kill(&mut self) -> Result<(), isize> {
+        if let Some(p) = &self.process {
+            if let Some(_) = &p.status { return Ok(()); }
+            if let Some(fd) = &p.fd {
+                // The descriptor identifies this child even across PID reuse.
+                let rc = unsafe { ffi::pidfd_send_signal(fd.as_raw_fd() as i32, 9, 0 as *const u8, 0) };
+                if rc == 0 { return Ok(()); }
+                return Err(ffi::errno());
+            }
+            return Err(-95);
+        }
+        Err(-10)
+    }
+
+    pub async fn kill(&mut self) -> Result<(), isize> {
+        if let Err(e) = self.start_kill() { return Err(e); }
+        match self.wait().await { Ok(_) => Ok(()), Err(e) => Err(e) }
+    }
+
+    pub fn wait(&mut self) -> ChildWait<'_> { ChildWait { child: self } }
+    pub fn wait_with_output(self) -> WaitWithOutput { WaitWithOutput::new(Ok(self)) }
+
+    fn poll_wait(&mut self, cx: &mut Context<'_>) -> Poll<Result<ExitStatus, isize>> {
+        self.stdin = None;
+        match &mut self.process { Some(p) => p.poll_exit(cx), None => Poll::Ready(Err(-10)) }
+    }
+}
+
+impl Drop for Child {
+    fn drop(&mut self) {
+        self.stdin = None;
+        self.stdout = None;
+        self.stderr = None;
+        if self.kill { let _ = self.start_kill(); }
+        if let Ok(None) = self.try_wait() {
+            // Detach a best-effort reaper on the live driver. It holds no
+            // pipes or user references. It cannot recursively spawn on drop.
+            if let Some(p) = mem::replace(&mut self.process, None) {
+                let _ = rokio_base::spawn(p);
+            }
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct ChildWait<'a> { child: &'a mut Child }
+
+impl<'a> Future for ChildWait<'a> {
+    type Output = Result<ExitStatus, isize>;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> { self.child.poll_wait(cx) }
+    fn finish(pin self) {}
+}
+
+#[derive(Drop)]
+pub struct Status { child: Result<Child, isize> }
+
+impl Status {
+    pub(super) fn new(mut child: Result<Child, isize>) -> Status {
+        if let Ok(c) = &mut child { c.stdin = None; c.stdout = None; c.stderr = None; }
+        Status { child }
+    }
+}
+
+impl Future for Status {
+    type Output = Result<ExitStatus, isize>;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match &mut self.child { Ok(c) => c.poll_wait(cx), Err(e) => Poll::Ready(Err(*e)) }
+    }
+    fn finish(pin self) {}
+}
+
+#[derive(Drop)]
+pub struct Output {
+    pub status: ExitStatus,
+    pub stdout: [u8; 16384],
+    pub stdout_len: usize,
+    pub stderr: [u8; 16384],
+    pub stderr_len: usize,
+}
+
+#[derive(Drop)]
+pub struct WaitWithOutput {
+    child: Result<Child, isize>,
+    out: [u8; 16384],
+    err: [u8; 16384],
+    a: usize,
+    b: usize,
+    overflow: bool,
+}
+
+impl WaitWithOutput {
+    pub(super) fn new(child: Result<Child, isize>) -> Self {
+        WaitWithOutput { child, out: [0u8; 16384], err: [0u8; 16384], a: 0, b: 0, overflow: false }
+    }
+}
+
+// Read each pipe at most once per turn. After the limit, drain to EOF
+// before reporting overflow so a full pipe cannot strand the child.
+fn drain(stream: &mut Option<ChildStdout>, buf: &mut [u8; 16384], used: &mut usize,
+    overflow: &mut bool, wait: &mut Wait) -> Result<(), isize> {
+    let mut discard = [0u8; 4096];
+    let reader = match stream { Some(r) => r, None => return Ok(()) };
+    let result = if *used < 16384 {
+        reader.poll_read_range(&mut Context(wait), buf, *used, 16384 - *used)
+    } else {
+        reader.poll_read(&mut Context(wait), &mut discard)
+    };
+    match result {
+        Poll::Ready(Ok(0)) => *stream = None,
+        Poll::Ready(Ok(n)) => {
+            if *used == 16384 { *overflow = true; } else { *used += n; }
+            *wait = Wait::Runnable;
+        },
+        Poll::Ready(Err(e)) => return Err(e),
+        Poll::Pending => {},
+    }
+    Ok(())
+}
+
+impl Future for WaitWithOutput {
+    type Output = Result<Output, isize>;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let child = match &mut self.child { Ok(c) => c, Err(e) => return Poll::Ready(Err(*e)) };
+        let mut wait = Wait::Dormant;
+        let mut stdout = Wait::Dormant;
+        let mut stderr = Wait::Dormant;
+        let status = child.poll_wait(&mut Context(&mut wait));
+        if let Err(e) = drain(&mut child.stdout, &mut self.out, &mut self.a, &mut self.overflow, &mut stdout) {
+            return Poll::Ready(Err(e));
+        }
+        if let Err(e) = drain(&mut child.stderr, &mut self.err, &mut self.b, &mut self.overflow, &mut stderr) {
+            return Poll::Ready(Err(e));
+        }
+        *cx.0 = rokio_base::future::merge(&wait, &rokio_base::future::merge(&stdout, &stderr));
+        let code = match status {
+            Poll::Ready(Ok(v)) => v,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Pending => return Poll::Pending,
+        };
+        if let Some(_) = &child.stdout { return Poll::Pending; }
+        if let Some(_) = &child.stderr { return Poll::Pending; }
+        if self.overflow { return Poll::Ready(Err(-75)); }
+        Poll::Ready(Ok(Output { status: code, stdout: self.out, stdout_len: self.a,
+            stderr: self.err, stderr_len: self.b }))
+    }
+    fn finish(pin self) {}
+}

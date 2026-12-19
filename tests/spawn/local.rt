@@ -1,0 +1,153 @@
+use rokio::task::{self, LocalSet, JoinSet, JoinHandle, spawn_local, yield_now};
+use rokio::time::{sleep, timeout};
+use rokio::{block_on, Runtime};
+
+async fn number(v: u32) -> u32 {
+    yield_now().await;
+    v
+}
+
+async fn ready() -> u32 { 10 }
+
+async fn nested() -> u32 {
+    let id = match task::id() { Ok(id) => id.as_u64(), _ => return 1 };
+    let job = spawn_local(number(42));
+    if job.id().as_u64() == id { return 2; }
+    match job.await { Ok(n) => n, _ => 3 }
+}
+
+async fn group() -> u8 {
+    let mut set = JoinSet::<u32>::new();
+    if let Err(_) = set.spawn_local(nested()) { return 101; }
+    match set.join_next().await {
+        core::Option::Some(Ok(42)) => {}, _ => return 102,
+    }
+    let inner = match LocalSet::new() { Ok(s) => s, _ => return 103 };
+    if let Err(_) = set.spawn_local_on(number(17), &inner) { return 104; }
+    match inner.run_until(set.join_next()).await {
+        core::Option::Some(Ok(17)) => {}, _ => return 105,
+    }
+    match spawn_local(number(8)).await { Ok(8) => 0, _ => 106 }
+}
+
+async fn later() -> u32 { sleep(10).await; 7 }
+
+async fn cancel(abort: task::AbortHandle) {
+    sleep(2).await;
+    abort.abort();
+}
+
+async fn checks() -> u8 {
+    let code = lifecycle().await; if code != 0 { return code; }
+    let local = match LocalSet::new() { Ok(l) => l, _ => return 107 };
+    let ordinary = rokio::spawn(number(1));
+    let child = local.spawn_local(later());
+    if let Ok(_) = timeout(1, local.run_until(sleep(10000))).await { return 108; }
+    sleep(15).await;
+    if child.is_finished() || !ordinary.is_finished() { return 109; }
+    match local.run_until(child).await { Ok(7) => {}, _ => return 110 }
+    let sleeper = local.spawn_local(sleep(10000));
+    let remote = rokio::spawn(cancel(sleeper.abort_handle()));
+    match timeout(500, local.run_until(sleeper)).await {
+        Ok(Err(e)) => if !e.is_cancelled() { return 111; }, _ => return 112,
+    }
+    let code = local.run_until(group()).await;
+    if code != 0 { return code; }
+    match spawn_local(ready()).await { Err(e) => if e.raw_os_error() != -6 { return 113; }, _ => return 114 }
+    let detached = local.spawn_local(nested());
+    local.await;
+    match detached.await { Ok(42) => 0, _ => 115 }
+}
+
+fn orphan() -> Result<JoinHandle<u32>, isize> {
+    let set = match LocalSet::new() { Ok(s) => s, Err(e) => return Err(e) };
+    Ok(set.spawn_local(number(1)))
+}
+
+pub fn run() -> u8 {
+    match capacity(15) { Ok(0) => {}, _ => return 137 }
+    match capacity(16) { Err(-28) => {}, _ => return 138 }
+    let local = match LocalSet::new() { Ok(s) => s, _ => return 116 };
+    let handle = local.spawn_local(nested());
+    let rt = Runtime::new();
+    if local.id().as_u64() == rt.handle().id().as_u64() { return 117; }
+    match local.block_on(rt, ready()) { Ok(10) => {}, _ => return 118 }
+    if handle.is_finished() { return 119; }
+    match block_on(local.run_until(handle)) { Ok(Ok(42)) => {}, _ => return 120 }
+    let h = match orphan() { Ok(h) => h, _ => return 121 };
+    if !h.is_finished() { return 122; }
+    h.abort();
+    match block_on(h) { Ok(Err(e)) => if !e.is_cancelled() { return 123; }, _ => return 124 }
+    match block_on(timeout(2000, checks())) { Ok(Ok(n)) => n, _ => 125 }
+}
+
+// Like Tokio's spawn_wakes_localset, let a second branch enqueue a job
+// after the set has parked on a long timer.
+async fn inject(local: &LocalSet) -> u8 {
+    sleep(2).await;
+    match local.spawn_local(number(29)).await { Ok(29) => 0, _ => 126 }
+}
+
+static DROPS: core::UnsafeCell<usize> = core::UnsafeCell::new(0);
+struct Token {}
+impl Drop for Token {
+    // Only the single driver thread accesses this test counter.
+    fn drop(&mut self) { unsafe { *DROPS.get() += 1; } }
+}
+
+async fn hold() {
+    let token = Token {};
+    yield_now().await;
+    sleep(10000).await;
+}
+
+async fn burst() {
+    let token = Token {};
+    yield_now().await;
+}
+
+async fn lifecycle() -> u8 {
+    let local = match LocalSet::new() { Ok(s) => s, _ => return 127 };
+    let race = rokio::future::select(local.run_until(sleep(10000)), inject(&local), true);
+    match timeout(500, race).await {
+        Ok(rokio::future::Either::Second(0)) => {}, _ => return 128,
+    }
+    let mut i = 0usize;
+    while i < 128 {
+        let detached = local.spawn_local(burst());
+        i += 1;
+    }
+    local.await;
+    if unsafe { *DROPS.get() } != 128 { return 129; }
+    let child = {
+        let local = match LocalSet::new() { Ok(s) => s, _ => return 130 };
+        let handle = local.spawn_local(hold());
+        local.run_until(yield_now()).await;
+        if handle.is_finished() || unsafe { *DROPS.get() } != 128 { return 131; }
+        handle
+    };
+    if unsafe { *DROPS.get() } != 129 { return 132; }
+    match child.await { Err(e) => if !e.is_cancelled() { return 133; }, _ => return 134 }
+    0
+}
+
+// The set's own wake descriptor occupies one of 16 combined slots.
+// An idle listener contributes exactly one distinct descriptor.
+async fn listeners(local: &LocalSet, n: usize) -> u8 {
+    let mut i = 0usize;
+    while i < n {
+        let listener = match rokio::net::TcpListener::bind_loopback(0) {
+            Ok(l) => l, _ => return 135,
+        };
+        let handle = local.spawn_local(super::accept(listener));
+        if handle.is_finished() { return 136; }
+        i += 1;
+    }
+    sleep(1).await;
+    0
+}
+
+fn capacity(n: usize) -> Result<u8, isize> {
+    let local = match LocalSet::new() { Ok(s) => s, Err(e) => return Err(e) };
+    block_on(local.run_until(listeners(&local, n)))
+}

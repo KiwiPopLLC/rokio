@@ -1,0 +1,118 @@
+//! Virtual-time checks adapted from Tokio's time_pause and time_interval.
+use rokio::time::{Instant, Duration, pause, resume, advance, sleep, interval, timeout, MissedTickBehavior};
+use rokio::runtime::Builder;
+use rokio::io::{duplex, AsyncReadExt, AsyncWriteExt};
+use rokio::task::yield_now;
+
+fn native(value: u32) -> u32 {
+    // Only this worker has access to the wait word.
+    let mut word = 0u32;
+    unsafe { core::worker::timed_wait(&raw mut word, 0, 5000000); }
+    value
+}
+
+async fn paused() -> u8 {
+    match pause() { Err(-22) => {}, _ => return 30 }
+    let start = Instant::now();
+    yield_now().await;
+    if !start.elapsed().is_zero() { return 31; }
+    let timer = sleep(300);
+    if let Err(_) = advance(Duration::from_micros(51592)).await { return 32; }
+    if start.elapsed().as_nanos() != 51592000 || timer.is_elapsed() { return 33; }
+    if let Err(_) = advance(Duration::from_nanos(1)).await { return 34; }
+    if start.elapsed().as_nanos() != 51592001 { return 35; }
+    match advance(Duration::from_nanos(18446744073709551615)).await {
+        Err(-75) => {}, _ => return 36,
+    }
+    if start.elapsed().as_nanos() != 51592001 { return 37; }
+    timer.await;
+    if start.elapsed().as_micros() != 300000 { return 38; }
+    let slow = rokio::spawn(sleep(9000));
+    yield_now().await;
+    if let Err(_) = advance(100).await { return 39; }
+    if slow.is_finished() || start.elapsed().as_millis() != 400 { return 40; }
+    if let Err(_) = slow.await { return 41; }
+    if start.elapsed().as_millis() != 9300 { return 42; }
+    let mut ticks = interval(10);
+    ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let base = ticks.tick().await;
+    if let Err(_) = advance(35).await { return 43; }
+    if ticks.tick().await.duration_since(base).as_millis() != 10 { return 44; }
+    if ticks.tick().await.duration_since(base).as_millis() != 40 { return 45; }
+    if base.elapsed().as_millis() != 40 { return 46; }
+
+    let before = Instant::now();
+    let task = unsafe { rokio::task::spawn_blocking(native, 42u32) };
+    match timeout(1, task).await { Ok(Ok(42)) => {}, _ => return 47 }
+    if !before.elapsed().is_zero() { return 48; }
+    let (mut rd, mut wr) = match duplex(1) { Ok(v) => v, _ => return 49 };
+    let mut buf = [0u8; 1];
+    if let Ok(_) = timeout(60000, rd.read(&mut buf)).await { return 50; }
+    if before.elapsed().as_millis() != 60000 { return 51; }
+    if let Err(_) = wr.write_all(b"z", 1).await { return 52; }
+    match timeout(1000, rd.read(&mut buf)).await { Ok(Ok(1)) => {}, _ => return 53 }
+    if buf[0] != b'z' || before.elapsed().as_millis() != 60000 { return 54; }
+    let n = ready_io().await; if n != 0 { return n; }
+    if let Err(_) = resume() { return 55; }
+    match resume() { Err(-22) => {}, _ => return 56 }
+    match advance(1).await { Err(-22) => {}, _ => return 57 }
+    sleep(2).await;
+    if before.elapsed().as_millis() < 60002 { return 58; }
+    if let Err(_) = pause() { return 59; }
+    let frozen = Instant::now();
+    sleep(Duration::from_secs(86400)).await;
+    if frozen.elapsed().as_secs() != 86400 { return 60; }
+    0
+}
+
+async fn normal() -> u8 {
+    match resume() { Err(-22) => {}, _ => return 61 }
+    if let Err(_) = pause() { return 62; }
+    let start = Instant::now();
+    if let Err(_) = advance(10).await { return 63; }
+    if start.elapsed().as_millis() != 10 { return 64; }
+    0
+}
+
+pub fn run() -> u8 {
+    match pause() { Err(-6) => {}, _ => return 65 }
+    match resume() { Err(-6) => {}, _ => return 66 }
+    let mut builder = Builder::new_current_thread();
+    let rt = match builder.start_paused(true).build() { Ok(rt) => rt, _ => return 67 };
+    let wall = Instant::now();
+    match rt.block_on(paused()) { Ok(0) => {}, Ok(n) => return n, _ => return 68 }
+    if wall.elapsed().as_secs() >= 5 { return 69; }
+    let rt = match builder.build() { Ok(rt) => rt, _ => return 70 };
+    let mut invalid = interval(0);
+    match rt.block_on(invalid.tick()) { Err(-22) => {}, _ => return 71 }
+    let rt = match builder.start_paused(false).build() { Ok(rt) => rt, _ => return 72 };
+    match rt.block_on(normal()) { Ok(n) => n, _ => 73 }
+}
+
+async fn transmit(mut sender: rokio::net::UnixDatagram) -> bool {
+    yield_now().await;
+    if let Err(_) = sender.send(b"x", 1).await { return false; }
+    sleep(100).await;
+    true
+}
+
+async fn ready_io() -> u8 {
+    let start = Instant::now();
+    let (sender, mut receiver) = match rokio::net::UnixDatagram::pair() { Ok(v) => v, _ => return 74 };
+    let child = rokio::spawn(transmit(sender));
+    let mut buf = [0u8; 1];
+    match timeout(50, receiver.recv(&mut buf)).await { Ok(Ok(1)) => {}, _ => return 75 }
+    if buf[0] != b'x' || !start.elapsed().is_zero() { return 76; }
+    match child.await { Ok(true) => {}, _ => return 77 }
+    if start.elapsed().as_millis() != 100 { return 78; }
+
+    let timer = rokio::spawn(sleep(1));
+    let mut n = 0u32;
+    while n < 4 {
+        if let Err(_) = advance(Duration::from_micros(250)).await { return 79; }
+        n += 1;
+        if timer.is_finished() != (n == 4) { return 80; }
+    }
+    if start.elapsed().as_millis() != 101 { return 81; }
+    0
+}

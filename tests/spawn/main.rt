@@ -1,3 +1,7 @@
+mod scoped;
+mod shutdown;
+mod local;
+mod blocking;
 use rokio::task::{self, yield_now, JoinHandle};
 use rokio::time::{sleep, timeout};
 
@@ -132,6 +136,11 @@ async fn exercise() -> u8 {
 }
 
 fn main() -> u8 {
+    let scoped = scoped::run(); if scoped != 0 { return scoped; }
+    let local = local::run(); if local != 0 { return local; }
+    let workers = blocking::run(); if workers != 0 { return workers; }
+    let stop = shutdown::run(); if stop != 0 { return stop; }
+    match rokio::block_on(ids()) { Ok(0) => {}, Ok(n) => return n, _ => return 67 }
     match rokio::block_on(numerics()) { Ok(0) => {}, Ok(n) => return n, _ => return 55 }
     let outside = task::spawn(number(1));
     match rokio::block_on(outside) {
@@ -148,4 +157,48 @@ fn main() -> u8 {
     if let Err(_) = rokio::Runtime::new().spawn(launch()).run() { return 46; }
     if drops() != 111 { return 47; }
     0
+}
+
+static LAST_ID: core::UnsafeCell<u64> = core::UnsafeCell::new(0);
+struct Stamp {}
+impl Drop for Stamp {
+    fn drop(&mut self) {
+        if let Ok(id) = task::id() { unsafe { *LAST_ID.get() = id.as_u64(); } }
+    }
+}
+
+async fn stamped(delay: u32) -> Stamp {
+    let mark = Stamp {};
+    sleep(delay).await;
+    mark
+}
+
+async fn check_parent() -> u64 {
+    let before = match task::id() { Ok(i) => i.as_u64(), _ => return 0 };
+    let child = task::spawn(stamped(0));
+    let other = child.id().as_u64();
+    while !child.is_finished() { yield_now().await; }
+    { let unread = child; }
+    if other == before || unsafe { *LAST_ID.get() } != other { return 0; }
+    if let core::Option::Some(i) = task::try_id() {
+        if i.as_u64() == before { return before; }
+    }
+    0
+}
+
+async fn ids() -> u8 {
+    if let core::Option::Some(_) = task::try_id() { return 60; }
+    let parent = task::spawn(check_parent());
+    let expected = parent.id().as_u64();
+    match parent.await { Ok(i) => if i != expected { return 61; }, _ => return 62 }
+    let pending = task::spawn(stamped(10000));
+    yield_now().await;
+    let id = pending.id().as_u64();
+    pending.abort();
+    match pending.await {
+        Err(e) => if !e.is_cancelled() || e.id().as_u64() != id { return 63; },
+        _ => return 64,
+    }
+    if unsafe { *LAST_ID.get() } != id { return 65; }
+    match task::id() { Err(-6) => 0, _ => 66 }
 }

@@ -1,0 +1,84 @@
+//! Opt-in execution on a native worker with its own epoll driver.
+use super::{BlockingJoinHandle, JoinError, Id};
+use crate::net::unix::pipe::OwnedFd;
+use crate::sync::Signal;
+use crate::future::{select, Either};
+
+#[derive(Drop)]
+struct Cancel { fd: OwnedFd }
+impl Future for Cancel {
+    type Output = ();
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<()> {
+        let mut n = 0u64;
+        loop {
+            // The owned nonblocking eventfd reads one native word.
+            let rc = unsafe { os::read(self.fd.as_raw_fd(), &raw mut n as *mut u8, 8) };
+            if rc == -4 { continue; }
+            if rc != -11 { return Poll::Ready(()); }
+            *cx.0 = core::Wait::Io(self.fd.as_raw_fd(), 1);
+            return Poll::Pending;
+        }
+    }
+    fn finish(pin self) {}
+}
+
+#[derive(Drop)]
+struct Run<F> { cancel: Cancel, future: F }
+
+fn drive<F: Future + Drop>(job: Run<F>) -> Result<F::Output, isize> {
+    match crate::block_on(select(job.cancel, job.future, true)) {
+        Ok(Either::First(())) => Err(-125),
+        Ok(Either::Second(v)) => Ok(v),
+        Err(e) => Err(e),
+    }
+}
+
+pub struct ParallelJoinHandle<F: Future + Drop> where F::Output: Drop {
+    cancel: Signal,
+    worker: BlockingJoinHandle<Run<F>, Result<F::Output, isize>>,
+}
+
+/// Safety: the entire unpolled future, its output and their destructors must
+/// tolerate transfer between threads. Use owned data and atomics only. Do
+/// not transfer local handles, registrations or non-thread-safe references.
+/// No poll or destructor may block on progress by the submitting driver.
+pub unsafe fn spawn_parallel<F: Future + Drop + 'static>(future: F)
+    -> Result<ParallelJoinHandle<F>, isize> where F::Output: Drop + 'static {
+    let cancel = match Signal::new() { Ok(s) => s, Err(e) => return Err(e) };
+    // The duplicated fd has its own lifetime, even if the caller cancels
+    // before the worker starts. Only the worker reads the event.
+    let fd = unsafe { os::fcntl_dupfd_cloexec(cancel.descriptor(), 1030, 0) };
+    if fd < 0 { return Err(fd); }
+    let reader = Cancel { fd: unsafe { OwnedFd::from_raw_fd(fd as u32) } };
+    let job = Run { cancel: reader, future };
+    // Only this owned job crosses the boundary under the caller's contract.
+    let worker = unsafe { super::spawn_blocking(drive::<F>, job) };
+    if let Err(e) = worker.started() { return Err(e); }
+    Ok(ParallelJoinHandle { cancel, worker })
+}
+
+impl<F: Future + Drop> ParallelJoinHandle<F> where F::Output: Drop {
+    pub fn id(&self) -> Id { self.worker.id() }
+    pub fn is_finished(&self) -> bool { self.worker.is_finished() }
+    pub fn abort(&self) {
+        self.worker.abort();
+        let _ = self.cancel.set(true);
+    }
+}
+
+impl<F: Future + Drop> Drop for ParallelJoinHandle<F> where F::Output: Drop {
+    fn drop(&mut self) { if !self.is_finished() { self.abort(); } }
+}
+
+impl<F: Future + Drop> Future for ParallelJoinHandle<F> where F::Output: Drop {
+    type Output = Result<F::Output, JoinError>;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match self.worker.result(cx) {
+            Poll::Ready(Ok(Err(code))) => Poll::Ready(Err(JoinError { id: self.id(), code })),
+            Poll::Ready(Ok(Ok(v))) => Poll::Ready(Ok(v)),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+    fn finish(pin self) {}
+}
