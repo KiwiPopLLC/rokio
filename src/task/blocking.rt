@@ -140,6 +140,26 @@ impl<A: Drop, T: Drop> BlockingJoinHandle<A, T> {
             unsafe { worker::compare_exchange(&raw mut (*self.job).state, QUEUED, ABORTED); }
         }
     }
+    pub(crate) fn started(&self) -> Result<(), isize> {
+        if mem::addr(self.job) == 0 { Err(self.error.code) } else { Ok(()) }
+    }
+
+    /// Inspect completion without taking ownership. The borrow prevents
+    /// polling the owning future or dropping the mapping while in use.
+    pub(crate) fn poll_ref(&self, cx: &mut Context<'_>) -> Poll<Result<&T, JoinError>> {
+        if mem::addr(self.job) == 0 { return Poll::Ready(Err(self.error)); }
+        // DONE publishes immutable output. The worker no longer accesses
+        // that slot, and the handle's share keeps it allocated.
+        unsafe {
+            if !self.is_finished() {
+                (*self.job).signal.wait(cx);
+                return Poll::Pending;
+            }
+            match &(*self.job).output {
+                Ok(v) => Poll::Ready(Ok(v)), Err(_) => Poll::Ready(Err(self.error)),
+            }
+        }
+    }
     fn result(&self, cx: &mut Context<'_>) -> Poll<Result<T, JoinError>> {
         if mem::addr(self.job) == 0 { return Poll::Ready(Err(self.error)); }
         // The handle owns this reference through polling. Only this

@@ -28,6 +28,7 @@ async fn files() -> u8 {
     let mut options = File::options();
     let mut a = match options.append(true).open(p).await { Ok(f) => f, _ => return 21 };
     if let Err(_) = a.write_all(b"z", 1).await { return 22; }
+    if let Err(_) = a.flush().await { return 110; }
     if let Err(_) = fs::rename(p, q).await { return 23; }
     let mut data = [0u8; 5];
     match fs::read(q, &mut data).await { Ok(5) => {}, _ => return 24 }
@@ -55,6 +56,8 @@ async fn run() -> u8 {
     // Never open, modify or clean up a fixture directory we did not create.
     if let Err(_) = fs::create_dir(dir).await { return 1; }
     let code = files().await;
+    let transfer_rc = transfers().await;
+    fs::remove_file(b".rokio-fs-test/transfer").await;
     if code != 0 {
         fs::remove_file(b".rokio-fs-test/file").await;
         fs::remove_file(b".rokio-fs-test/renamed").await;
@@ -67,6 +70,7 @@ async fn run() -> u8 {
     fs::remove_dir(b".rokio-fs-test/a/b").await;
     fs::remove_dir(b".rokio-fs-test/a").await;
     if let Err(_) = fs::remove_dir(dir).await { return 37; }
+    if transfer_rc != 0 { return transfer_rc; }
     if link_rc != 0 { return link_rc; }
     code
 }
@@ -179,4 +183,52 @@ async fn entries() -> u8 {
     match child.path(&mut full) { Ok(18) => {}, _ => return 107 }
     if full[16] != b'/' || full[17] != b'b' { return 108; }
     0
+}
+
+async fn transfers() -> u8 {
+    let path = b".rokio-fs-test/transfer";
+    let mut f = match File::create_new(path).await { Ok(f) => f, _ => return 111 };
+    if let Err(_) = f.set_max_buf_size(1) { return 112; }
+    match f.set_max_buf_size(0) { Err(-22) => {}, _ => return 113 }
+    match f.set_max_buf_size(8193) { Err(-22) => {}, _ => return 114 }
+    if f.max_buf_size() != 1 { return 115; }
+    match f.write(b"abc", 3).await { Ok(1) => {}, _ => return 116 }
+    if let Err(_) = f.write_all(b"bcdef", 5).await { return 117; }
+    if let Err(_) = f.rewind().await { return 118; }
+    let mut out = [0u8; 6];
+    match f.read(&mut out).await { Ok(1) => {}, _ => return 119 }
+    if out[0] != 97 { return 120; }
+    if let Err(_) = f.set_max_buf_size(6) { return 121; }
+    let mut count = 0usize;
+    while count < 100 {
+        if let Err(_) = f.rewind().await { return 122; }
+        // Cancel immediately after submission, then recover only two bytes.
+        if let Ok(_) = rokio::time::timeout(0, f.read(&mut out)).await { return 123; }
+        let mut pair = [0u8; 2];
+        match f.read(&mut pair).await { Ok(2) => {}, _ => return 124 }
+        if pair[0] != 97 || pair[1] != 98 { return 125; }
+        if let Err(_) = f.write_all(b"XY", 2).await { return 126; }
+        if let Err(_) = f.flush().await { return 127; }
+        match fs::read(path, &mut out).await { Ok(6) => {}, _ => return 128 }
+        let mut i = 0usize;
+        while i < 6 { if out[i] != b"abXYef"[i] { return 129; } i += 1; }
+        count += 1;
+    }
+    if let Err(_) = f.rewind().await { return 130; }
+    if let Ok(_) = rokio::time::timeout(0, f.read(&mut out)).await { return 131; }
+    match f.stream_position().await { Ok(0) => {}, _ => return 132 }
+    let mut ro = match File::open(path).await { Ok(f) => f, _ => return 133 };
+    match ro.write(b"x", 1).await { Ok(1) => {}, _ => return 134 }
+    match ro.flush().await { Err(-9) => {}, _ => return 135 }
+    if let Err(_) = ro.flush().await { return 136; }
+    match ro.write(b"x", 1).await { Ok(1) => {}, _ => return 145 }
+    match ro.read(&mut out).await { Ok(6) => {}, _ => return 137 }
+    match ro.flush().await { Err(-9) => {}, _ => return 146 }
+    if let Err(_) = ro.flush().await { return 147; }
+    if let Ok(_) = rokio::time::timeout(0, f.read(&mut out)).await { return 138; }
+    if let Err(_) = f.set_len(3).await { return 139; }
+    if let Err(_) = f.set_len(3).await { return 140; }
+    match f.read(&mut out).await { Ok(3) => {}, _ => return 141 }
+    if out[2] != 88 { return 142; }
+    match f.try_clone().await { Ok(g) => if g.max_buf_size() == 6 { 0 } else { 143 }, _ => 144 }
 }

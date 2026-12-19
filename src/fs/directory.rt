@@ -46,7 +46,7 @@ pub async fn read_dir<const N: usize>(name: &[u8; N]) -> Result<ReadDir, isize> 
     // O_DIRECTORY | O_CLOEXEC. path validated the full terminated prefix.
     let fd = unsafe { os::openat(CWD, &raw const prefix[0], 65536 | 524288, 0, N + 1) };
     if fd < 0 { return Err(fd); }
-    let file = File { fd: fd as u32, ready: false };
+    let file = File::from_fd(fd as u32);
     let directory = match Shared::owned(Directory { file, prefix, len: N }) {
         Ok(d) => d, Err(e) => return Err(e),
     };
@@ -60,7 +60,7 @@ impl ReadDir {
             if self.pos == self.end {
                 yield_now().await;
                 // Linux writes at most the supplied buffer length.
-                let n = unsafe { os::getdents64(self.directory.file.fd, &raw mut self.buffer[0], 4096) };
+                let n = unsafe { os::getdents64(self.directory.file.descriptor.fd, &raw mut self.buffer[0], 4096) };
                 if n == -4 { continue; }
                 if n < 0 { return Err(n); }
                 if n > 4096 { return Err(-5); }
@@ -115,7 +115,7 @@ impl DirEntry {
         yield_now().await;
         let mut stat = [0u8; 144];
         // AT_SYMLINK_NOFOLLOW. name includes a NUL, stat holds the Linux x86-64 layout.
-        let rc = unsafe { os::newfstatat(self.directory.file.fd, &raw const self.name[0],
+        let rc = unsafe { os::newfstatat(self.directory.file.descriptor.fd, &raw const self.name[0],
             &raw mut stat[0], 256, self.len + 1) };
         decode(&stat, rc)
     }

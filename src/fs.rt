@@ -1,5 +1,4 @@
-//! Linux x86-64 regular files. Opening paths, path metadata and sync
-//! operations use native workers. Byte I/O still runs on the driver.
+//! Linux x86-64 regular files with bounded native worker transfers.
 use crate::io::{AsyncRead, AsyncWrite, AsyncReadExt, AsyncWriteExt, SeekFrom};
 use crate::task::yield_now;
 
@@ -158,7 +157,7 @@ fn open_path(op: PathOp) -> Result<File, isize> {
     // The path includes a final zero and the returned descriptor is uniquely owned.
     let fd = unsafe { os::openat(CWD, &raw const op.name[0], op.flags, op.mode, op.len) };
     if fd < 0 { return Err(fd); }
-    let file = File { fd: fd as u32, ready: false };
+    let file = File::from_fd(fd as u32);
     let info = match file.stat() { Ok(v) => v, Err(e) => return Err(e) };
     if info.is_dir() { return Err(-21); }
     if !info.is_file() { return Err(-22); }
@@ -168,20 +167,33 @@ fn open_path(op: PathOp) -> Result<File, isize> {
 fn sync_file(request: (File, bool)) -> Result<(), isize> {
     let (file, data_only) = request;
     // The worker owns this duplicate even when the caller cancels.
-    if data_only { done(unsafe { os::fdatasync(file.fd) }) }
-    else { done(unsafe { os::fsync(file.fd) }) }
+    if data_only { done(unsafe { os::fdatasync(file.descriptor.fd) }) }
+    else { done(unsafe { os::fsync(file.descriptor.fd) }) }
 }
 
-pub struct File { fd: u32, ready: bool }
+mod transfer;
 
-impl Drop for File {
+#[derive(Drop)]
+pub struct File {
+    descriptor: Descriptor,
+    transfer: transfer::State,
+    limit: usize,
+    last_write_error: isize,
+}
+
+struct Descriptor { fd: u32 }
+impl Drop for Descriptor {
     fn drop(&mut self) {
-        // Each File owns one descriptor. Never retry close after EINTR.
+        // Exactly one owner. Never retry close after EINTR.
         unsafe { os::close(self.fd); }
     }
 }
 
 impl File {
+    fn from_fd(fd: u32) -> Self {
+        File { descriptor: Descriptor { fd }, transfer: transfer::State::new(), limit: 8192, last_write_error: 0 }
+    }
+
     pub fn options() -> OpenOptions { OpenOptions::new() }
 
     pub async fn open<const N: usize>(name: &[u8; N]) -> Result<File, isize> {
@@ -202,25 +214,31 @@ impl File {
     fn stat(&self) -> Result<Metadata, isize> {
         let mut data = [0u8; 144];
         // The kernel writes one x86-64 stat into this complete buffer.
-        let rc = unsafe { os::fstat(self.fd, &raw mut data[0]) };
+        let rc = unsafe { os::fstat(self.descriptor.fd, &raw mut data[0]) };
         decode(&data, rc)
     }
 
-    pub async fn metadata(&self) -> Result<Metadata, isize> { yield_now().await; self.stat() }
+    pub async fn metadata(&self) -> Result<Metadata, isize> {
+        if let Err(e) = self.transfer.wait().await { return Err(e); }
+        self.stat()
+    }
 
     pub async fn try_clone(&self) -> Result<File, isize> {
-        yield_now().await;
+        if let Err(e) = self.transfer.wait().await { return Err(e); }
         // F_DUPFD_CLOEXEC creates a new owner sharing the open file offset.
-        let fd = unsafe { os::fcntl_dupfd_cloexec(self.fd, 1030, 0) };
+        let fd = unsafe { os::fcntl_dupfd_cloexec(self.descriptor.fd, 1030, 0) };
         if fd < 0 { return Err(fd); }
-        Ok(File { fd: fd as u32, ready: false })
+        let mut file = File::from_fd(fd as u32);
+        file.limit = self.limit;
+        Ok(file)
     }
 
     pub async fn set_len(&self, len: u64) -> Result<(), isize> {
         if len > 9223372036854775807 { return Err(-22); }
-        yield_now().await;
+        let remaining = match self.transfer.wait().await { Ok(n) => n, Err(e) => return Err(e) };
+        if let Err(e) = self.transfer.rewind_unread(self.descriptor.fd, remaining) { return Err(e); }
         // This borrow holds the descriptor open and len fits off_t.
-        done(unsafe { os::ftruncate(self.fd, len as usize) })
+        done(unsafe { os::ftruncate(self.descriptor.fd, len as usize) })
     }
 
     async fn sync(&self, data_only: bool) -> Result<(), isize> {
@@ -232,51 +250,14 @@ impl File {
 
     pub async fn sync_all(&self) -> Result<(), isize> { self.sync(false).await }
     pub async fn sync_data(&self) -> Result<(), isize> { self.sync(true).await }
-
-    fn turn(&mut self, cx: &mut Context<'_>) -> bool {
-        if self.ready { self.ready = false; return true; }
-        self.ready = true;
-        cx.wake_by_ref();
-        false
-    }
-}
-
-impl AsyncRead for File {
-    fn poll_read<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; N])
-        -> Poll<Result<usize, isize>> {
-        self.poll_read_range(cx, buf, 0, N)
-    }
-
-    fn poll_read_range<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; N],
-        offset: usize, len: usize) -> Poll<Result<usize, isize>> {
-        if offset > N || len > N - offset { return Poll::Ready(Err(-22)); }
-        if len == 0 { return Poll::Ready(Ok(0)); }
-        if !self.turn(cx) { return Poll::Pending; }
-        // The nonempty range fits in the exclusively borrowed output.
-        let rc = unsafe { os::read(self.fd, &raw mut buf[offset], len) };
-        if rc == -4 { cx.wake_by_ref(); return Poll::Pending; }
-        if rc < 0 { Poll::Ready(Err(rc)) } else { Poll::Ready(Ok(rc as usize)) }
-    }
-}
-
-impl AsyncWrite for File {
-    fn poll_write<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &[u8; N],
-        offset: usize, len: usize) -> Poll<Result<usize, isize>> {
-        if offset > N || len > N - offset { return Poll::Ready(Err(-22)); }
-        if len == 0 { return Poll::Ready(Ok(0)); }
-        if !self.turn(cx) { return Poll::Pending; }
-        // The write borrows a checked nonempty prefix only during this call.
-        let rc = unsafe { os::write(self.fd, &raw const buf[offset], len) };
-        if rc == -4 { cx.wake_by_ref(); return Poll::Pending; }
-        if rc < 0 { Poll::Ready(Err(rc)) } else { Poll::Ready(Ok(rc as usize)) }
-    }
 }
 
 pub async fn write<const N: usize, const M: usize>(name: &[u8; N], bytes: &[u8; M], len: usize)
     -> Result<(), isize> {
     if len > M { return Err(-22); }
     let mut file = match File::create(name).await { Ok(f) => f, Err(e) => return Err(e) };
-    file.write_all(bytes, len).await
+    if let Err(e) = file.write_all(bytes, len).await { return Err(e); }
+    file.flush().await
 }
 
 pub async fn read<const N: usize, const M: usize>(name: &[u8; N], out: &mut [u8; M])
@@ -313,7 +294,7 @@ impl File {
     pub async fn set_permissions(&self, permissions: Permissions) -> Result<(), isize> {
         yield_now().await;
         // This descriptor remains open until the borrow ends.
-        done(unsafe { os::fchmod(self.fd, permissions.mode) })
+        done(unsafe { os::fchmod(self.descriptor.fd, permissions.mode) })
     }
 }
 
@@ -405,9 +386,13 @@ impl crate::io::AsyncSeek for File {
             SeekFrom::Current(n) => (n as usize, 1u32),
             SeekFrom::End(n) => (n as usize, 2u32),
         };
-        if !self.turn(cx) { return Poll::Pending; }
+        match self.prepare_cursor(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {},
+        }
         // The kernel interprets the offset bits as signed off_t.
-        let rc = unsafe { os::lseek(self.fd, offset, whence) };
+        let rc = unsafe { os::lseek(self.descriptor.fd, offset, whence) };
         Poll::Ready(if rc < 0 { Err(rc) } else { Ok(rc as u64) })
     }
 }

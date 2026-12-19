@@ -466,8 +466,11 @@ lengths fail before opening the file.
 `read`, `write`, `append`, `create`, `create_new`, `truncate` and `mode`
 before calling `open`. `File::create_new` requests exclusive creation with
 read and write access. Cloned handles share a file position and close
-independently. Writes go directly to the kernel. Use `sync_data` or
-`sync_all` for durability. A buffered writer drains before seeking.
+independently. As in Tokio, a successful write can mean that a worker
+has accepted the bytes. Await `flush()` before using a separate handle
+or dropping the file to observe delayed errors. `fs::write` flushes for
+you. Use `sync_data` or `sync_all` for durability. A buffered writer
+drains before seeking.
 A buffered reader accounts for unread bytes on relative seeks and clears
 its buffer on success. The low-level `AsyncSeek` trait combines starting
 and completing a seek in `poll_seek`.
@@ -478,13 +481,24 @@ The module also provides `metadata`, `symlink_metadata`, `try_exists`,
 `io::copy`, preserves the nine ordinary permission bits and rejects a
 destination referring to the same inode with `-22`.
 
-Use trusted local paths. File opens, path-based metadata queries and
-`File::sync_data` / `sync_all` run on native workers. Sync operations
-duplicate the descriptor so cancellation cannot close it under the worker.
-Other operations including byte reads, writes and directory enumeration
-still issue synchronous syscalls on the driver and can delay timers. A
-canceled open can still create or truncate a file. Recursive removal is
-unsupported.
+Each file allows one outstanding read or write. `max_buf_size()` defaults
+to 8192 bytes. `set_max_buf_size(n)` accepts 1 through 8192 and returns
+`-22` otherwise. `try_clone` inherits the limit. Each transfer uses a
+native worker, an owned buffer and a duplicate descriptor. Small limits
+increase thread and descriptor overhead. The kernel offset is shared, so
+coordinate concurrent use of clones.
+
+Canceling a read retains its data for a retry on that handle. A smaller
+retry can leave unread bytes. Seeking, writing and truncating account
+for them before changing the file. A canceled write can still finish.
+A read after a failed write preserves the error for the next write or
+flush. Dropping the handle detaches pending work and loses its result.
+
+Use trusted local paths. Opening files, path-based metadata queries, byte
+reads and writes, and `File::sync_data` / `sync_all` run on native workers.
+Seeking, truncating, directory enumeration and some metadata operations
+still call the kernel on the driver and can delay timers. A canceled open
+can still create or truncate a file. Recursive removal is unsupported.
 The [filesystem test](tests/fs/main.rt) requires a writable current directory
 and creates its own temporary `.rokio-fs-test` directory. It fails if the
 directory already exists.
