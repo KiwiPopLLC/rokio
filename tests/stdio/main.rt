@@ -1,0 +1,67 @@
+use rokio::io::{self, AsyncBufReadExt, BufReader, AsyncReadExt, AsyncWriteExt, Stdin, Stdout, Stderr};
+
+async fn run(mut input: Stdin, mut out: Stdout, mut err: Stderr, mode: u8) -> u8 {
+    let mut empty = [0u8; 0];
+    match input.read(&mut empty).await { Ok(0) => {}, _ => return 1 }
+    if let Err(_) = out.write_all(b"", 0).await { return 2; }
+    if let Err(_) = err.shutdown().await { return 3; }
+    if mode == 0 { return 0; }
+    if mode == b'l' {
+        let reader: BufReader<Stdin, 3> = BufReader::new(input);
+        let mut lines = reader.lines::<64>();
+        loop {
+            let line = match lines.next_line().await {
+                Ok(core::Option::Some(line)) => line,
+                Ok(core::Option::None) => break,
+                Err(-84) => return 20,
+                _ => return 21,
+            };
+            if let Err(_) = out.write_all(&line.bytes, line.len).await { return 22; }
+            if let Err(_) = out.write_all(b"\n", 1).await { return 23; }
+        }
+        return match out.flush().await { Ok(()) => 0, _ => 24 };
+    }
+    if mode == b'w' {
+        if let Err(_) = out.write_all(b"once\n", 5).await { return 25; }
+        if let Ok(_) = rokio::time::timeout(10, out.flush()).await { return 26; }
+        if let Err(_) = err.write_all(b"ready\n", 6).await { return 27; }
+        if let Err(_) = err.flush().await { return 28; }
+        return match out.flush().await { Ok(()) => 0, _ => 29 };
+    }
+    if mode == b'f' || mode == b'p' {
+        if let Err(_) = out.write_all(b"test\n", 5).await { return 4; }
+        if let Err(_) = out.shutdown().await { return 5; }
+        return match out.flush().await {
+            Err(-28) => if mode == b'f' { 0 } else { 6 },
+            Err(-32) => if mode == b'p' { 0 } else { 7 },
+            _ => 8,
+        };
+    }
+    if mode == b't' {
+        let mut buf = [0u8; 32];
+        if let Ok(_) = rokio::time::timeout(10, input.read(&mut buf)).await { return 9; }
+        if let Err(_) = err.write_all(b"ready\n", 6).await { return 10; }
+        if let Err(_) = err.flush().await { return 11; }
+        let mut one = [0u8; 1];
+        if let Err(_) = input.read_exact(&mut one).await { return 12; }
+        if let Err(_) = out.write_all(&one, 1).await { return 13; }
+    }
+    if let Err(_) = out.shutdown().await { return 14; }
+    if let Err(_) = io::copy(&mut input, &mut out).await { return 15; }
+    if let Err(_) = err.write_all(b"done\n", 5).await { return 16; }
+    if let Err(_) = err.flush().await { return 17; }
+    0
+}
+
+fn main() -> u8 {
+    if io::stdin().as_raw_fd() != 0 || io::stdout().as_raw_fd() != 1 || io::stderr().as_raw_fd() != 2 {
+        return 18;
+    }
+    let args = core::process::arguments();
+    let mut i = 0usize;
+    while i < args.len() && args.byte(i) != 0 { i += 1; }
+    let mode = args.byte(i + 1);
+    match rokio::block_on(run(io::stdin(), io::stdout(), io::stderr(), mode)) {
+        Ok(n) => n, _ => 19,
+    }
+}

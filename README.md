@@ -481,6 +481,36 @@ on the write half. `io::copy` uses an 8 KiB buffer, yields between chunks,
 and flushes at EOF. Canceling a copy can lose buffered bytes. `io::empty`,
 `repeat` and `sink` supply in-memory sources and a discard writer.
 
+### Standard streams
+
+```rattle
+async fn echo() -> Result<u64, isize> {
+    let mut input = rokio::io::stdin();
+    let mut output = rokio::io::stdout();
+    rokio::io::copy(&mut input, &mut output).await
+}
+```
+
+`Stdin` implements `AsyncRead`. `Stdout` and `Stderr` implement
+`AsyncWrite`. Constructors can run outside the runtime. Each
+`as_raw_fd()` returns a borrowed process descriptor (0, 1 or 2).
+Dropping the handle leaves that descriptor open. The runtime duplicates
+it for each worker transfer of up to 8192 bytes. These are raw Linux
+byte streams without Rust's process-wide line buffering. Use one
+handle per stream when ordering matters.
+
+A canceled stdin read can still occupy a blocking worker until the next
+input or EOF. Retry with the same handle to recover the buffered bytes.
+Dropping it may discard those bytes. Default runtime shutdown can wait
+for the blocked worker indefinitely. A bounded shutdown can return
+while that read remains active. Size the blocking pool for any concurrent
+input and output, particularly when waiting for an interactive reply.
+
+Outputs accept bytes before the worker finishes. Await `flush()` to
+observe deferred failures such as a closed pipe (`-32`). Like Tokio,
+`shutdown()` on these two streams succeeds without flushing or closing
+them. Retrying a canceled flush waits for the original write.
+
 ### Sockets
 
 `TcpStream` and `UdpSocket` expose `peer_addr`, `readable`, `writable`
@@ -785,6 +815,7 @@ Set `manifest` to the desired filename and repeat the commands above.
 | [crates-join](crates-join) | Inline joins, error propagation, polling order and owned result cleanup |
 | [crates-select](crates-select) | Simultaneous socket waits, deadlines and reuse of canceled acceptors |
 | [crates-fs](crates-fs) | Regular file I/O, open flags, cloning, buffered seeks, metadata, directory creation, links and copy |
+| [crates-stdio](crates-stdio) | Standard descriptors and empty I/O. Pass `c` to copy stdin, `l` for UTF-8 lines up to 64 bytes, or `t` to test delayed input. See [pipe fixtures](tests/stdio/main.rt) |
 | [crates-io](crates-io) | Partial reads and writes, EOF, flush, shutdown, adapters and copy |
 | [crates-net](crates-net) | Generic I/O, TCP acceptance and refusal |
 | [crates-sockets](crates-sockets) | TCP, UDP and Unix-domain sockets, readiness, socket options and half-close |

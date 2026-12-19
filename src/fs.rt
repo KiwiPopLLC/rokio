@@ -181,9 +181,10 @@ pub struct File {
     last_write_error: isize,
 }
 
-struct Descriptor { fd: u32 }
+struct Descriptor { fd: u32, owned: bool }
 impl Drop for Descriptor {
     fn drop(&mut self) {
+        if !self.owned { return; }
         // Exactly one owner. Never retry close after EINTR.
         unsafe { os::close(self.fd); }
     }
@@ -191,7 +192,17 @@ impl Drop for Descriptor {
 
 impl File {
     fn from_fd(fd: u32) -> Self {
-        File { descriptor: Descriptor { fd }, transfer: transfer::State::new(), limit: 8192, last_write_error: 0 }
+        Self::with_descriptor(Descriptor { fd, owned: true })
+    }
+
+    // Standard streams borrow the process descriptor. Each worker gets
+    // its own close-on-exec duplicate, just like a regular file transfer.
+    pub(crate) fn standard(fd: u32) -> Self {
+        Self::with_descriptor(Descriptor { fd, owned: false })
+    }
+
+    fn with_descriptor(descriptor: Descriptor) -> Self {
+        File { descriptor, transfer: transfer::State::new(), limit: 8192, last_write_error: 0 }
     }
 
     pub fn options() -> OpenOptions { OpenOptions::new() }

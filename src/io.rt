@@ -1,6 +1,8 @@
 //! Async byte I/O on borrowed arrays. The driver supports one wait per task.
 //! A pending poll must either register its wait or request another turn.
 
+mod stdio;
+pub use stdio::{stdin, stdout, stderr, Stdin, Stdout, Stderr};
 mod copy_buf;
 pub use copy_buf::{copy_buf, CopyBuf};
 mod buffered;
