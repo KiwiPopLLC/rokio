@@ -287,6 +287,10 @@ retain fixed order for existing callers. `future::select(a, b, biased)`
 returns `future::Either` and picks its order at construction. A combined
 wait supports up to 16 distinct descriptors and the earliest live
 deadline. Exceeding that limit returns `-28` from the runtime.
+Custom protocol drivers can use `future::merge(&left, &right)` with two
+independently polled `core::Wait` values. This Rattle helper combines
+read and write interests on the same socket. Failure takes precedence
+over an immediate wake, which takes precedence over sleeping.
 
 ### Synchronization
 

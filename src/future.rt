@@ -42,7 +42,9 @@ fn add(set: &mut Interests, wait: &Wait) -> bool {
     true
 }
 
-pub(crate) fn merge(a: &Wait, b: &Wait) -> Wait {
+/// Combine two independently polled branches. Coalesce duplicate descriptors,
+/// retain the earliest deadline and propagate runnable or failed waits.
+pub fn merge(a: &Wait, b: &Wait) -> Wait {
     if let Wait::Failed(e) = a { return Wait::Failed(*e); }
     if let Wait::Failed(e) = b { return Wait::Failed(*e); }
     if let Wait::Runnable = a { return Wait::Runnable; }

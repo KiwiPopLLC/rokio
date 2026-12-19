@@ -70,6 +70,7 @@ impl Future for Invalid {
 }
 
 fn main() -> u8 {
+    let rc = combined_wait(); if rc != 0 { return rc; }
     match rokio::block_on(disabled()) { Err(-22) => {}, _ => return 96 }
     match rokio::block_on(Invalid {}) { Err(-22) => {}, _ => return 97 }
     match rokio::block_on(rokio::future::join(Invalid {}, later(5))) {
@@ -194,4 +195,23 @@ async fn patterns() -> u8 {
     };
     if value != 12 || polls != 1 { return 38; }
     0
+}
+
+// A protocol driver may need reads and writes on the same socket
+// alongside an independent request queue and timeout.
+fn combined_wait() -> u8 {
+    use core::Wait;
+    use rokio::future::merge;
+    let socket = merge(&Wait::IoUntil(7, 1, 50), &Wait::IoUntil(7, 4, 80));
+    match &socket {
+        Wait::IoUntil(fd, flags, end) => if *fd != 7 || *flags != 5 || *end != 50 { return 101; },
+        _ => return 102,
+    }
+    let queue = merge(&Wait::Io(8, 1), &socket);
+    match merge(&queue, &Wait::Until(40)) {
+        Wait::Many(v) => if v.len != 2 || v.deadline != 40 { return 103; },
+        _ => return 104,
+    }
+    match merge(&queue, &Wait::Runnable) { Wait::Runnable => {}, _ => return 105 }
+    match merge(&Wait::Runnable, &Wait::Failed(-9)) { Wait::Failed(-9) => 0, _ => 106 }
 }
