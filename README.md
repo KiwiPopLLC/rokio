@@ -812,3 +812,21 @@ next poll or `try_recv` consumes any pending wake. Batch reads wait only
 for the first item. At EOF a single receive returns
 `Err(RecvError::Disconnected)` and a batch returns `Ok(0)`. Both paths
 wait for outstanding permits and queued messages after receiver close.
+
+### Whole-stream reads
+
+`AsyncReadExt::read_to_end(&mut bytes, &mut len)` appends until EOF and
+returns the number added. Progress survives cancellation and I/O errors.
+`read_to_string` takes the same arguments and commits the new length only
+on success. It checks UTF-8, including a multibyte character split across
+reads. `fs::read_to_string(path, &mut bytes)` starts at zero. Only the
+reported prefix is valid. Unused buffer space can change even on failure.
+
+These operations retry interrupted reads, reject invalid lengths with
+`-22` and report invalid text as `-84`. When the buffer fills, a one-byte
+probe distinguishes EOF from overflow (`-105`, consuming that extra byte).
+Use `take` to stop at a known size without probing the underlying stream.
+The [I/O tests](tests/io/main.rt) follow Tokio's
+[byte](https://github.com/tokio-rs/tokio/blob/acee732/tokio/tests/io_read_to_end.rs)
+and [text](https://github.com/tokio-rs/tokio/blob/acee732/tokio/tests/io_read_to_string.rs)
+cases with fixed storage and signed Linux errors.

@@ -262,15 +262,14 @@ pub async fn read<const N: usize, const M: usize>(name: &[u8; N], out: &mut [u8;
     -> Result<usize, isize> {
     let mut file = match File::open(name).await { Ok(f) => f, Err(e) => return Err(e) };
     let mut used = 0usize;
-    let mut chunk = [0u8; 4096];
-    loop {
-        let n = match file.read(&mut chunk).await { Ok(n) => n, Err(e) => return Err(e) };
-        if n == 0 { return Ok(used); }
-        if n > M - used { return Err(-105); }
-        let mut i = 0usize;
-        while i < n { out[used + i] = chunk[i]; i += 1; }
-        used += n;
-    }
+    file.read_to_end(out, &mut used).await
+}
+
+pub async fn read_to_string<const N: usize, const M: usize>(name: &[u8; N], out: &mut [u8; M])
+    -> Result<usize, isize> {
+    let mut file = match File::open(name).await { Ok(f) => f, Err(e) => return Err(e) };
+    let mut used = 0usize;
+    file.read_to_string(out, &mut used).await
 }
 
 #[derive(Copy, Drop)]

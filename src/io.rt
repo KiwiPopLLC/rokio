@@ -8,7 +8,7 @@ mod lines;
 pub use lines::{Lines, Split, Segment, NextSegment};
 pub use buffered::{BufStream, BufReader, BufWriter, AsyncBufRead, AsyncBufReadExt, FillBuf, ReadUntil};
 mod ext;
-pub use ext::{ReadExact, Write, Flush, Shutdown, copy};
+pub use ext::{ReadToEnd, ReadExact, Write, Flush, Shutdown, copy};
 mod util;
 pub use util::{empty, sink, repeat, Empty, Sink, Repeat, Take, Chain};
 
@@ -134,6 +134,25 @@ pub trait AsyncReadExt: AsyncRead {
 
     fn read<'a, const N: usize>(&'a mut self, buf: &'a mut [u8; N]) -> Read<'a, Self, N> {
         Read { reader: self, buf }
+    }
+
+    fn read_to_end<'a, const N: usize>(&'a mut self, buf: &'a mut [u8; N], len: &'a mut usize)
+        -> ReadToEnd<'a, Self, N> {
+        let start = *len;
+        ReadToEnd { reader: self, buf, len, start }
+    }
+
+    async fn read_to_string<const N: usize>(&mut self, buf: &mut [u8; N], len: &mut usize)
+        -> Result<usize, isize> {
+        if *len > N { return Err(-22); }
+        if !lines::valid(buf, 0, *len) { return Err(-84); }
+        let mut end = *len;
+        let n = match self.read_to_end(buf, &mut end).await {
+            Ok(n) => n, Err(e) => return Err(e),
+        };
+        if !lines::valid(buf, *len, end) { return Err(-84); }
+        *len = end;
+        Ok(n)
     }
 
     /// Fill the whole array. A canceled or failed read can leave a partial prefix.

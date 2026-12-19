@@ -46,6 +46,7 @@ impl AsyncWrite for Writer {
 }
 
 async fn exercise() -> u8 {
+    let whole = whole_stream().await; if whole != 0 { return whole; }
     match rokio::time::timeout(1000, adapters::run()).await { Ok(0) => {}, Ok(n) => return n, _ => return 200 }
     let rc = lines::run().await;
     if rc != 0 { return rc; }
@@ -174,5 +175,47 @@ async fn delimiters() -> u8 {
     if n != 1 { return 199; }
     match slow.read_until(3, &mut out, &mut n).await { Ok(3) => {}, _ => return 200 }
     if n != 4 || out[0] != 0 || out[1] != 1 || out[2] != 2 || out[3] != 3 { return 201; }
+    0
+}
+
+#[derive(Drop)]
+struct Interrupted { state: u8 }
+impl AsyncRead for Interrupted {
+    fn poll_read<const N: usize>(&mut self, _cx: &mut Context<'_>, buf: &mut [u8; N])
+        -> Poll<Result<usize, isize>> {
+        if N == 0 { return Poll::Ready(Ok(0)); }
+        if self.state == 0 { self.state = 1; return Poll::Ready(Err(-4)); }
+        if self.state == 1 { self.state = 2; buf[0] = 97; return Poll::Ready(Ok(1)); }
+        Poll::Ready(Err(-5))
+    }
+}
+
+async fn whole_stream() -> u8 {
+    let mut out = [0u8; 9];
+    out[0] = 65;
+    let mut n = 1usize;
+    let mut rd = ShortReader { next: 0, pause: false };
+    if let Ok(_) = rokio::time::timeout(0, rd.read_to_end(&mut out, &mut n)).await { return 221; }
+    if n != 2 || out[1] != 0 { return 222; }
+    match rd.read_to_end(&mut out, &mut n).await { Ok(7) => {}, _ => return 223 }
+    if n != 9 || out[0] != 65 || out[8] != 7 { return 224; }
+    match rd.read_to_end(&mut out, &mut n).await { Ok(0) => {}, _ => return 225 }
+    let mut extra = repeat(5).take(2);
+    match extra.read_to_end(&mut out, &mut n).await { Err(-105) => {}, _ => return 226 }
+    if extra.limit() != 1 { return 227; }
+    n = 1;
+    let mut valid = repeat(195).take(1).chain(repeat(169).take(1));
+    match valid.read_to_string(&mut out, &mut n).await { Ok(2) => {}, _ => return 228 }
+    if n != 3 || out[1] != 195 || out[2] != 169 { return 229; }
+    let mut invalid = repeat(169).take(1);
+    match invalid.read_to_string(&mut out, &mut n).await { Err(-84) => {}, _ => return 230 }
+    let mut text = Interrupted { state: 0 };
+    match text.read_to_string(&mut out, &mut n).await { Err(-5) => {}, _ => return 231 }
+    if n != 3 || out[0] != 65 || out[2] != 169 { return 232; }
+    let mut raw = Interrupted { state: 0 };
+    match raw.read_to_end(&mut out, &mut n).await { Err(-5) => {}, _ => return 233 }
+    if n != 4 || out[3] != 97 { return 234; }
+    n = 10;
+    match rd.read_to_end(&mut out, &mut n).await { Err(-22) => {}, _ => return 235 }
     0
 }

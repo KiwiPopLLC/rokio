@@ -31,11 +31,14 @@ async fn files() -> u8 {
     if let Err(_) = fs::rename(p, q).await { return 23; }
     let mut data = [0u8; 5];
     match fs::read(q, &mut data).await { Ok(5) => {}, _ => return 24 }
+    match fs::read_to_string(q, &mut data).await { Ok(5) => {}, _ => return 102 }
     let mut i = 0usize;
     while i < 5 { if data[i] != b"abcdz"[i] { return 25; } i += 1; }
     match fs::read(q, &mut bytes).await { Err(-105) => {}, _ => return 26 }
     match fs::write(q, b"x", 2).await { Err(-22) => {}, _ => return 27 }
     match f.metadata().await { Ok(m) => if m.len() != 5 { return 28; }, _ => return 29 }
+    if let Err(_) = fs::write(q, b"\xff", 1).await { return 103; }
+    match fs::read_to_string(q, &mut data).await { Err(-84) => {}, _ => return 104 }
     if let Err(_) = fs::write(q, b"hi", 2).await { return 30; }
     match fs::read(q, &mut bytes).await { Ok(2) => {}, _ => return 31 }
     if bytes[0] != 104 || bytes[1] != 105 { return 32; }

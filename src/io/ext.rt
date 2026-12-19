@@ -101,3 +101,42 @@ pub async fn copy<R: AsyncRead, W: AsyncWrite>(reader: &mut R, writer: &mut W) -
     if let Err(e) = writer.flush().await { return Err(e); }
     Ok(total)
 }
+
+/// The caller owns the progress counter, including across cancellation.
+pub struct ReadToEnd<'a, R, const N: usize> {
+    pub(crate) reader: &'a mut R,
+    pub(crate) buf: &'a mut [u8; N],
+    pub(crate) len: &'a mut usize,
+    pub(crate) start: usize,
+}
+
+impl<'a, R, const N: usize> Drop for ReadToEnd<'a, R, N> {
+    fn drop(&mut self) {}
+}
+
+impl<'a, R: AsyncRead, const N: usize> Future for ReadToEnd<'a, R, N> {
+    type Output = Result<usize, isize>;
+
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let pos = *self.len;
+        if pos > N { return Poll::Ready(Err(-22)); }
+        // A full buffer still needs an EOF probe. Never issue a zero-size read.
+        let mut probe = [0u8; 1];
+        let step = if pos == N { self.reader.poll_read(cx, &mut probe) }
+            else { self.reader.poll_read_range(cx, &mut *self.buf, pos, N - pos) };
+        match step {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(-4)) => {},
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(0)) => return Poll::Ready(Ok(pos - self.start)),
+            Poll::Ready(Ok(n)) => {
+                if pos == N { return Poll::Ready(Err(-105)); }
+                if n > N - pos { return Poll::Ready(Err(-22)); }
+                *self.len += n;
+            }
+        }
+        cx.wake_by_ref();
+        Poll::Pending
+    }
+    fn finish(pin self) {}
+}
