@@ -1,0 +1,34 @@
+use rokio::sync::{Mutex, RwLock, Semaphore, AcquireError, OwnedMutex, OwnedRwLock, OwnedSemaphore};
+
+async fn nested(s: &Semaphore) -> u8 {
+    match s.blocking_acquire() { Err(AcquireError::Io(-35)) => 0, _ => 199 }
+}
+
+pub fn run() -> u8 {
+    let s = match Semaphore::new(2) { Ok(v) => v, _ => return 200 };
+    match rokio::block_on(nested(&s)) { Ok(0) => {}, _ => return 201 }
+    {
+        let p = match s.blocking_acquire_many(2) { Ok(v) => v, _ => return 202 };
+        if p.num_permits() != 2 { return 203; }
+        match s.blocking_acquire() { Err(AcquireError::Io(-35)) => {}, _ => return 204 }
+    }
+    if s.available_permits() != 2 { return 205; }
+    s.close();
+    match s.blocking_acquire() { Err(AcquireError::Closed) => {}, _ => return 206 }
+    let shared = match OwnedSemaphore::new(3) { Ok(v) => v, _ => return 207 };
+    let first = match shared.clone().blocking_acquire_owned() { Ok(v) => v, _ => return 208 };
+    let pair = match shared.clone().blocking_acquire_many_owned(2) { Ok(v) => v, _ => return 209 };
+    if shared.available_permits() != 0 { return 210; }
+    let m = match Mutex::new(1u32) { Ok(v) => v, _ => return 211 };
+    match m.blocking_lock() { Ok(mut v) => *v += 1, _ => return 212 }
+    if m.into_inner() != 2 { return 213; }
+    let rw = match RwLock::new(2u32) { Ok(v) => v, _ => return 214 };
+    match rw.blocking_write() { Ok(mut v) => *v += 1, _ => return 215 }
+    match rw.blocking_read() { Ok(v) => if *v != 3 { return 216; }, _ => return 217 }
+    let om = match OwnedMutex::new(4u32) { Ok(v) => v, _ => return 218 };
+    match om.blocking_lock_owned() { Ok(v) => if *v != 4 { return 219; }, _ => return 220 }
+    let ow = match OwnedRwLock::new(4u32) { Ok(v) => v, _ => return 221 };
+    match ow.clone().blocking_write_owned() { Ok(mut v) => *v += 1, _ => return 222 }
+    match ow.blocking_read_owned() { Ok(v) => if *v != 5 { return 223; }, _ => return 224 }
+    0
+}

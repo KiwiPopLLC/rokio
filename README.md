@@ -290,6 +290,20 @@ deadline. Exceeding that limit returns `-28` from the runtime.
 
 ### Synchronization
 
+Outside a runtime, use `blocking_lock`, `blocking_read`, `blocking_write`,
+`blocking_acquire`, `blocking_acquire_many` or their `_owned` variants
+for immediately available guards. The channel equivalents include bounded
+mpsc `blocking_send`, bounded and unbounded mpsc `blocking_recv_many`,
+and mpsc, broadcast and oneshot `blocking_recv`. Oneshot returns an outer
+`Result` for runtime errors and an inner one for channel closure. A receive
+consumes the oneshot receiver even on failure.
+
+These calls cannot wait for another task on the same driver. A pending
+operation or a nested runtime call returns `-35` (EDEADLK). A failed
+bounded send returns the original payload. Use async methods when a peer
+must run first. See [guards](tests/sync/blocking.rt) and
+[channels](tests/channels/main.rt).
+
 `Notify::new()` creates a single-permit event. Use `notified().await` to
 wait, `notify_one()` for FIFO, `notify_last()` for LIFO, and
 `notify_waiters()` for all existing futures. Repeated unclaimed permits
@@ -397,8 +411,8 @@ receiver close. Use `closed().await` to wait for receiver shutdown
 bounded receiver's cancellation and EOF rules. Closing the receiver or
 dropping the last sender leaves buffered messages readable. Batch reads
 append to a caller array using a mutable length. All handles run on the
-same driver. Tokio's cross-thread sends and blocking receives are
-unsupported. See the [channel tests](tests/channels/unbounded.rt).
+same driver. Use `blocking_recv` or `blocking_recv_many` outside a runtime
+when data or EOF is already available. Cross-thread sends are unsupported. See the [channel tests](tests/channels/unbounded.rt).
 
 ### Channels for spawned tasks
 
@@ -920,6 +934,12 @@ receiver closure. Both handle types expose `strong_count` and `weak_count`.
 Receivers expose `sender_strong_count` and `sender_weak_count`.
 
 ### Shared initialization
+
+Use `sync::SetOnce::<T>::new()` when one task supplies the value and
+other tasks call `wait().await`. Canceling a wait leaves other waiters
+registered. The first successful `set(value)` wakes them all. A later
+attempt returns `SetOnceError(value)`. Both cell types support independent
+snapshots via `clone()` for Copy payloads. See [publication tests](tests/sync/set_once.rt).
 
 Use `sync::OnceCell::<T>::new()` and `cell.get_or_init(load).await`
 where `load` is a zero-argument async function returning T. Only one

@@ -165,6 +165,16 @@ impl<'a, T, const N: usize> Sender<'a, T, N> {
     pub fn capacity(&self) -> usize { self.channel.spaces.available_permits() }
     pub fn max_capacity(&self) -> usize { N }
 
+    pub fn blocking_send(&self, value: T) -> Result<(), SendError<T>> where T: Drop {
+        // Keep the payload available to return on every failure.
+        match self.channel.spaces.blocking_acquire() {
+            Ok(p) => { self.channel.push(value, p); Ok(()) }
+            Err(AcquireError::Closed) => Err(SendError::Closed(value)),
+            Err(AcquireError::Capacity) => Err(SendError::Capacity(value)),
+            Err(AcquireError::Io(code)) => Err(SendError::Io(value, code)),
+        }
+    }
+
     pub fn try_send(&self, value: T) -> Result<(), TrySendError<T>> where T: Drop {
         match self.channel.spaces.try_acquire() {
             Ok(p) => { self.channel.push(value, p); Ok(()) }
@@ -216,6 +226,12 @@ impl<'a, T, const N: usize> Receiver<'a, T, N> {
                 self.channel.items.wait(cx);
                 Poll::Pending
             }
+        }
+    }
+
+    pub fn blocking_recv(&mut self) -> Result<T, RecvError> {
+        match crate::sync::blocking(self.recv()) {
+            Ok(result) => result, Err(e) => Err(RecvError::Io(e)),
         }
     }
 
@@ -425,6 +441,13 @@ impl<'a, T: Drop, const N: usize> Sender<'a, T, N> {
 }
 
 impl<'a, T: Copy + Drop, const N: usize> Receiver<'a, T, N> {
+    pub fn blocking_recv_many<const M: usize>(&mut self, out: &mut [T; M], used: &mut usize,
+        limit: usize) -> Result<usize, RecvError> {
+        match crate::sync::blocking(self.recv_many(out, used, limit)) {
+            Ok(result) => result, Err(e) => Err(RecvError::Io(e)),
+        }
+    }
+
     /// Wait only for the first item. After receiving it the rest of this
     /// batch is synchronous, so cancellation never loses an item.
     pub fn recv_many<'r, const M: usize>(&'r mut self, out: &'r mut [T; M], used: &'r mut usize,

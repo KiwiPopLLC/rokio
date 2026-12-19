@@ -22,7 +22,15 @@ pub struct OnceCell<T> {
     signal: UnsafeCell<Option<Signal>>,
 }
 
+impl<T: core::Copy + Drop> OnceCell<T> {
+    pub fn clone(&self) -> Self {
+        match self.get() { Some(v) => Self::from(*v), None => Self::new() }
+    }
+}
+
 impl<T: Drop> OnceCell<T> {
+    pub fn default() -> Self { Self::new() }
+    pub fn from(value: T) -> Self { Self::const_new_with(value) }
     pub fn new() -> Self { Self::const_new() }
     pub const fn const_new() -> Self {
         OnceCell { value: UnsafeCell::new(None), busy: UnsafeCell::new(false), signal: UnsafeCell::new(None) }
@@ -59,7 +67,7 @@ impl<T: Drop> OnceCell<T> {
                 let value = init().await;
                 guard.publish(value);
             } else {
-                WaitForInit { cell: self }.await;
+                WaitForInit { cell: self, publication: false }.await;
             }
         }
     }
@@ -75,7 +83,7 @@ impl<T: Drop> OnceCell<T> {
                     Err(e) => return Err(e),
                 }
             } else {
-                WaitForInit { cell: self }.await;
+                WaitForInit { cell: self, publication: false }.await;
             }
         }
     }
@@ -110,7 +118,7 @@ impl<'a, T> Drop for Guard<'a, T> {
 }
 
 #[derive(Drop)]
-struct WaitForInit<'a, T> { cell: &'a OnceCell<T> }
+struct WaitForInit<'a, T> { cell: &'a OnceCell<T>, publication: bool }
 
 impl<'a, T: Drop> Future for WaitForInit<'a, T> {
     type Output = ();
@@ -118,7 +126,9 @@ impl<'a, T: Drop> Future for WaitForInit<'a, T> {
         // The signal is allocated on contention only. No reference to
         // its slot survives polling. A new claim can clear an old wake.
         unsafe {
-            if !*self.cell.busy.get() { return Poll::Ready(()); }
+            if self.publication {
+                if self.cell.initialized() { return Poll::Ready(()); }
+            } else if !*self.cell.busy.get() { return Poll::Ready(()); }
             let slot = &mut *self.cell.signal.get();
             if let None = slot {
                 if let Ok(signal) = Signal::new() { *slot = Some(signal); }
@@ -131,4 +141,51 @@ impl<'a, T: Drop> Future for WaitForInit<'a, T> {
         Poll::Pending
     }
     fn finish(pin self) {}
+}
+
+/// A single publisher wins. Dropping a wait never withdraws the value.
+#[derive(Drop)]
+pub struct SetOnce<T> { cell: OnceCell<T> }
+
+#[derive(Drop)]
+pub struct SetOnceError<T>(pub T);
+
+impl<T: Drop> SetOnce<T> {
+    pub fn new() -> Self { Self::const_new() }
+    pub fn default() -> Self { Self::new() }
+    pub fn from(value: T) -> Self { Self::const_new_with(value) }
+    pub const fn const_new() -> Self { SetOnce { cell: OnceCell::const_new() } }
+    pub const fn const_new_with(value: T) -> Self {
+        SetOnce { cell: OnceCell::const_new_with(value) }
+    }
+    pub fn new_with(value: Option<T>) -> Self { SetOnce { cell: OnceCell::new_with(value) } }
+    pub fn initialized(&self) -> bool { self.cell.initialized() }
+    pub fn get(&self) -> Option<&T> { self.cell.get() }
+    pub fn get_mut(&mut self) -> Option<&mut T> { self.cell.get_mut() }
+    pub fn into_inner(self) -> Option<T> { self.cell.into_inner() }
+
+    pub fn set(&self, value: T) -> Result<(), SetOnceError<T>> {
+        match self.cell.set(value) {
+            Ok(()) => {
+                // No waiter can mutate the signal slot during this synchronous wake.
+                if let Some(signal) = unsafe { &*self.cell.signal.get() } { signal.set(true); }
+                Ok(())
+            }
+            Err(SetError::AlreadyInitializedError(v)) => Err(SetOnceError(v)),
+            Err(SetError::InitializingError(v)) => Err(SetOnceError(v)),
+        }
+    }
+
+    pub async fn wait(&self) -> &T {
+        loop {
+            if let Some(v) = self.get() { return v; }
+            WaitForInit { cell: &self.cell, publication: true }.await;
+        }
+    }
+}
+
+impl<T: core::Copy + Drop> SetOnce<T> {
+    pub fn clone(&self) -> Self {
+        SetOnce { cell: self.cell.clone() }
+    }
 }

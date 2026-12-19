@@ -235,6 +235,12 @@ impl<T: Drop + 'static> UnboundedReceiver<T> {
         }
     }
 
+    pub fn blocking_recv(&mut self) -> Result<T, RecvError> {
+        match crate::sync::blocking(self.recv()) {
+            Ok(result) => result, Err(e) => Err(RecvError::Io(e)),
+        }
+    }
+
     pub fn recv(&mut self) -> UnboundedRecv<'_, T> { UnboundedRecv { receiver: self } }
 }
 
@@ -253,6 +259,13 @@ impl<'r, T: Drop + 'static> Future for UnboundedRecv<'r, T> {
 }
 
 impl<T: Drop + 'static> UnboundedReceiver<T> {
+    pub fn blocking_recv_many<const M: usize>(&mut self, out: &mut [T; M], used: &mut usize,
+        limit: usize) -> Result<usize, RecvError> {
+        match crate::sync::blocking(self.recv_many(out, used, limit)) {
+            Ok(result) => result, Err(e) => Err(RecvError::Io(e)),
+        }
+    }
+
     pub fn recv_many<'r, const M: usize>(&'r mut self, out: &'r mut [T; M], used: &'r mut usize,
         limit: usize) -> UnboundedRecvMany<'r, T, M> {
         UnboundedRecvMany { receiver: self, out, used, limit }

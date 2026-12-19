@@ -87,6 +87,14 @@ impl Semaphore {
         amount
     }
 
+    pub fn blocking_acquire(&self) -> Result<SemaphorePermit<'_>, AcquireError> {
+        self.blocking_acquire_many(1)
+    }
+
+    pub fn blocking_acquire_many(&self, count: usize) -> Result<SemaphorePermit<'_>, AcquireError> {
+        super::blocking_guard(self.acquire_many(count))
+    }
+
     pub fn try_acquire(&self) -> Result<SemaphorePermit<'_>, TryAcquireError> {
         self.try_acquire_many(1)
     }
@@ -206,6 +214,14 @@ impl OwnedSemaphore {
     }
 
     pub fn clone(&self) -> Self { OwnedSemaphore { inner: self.inner.clone() } }
+
+    pub fn blocking_acquire_owned(self) -> Result<OwnedSemaphorePermit, AcquireError> {
+        self.blocking_acquire_many_owned(1)
+    }
+
+    pub fn blocking_acquire_many_owned(self, count: usize) -> Result<OwnedSemaphorePermit, AcquireError> {
+        super::blocking_guard(self.acquire_many_owned(count))
+    }
 
     pub fn try_acquire_owned(self) -> Result<OwnedSemaphorePermit, TryAcquireError> {
         self.try_acquire_many_owned(1)

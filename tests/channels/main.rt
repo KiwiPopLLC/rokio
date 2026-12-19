@@ -70,6 +70,7 @@ async fn drain() -> u8 {
 }
 
 fn main() -> u8 {
+    let rc = blocking(); if rc != 0 { return rc; }
     let code = unbounded::run(); if code != 0 { return code; }
     let code = broadcast::run();
     if code != 0 { return code; }
@@ -186,4 +187,30 @@ async fn poll_receiver() -> u8 {
     match rx.poll_recv_many(&mut cx, &mut out, &mut used, 1) {
         Poll::Ready(Ok(0)) => 0, _ => 174,
     }
+}
+
+fn blocking() -> u8 {
+    let mut storage = Storage::<u32, 2>::new();
+    let (tx, mut rx) = match channel(&mut storage) { Ok(v) => v, _ => return 180 };
+    match rx.blocking_recv() { Err(RecvError::Io(-35)) => {}, _ => return 181 }
+    if let Err(_) = tx.blocking_send(1) { return 182; }
+    if let Err(_) = tx.blocking_send(2) { return 183; }
+    match tx.blocking_send(3) { Err(SendError::Io(3, -35)) => {}, _ => return 184 }
+    match rx.blocking_recv() { Ok(1) => {}, _ => return 185 }
+    let mut out = [9u32; 4];
+    let mut used = 1usize;
+    rx.close();
+    match tx.blocking_send(4) { Err(SendError::Closed(4)) => {}, _ => return 186 }
+    match rx.blocking_recv_many(&mut out, &mut used, 3) { Ok(1) => {}, _ => return 187 }
+    if used != 2 || out[0] != 9 || out[1] != 2 { return 188; }
+    match rx.blocking_recv() { Err(RecvError::Disconnected) => {}, _ => return 189 }
+    let (other, mut input) = match rokio::sync::mpsc::unbounded_channel::<u32>() {
+        Ok(v) => v, _ => return 190,
+    };
+    match input.blocking_recv_many(&mut out, &mut used, 0) { Ok(0) => {}, _ => return 191 }
+    other.send(6);
+    other.send(7);
+    match input.blocking_recv_many(&mut out, &mut used, 1) { Ok(1) => {}, _ => return 192 }
+    if used != 3 || out[2] != 6 { return 193; }
+    match input.blocking_recv() { Ok(7) => 0, _ => 194 }
 }

@@ -163,7 +163,7 @@ impl<'a, T: Copy + Drop, const N: usize> Receiver<'a, T, N> {
     }
 
     pub fn blocking_recv(&mut self) -> Result<T, RecvError> {
-        match crate::block_on(self.recv()) {
+        match super::blocking(self.recv()) {
             Ok(result) => result, Err(e) => Err(RecvError::Io(e)),
         }
     }

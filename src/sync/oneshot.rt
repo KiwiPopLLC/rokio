@@ -12,7 +12,7 @@ pub mod error {
 use error::{RecvError, TryRecvError};
 
 #[derive(Drop)]
-struct State<T> { value: Result<T, ()>, sending: bool, receiving: bool }
+struct State<T> { value: Result<T, ()>, sending: bool, receiving: bool, terminated: bool }
 
 #[derive(Drop)]
 struct Channel<T> { state: UnsafeCell<State<T>>, signal: Signal }
@@ -38,7 +38,7 @@ pub fn channel<'a, T: Drop>(storage: &'a mut Storage<T>)
 
 fn create<T: Drop>() -> Result<Channel<T>, isize> {
     let signal = match Signal::new() { Ok(s) => s, Err(e) => return Err(e) };
-    let state = UnsafeCell::new(State { value: Err(()), sending: true, receiving: true });
+    let state = UnsafeCell::new(State { value: Err(()), sending: true, receiving: true, terminated: false });
     Ok(Channel { state, signal })
 }
 
@@ -62,6 +62,10 @@ impl<'a, T> Sender<'a, T> {
         Ok(())
     }
 
+    pub fn poll_closed(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        self.channel.poll_closed(cx)
+    }
+
     pub fn closed(&mut self) -> Closed<'_, T> { Closed { channel: &*self.channel } }
 }
 
@@ -81,21 +85,26 @@ impl<'a, T> Drop for Closed<'a, T> {
 impl<'a, T> Future for Closed<'a, T> {
     type Output = ();
     fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<()> {
-        if unsafe { !(*self.channel.state.get()).receiving } { return Poll::Ready(()); }
-        self.channel.signal.wait(cx);
-        Poll::Pending
+        self.channel.poll_closed(cx)
     }
     fn finish(pin self) {}
 }
 
 impl<T> Channel<T> {
+    fn poll_closed(&self, cx: &mut Context<'_>) -> Poll<()> {
+        if unsafe { !(*self.state.get()).receiving } { return Poll::Ready(()); }
+        self.signal.wait(cx);
+        Poll::Pending
+    }
+
     fn take(&self) -> Result<T, TryRecvError> {
         let state = unsafe { &mut *self.state.get() };
         match core::mem::replace(&mut state.value, Err(())) {
-            Ok(v) => { state.receiving = false; Ok(v) }
+            Ok(v) => { state.receiving = false; state.terminated = true; Ok(v) }
             Err(_) => if state.sending && state.receiving {
                 Err(TryRecvError::Empty)
             } else {
+                state.terminated = true;
                 Err(TryRecvError::Closed)
             }
         }
@@ -112,8 +121,11 @@ impl<'a, T: Drop> Receiver<'a, T> {
         match unsafe { &(*self.channel.state.get()).value } { Err(_) => true, Ok(_) => false }
     }
     pub fn is_terminated(&self) -> bool {
-        let state = unsafe { &*self.channel.state.get() };
-        (!state.sending || !state.receiving) && self.is_empty()
+        // Closing either end is only observed on the next receive.
+        unsafe { (*self.channel.state.get()).terminated }
+    }
+    pub fn blocking_recv(self) -> Result<Result<T, RecvError>, isize> {
+        super::blocking(self)
     }
 }
 

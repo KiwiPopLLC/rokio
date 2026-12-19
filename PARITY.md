@@ -16,6 +16,16 @@ Raxum and Rokio Postgres exercise this runtime with live HTTP and database
 sessions. Start with a current-thread runtime. Keep asynchronous state on
 its driver, including handles passed between tasks.
 
+Compared 13,122 oneshot traces with Tokio at the linked revision. Each
+trace checks emptiness and termination after four actions before and
+four after sending or dropping the sender. The actions are close,
+try_recv and observation alone. Closing an endpoint does not terminate
+the receiver until it observes the result. See [oneshot](tests/channels/oneshot.rt),
+[SetOnce](tests/sync/set_once.rt) and [blocking guards](tests/sync/blocking.rt).
+Blocking synchronization methods support immediate results only. They
+return EDEADLK when waiting would require the same driver to progress.
+Cell snapshots require Copy payloads.
+
 Compared 144 poll traces and results across one to 16 branches with
 Tokio. Cases include rotating and biased joins, simultaneous errors,
 guarded selection, mismatched results and fallback handlers. The

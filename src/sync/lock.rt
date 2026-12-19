@@ -26,6 +26,10 @@ impl<T> Mutex<T> {
         }
     }
 
+    pub fn blocking_lock(&self) -> Result<MutexGuard<'_, T>, AcquireError> {
+        super::blocking_guard(self.lock())
+    }
+
     pub async fn lock(&self) -> Result<MutexGuard<'_, T>, AcquireError> {
         match self.permits.acquire().await {
             Ok(permit) => Ok(MutexGuard { data: &self.data, permit }),
@@ -79,6 +83,10 @@ impl<T> RwLock<T> {
         }
     }
 
+    pub fn blocking_read(&self) -> Result<RwLockReadGuard<'_, T>, AcquireError> {
+        super::blocking_guard(self.read())
+    }
+
     pub async fn read(&self) -> Result<RwLockReadGuard<'_, T>, AcquireError> {
         match self.permits.acquire().await {
             Ok(permit) => {
@@ -94,6 +102,10 @@ impl<T> RwLock<T> {
             Ok(permit) => Ok(MutexGuard { data: &self.data, permit }),
             Err(e) => Err(e),
         }
+    }
+
+    pub fn blocking_write(&self) -> Result<RwLockWriteGuard<'_, T>, AcquireError> {
+        super::blocking_guard(self.write())
     }
 
     pub async fn write(&self) -> Result<RwLockWriteGuard<'_, T>, AcquireError> {
@@ -154,8 +166,12 @@ impl<T: Drop + 'static> OwnedRwLock<T> {
 }
 
 macro_rules! owned_guard {
-    ($guard:ident, $owner:ident, $accessor:ident, $acquire:ident, $attempt:ident, $count:ident) => {
+    ($guard:ident, $owner:ident, $accessor:ident, $acquire:ident, $attempt:ident, $blocking:ident, $count:ident) => {
         impl<T: Drop + 'static> $owner<T> {
+            pub fn $blocking(self) -> Result<$guard<T>, AcquireError> {
+                super::blocking_guard(self.$acquire())
+            }
+
             pub async fn $acquire(self) -> Result<$guard<T>, AcquireError> {
                 let n = owned_guard!(@count self $count);
                 let held = match self.inner.permits.acquire_many(n).await {
@@ -205,9 +221,9 @@ macro_rules! owned_guard {
         }
     };
 }
-owned_guard!(OwnedMutexGuard, OwnedMutex, mutex, lock_owned, try_lock_owned, lock);
-owned_guard!(OwnedRwLockReadGuard, OwnedRwLock, rwlock, read_owned, try_read_owned, read);
-owned_guard!(OwnedRwLockWriteGuard, OwnedRwLock, rwlock, write_owned, try_write_owned, write);
+owned_guard!(OwnedMutexGuard, OwnedMutex, mutex, lock_owned, try_lock_owned, blocking_lock_owned, lock);
+owned_guard!(OwnedRwLockReadGuard, OwnedRwLock, rwlock, read_owned, try_read_owned, blocking_read_owned, read);
+owned_guard!(OwnedRwLockWriteGuard, OwnedRwLock, rwlock, write_owned, try_write_owned, blocking_write_owned, write);
 
 impl<T: Drop + 'static> OwnedRwLockWriteGuard<T> {
     pub fn downgrade(mut self) -> OwnedRwLockReadGuard<T> {

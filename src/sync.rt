@@ -65,5 +65,24 @@ pub mod futures { pub use super::notify::{Notified, OwnedNotified}; }
 mod barrier;
 pub use barrier::{Barrier, BarrierWaitResult};
 mod once_cell;
-pub use once_cell::{OnceCell, SetError};
+pub use once_cell::{OnceCell, SetError, SetOnce, SetOnceError};
 pub(crate) mod memory;
+
+// The driver is the only possible producer. A pending operation cannot
+// advance while it is blocked. Poll once and cancel instead of parking.
+// Runtime entry also rejects a nested blocking call with EDEADLK.
+fn blocking<F: Future + Drop>(operation: F) -> Result<F::Output, isize> {
+    match crate::block_on(crate::time::timeout(0, operation)) {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(_)) => Err(-35),
+        Err(e) => Err(e),
+    }
+}
+
+fn blocking_guard<T, F: Future<Output = Result<T, AcquireError>> + Drop>(
+    operation: F,
+) -> Result<T, AcquireError> {
+    match blocking(operation) {
+        Ok(result) => result, Err(e) => Err(AcquireError::Io(e)),
+    }
+}
