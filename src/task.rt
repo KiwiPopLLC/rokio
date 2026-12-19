@@ -4,6 +4,7 @@ use crate::driver::Turn;
 pub(crate) mod dynamic;
 mod join_set;
 pub use join_set::{JoinSet, Joined, JoinNext, JoinNextWithId};
+pub use dynamic::local::{LocalSet, RunUntil, spawn_local};
 pub use dynamic::{spawn, id, try_id, JoinHandle, JoinError, AbortHandle, Id};
 
 #[derive(Drop)]

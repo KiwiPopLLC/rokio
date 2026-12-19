@@ -1019,3 +1019,42 @@ The [I/O tests](tests/io/main.rt) follow Tokio's
 [byte](https://github.com/tokio-rs/tokio/blob/acee732/tokio/tests/io_read_to_end.rs)
 and [text](https://github.com/tokio-rs/tokio/blob/acee732/tokio/tests/io_read_to_string.rs)
 cases with fixed storage and signed Linux errors.
+
+### Local task sets
+
+`task::LocalSet` owns a separate queue on the current thread. You can
+spawn into the set before starting the runtime. An immediately ready
+root returns before local tasks run. Unfinished tasks stay in the set
+when the root completes or `run_until` is canceled.
+
+```rattle
+async fn value() -> u32 { rokio::task::yield_now().await; 42 }
+
+fn main() -> u8 {
+    let set = match rokio::task::LocalSet::new() { Ok(s) => s, Err(_) => return 1 };
+    let handle = set.spawn_local(value());
+    match rokio::block_on(set.run_until(handle)) {
+        Ok(Ok(42)) => 0, _ => 2,
+    }
+}
+```
+
+Await the set itself to drain its queue, including detached descendants.
+Dropping it cancels pending tasks in place and wakes surviving join
+handles. During polls of the root and local children, `task::spawn_local`
+and `JoinSet::spawn_local` select the innermost set. Elsewhere they
+report -6. Use `JoinSet::spawn_local_on(future, &set)` or
+`set.spawn_local(future)` for explicit placement. Ordinary `spawn`
+continues to use the runtime queue. Set IDs share the runtime ID space.
+Runtime task counts exclude local tasks.
+
+Compared with [Tokio's LocalSet](https://docs.rs/tokio/latest/tokio/task/struct.LocalSet.html),
+construction is fallible because the set owns a wake descriptor.
+`set.block_on(runtime, future)` consumes the runtime. Drive one root
+per set at a time. Recursive polling of the same set reports -35.
+Each turn polls a snapshot of the queue once. The combined wait
+budget of 16 distinct descriptors includes the set's wake descriptor,
+root and all children. Overflow reports -28. Timers share one earliest
+deadline. There is no persistent enter guard, panic policy or migration
+between threads. As elsewhere in Rokio, native blocking callbacks must
+never access the single-threaded scheduler.

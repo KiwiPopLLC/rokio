@@ -1,5 +1,6 @@
 //! Runtime-owned tasks. The bootstrap executor has one thread and allows
 //! one active driver. No borrow of the queue spans user code, even Drop.
+pub mod local;
 use super::{task, Task, BlockingJoinHandle};
 use crate::driver::Turn;
 use crate::sync::Signal;
@@ -33,6 +34,8 @@ struct Header {
     refs: usize,
     completion: u64,
     abort: bool,
+    local_fd: isize,
+    local_poll: fn(*mut Header, &mut Wait, bool) -> bool,
     cancel: fn(*mut Header),
     finished: bool,
     attached: bool,
@@ -215,15 +218,25 @@ fn poll_frame<F, T>(p: *mut Header, turn: &mut Turn, closing: bool, convert: fn(
                 }
             }
         }
+        if let Err(code) = complete::<F, T>(job) { turn.error = code; }
+    }
+    true
+}
+
+// Called once with a live queue reference, after the pinned frame has
+// been dropped and any output moved into shared storage.
+fn complete<F, T>(job: *mut Job<F, T>) -> Result<(), isize> {
+    let p = job as *mut Header;
+    unsafe {
         // At most one completion per allocated ID. Spawn rejects ID overflow.
         (*CURRENT.get()).completed += 1;
         (*p).completion = (*CURRENT.get()).completed;
         (*p).finished = true;
         if (*p).attached {
-            if let Err(code) = (*job).shared.signal.set(true) { turn.error = code; }
+            return (*job).shared.signal.set(true);
         }
     }
-    true
+    Ok(())
 }
 
 pub(crate) fn step(turn: &mut Turn) {
@@ -293,6 +306,11 @@ pub(super) fn reserve_id() -> Result<Id, JoinError> {
     // Only the driver calls this, before handing work to any worker.
     let q = unsafe { &mut *CURRENT.get() };
     if !q.running || q.closing { return Err(JoinError { id: Id { value: 0 }, code: -6 }); }
+    next_id()
+}
+
+fn next_id() -> Result<Id, JoinError> {
+    let q = unsafe { &mut *CURRENT.get() };
     if q.last == 18446744073709551615 { return Err(JoinError { id: Id { value: 0 }, code: -75 }); }
     q.last += 1;
     Ok(Id { value: q.last })
@@ -336,6 +354,7 @@ fn allocate<F: Future + Drop, T: Drop>(
     if mem::addr(p) == 0 { return Err(-12); }
     let header = Header {
         id, next: 0 as *mut Header, step, cancel,
+        local_fd: -1, local_poll: local::unused,
         rearm: register::<F, T>, destroy: destroy::<F, T>,
         refs: 2, completion: 0, abort: false, finished: false, attached: true,
     };
@@ -343,16 +362,21 @@ fn allocate<F: Future + Drop, T: Drop>(
 }
 
 fn enqueue<F: Future + Drop, T: Drop>(p: *mut u8, header: Header, signal: Signal, future: F) -> JoinHandle<T> {
-    let id = header.id;
-    let shared = Shared { header, signal, output: Err(()) };
-    // The fresh mapping is private, page aligned and large enough for the
-    // concrete job. This is the only move of the frame before its first poll.
-    unsafe { mem::store(p as *mut Job<F, T>, Job { shared, frame: task(future) }); }
+    let handle = initialize(p, header, signal, future);
     unsafe {
         (*CURRENT.get()).changed = true;
         (*CURRENT.get()).alive += 1;
     }
     push(p as *mut Header);
+    handle
+}
+
+fn initialize<F: Future + Drop, T: Drop>(p: *mut u8, header: Header, signal: Signal, future: F) -> JoinHandle<T> {
+    let id = header.id;
+    let shared = Shared { header, signal, output: Err(()) };
+    // The fresh mapping is private, page aligned and large enough for the
+    // concrete job. This is the only move of the frame before its first poll.
+    unsafe { mem::store(p as *mut Job<F, T>, Job { shared, frame: task(future) }); }
     JoinHandle { ptr: p as *mut Shared<T>, error: JoinError { id, code: -125 } }
 }
 
@@ -365,6 +389,9 @@ fn request_abort(p: *mut Header) {
         unsafe {
             let cancel = (*p).cancel;
             cancel(p);
+            // The owning LocalSet keeps its signal open until every
+            // local header is finished. Finished handles skip this path.
+            if (*p).local_fd >= 0 { Signal::set_fd((*p).local_fd as u32, true); }
             (*CURRENT.get()).changed = true;
         }
     }

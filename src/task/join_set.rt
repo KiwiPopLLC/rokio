@@ -30,6 +30,19 @@ impl<T: Drop> JoinSet<T> {
         self.insert(spawn(future))
     }
 
+    pub fn spawn_local<F: Future<Output = T> + Drop + 'static>(&mut self, future: F)
+        -> Result<AbortHandle, isize> where T: 'static {
+        if self.count == 16 { return Err(-28); }
+        self.insert(super::spawn_local(future))
+    }
+
+    pub fn spawn_local_on<F: Future<Output = T> + Drop + 'static>(
+        &mut self, future: F, local: &super::LocalSet,
+    ) -> Result<AbortHandle, isize> where T: 'static {
+        if self.count == 16 { return Err(-28); }
+        self.insert(local.spawn_local(future))
+    }
+
     pub fn spawn_on<F: Future<Output = T> + Drop + 'static>(
         &mut self, future: F, runtime: &crate::runtime::Handle,
     ) -> Result<AbortHandle, isize> where T: 'static {

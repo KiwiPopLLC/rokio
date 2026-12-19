@@ -12,14 +12,18 @@ impl Signal {
     }
 
     pub(crate) fn set(&self, ready: bool) -> Result<(), isize> {
+        Self::set_fd(self.fd, ready)
+    }
+
+    pub(crate) fn set_fd(fd: u32, ready: bool) -> Result<(), isize> {
         loop {
             let mut counter = 1u64;
             // eventfd transfers one native u64. The stack word stays live
             // for the synchronous syscall. The nonblocking read clears it.
             let result = if ready {
-                unsafe { os::write(self.fd, &raw const counter as *const u8, 8) }
+                unsafe { os::write(fd, &raw const counter as *const u8, 8) }
             } else {
-                unsafe { os::read(self.fd, &raw mut counter as *mut u8, 8) }
+                unsafe { os::read(fd, &raw mut counter as *mut u8, 8) }
             };
             if result == -4 { continue; }
             if result == 8 || result == -11 { return Ok(()); }

@@ -24,13 +24,19 @@ static LAST: UnsafeCell<u64> = UnsafeCell::new(0);
 #[derive(Copy, Drop)]
 pub struct Handle { id: Id }
 
-impl Handle {
-    pub(super) fn new() -> Self {
+impl Id {
+    pub(crate) fn new() -> Self {
         // Like the driver queue, runtime construction is confined to
         // the driver thread. Native callbacks cannot enter runtime APIs.
         let n = unsafe { &mut *LAST.get() };
         *n += 1;
-        Handle { id: Id { value: *n } }
+        Id { value: *n }
+    }
+}
+
+impl Handle {
+    pub(super) fn new() -> Self {
+        Handle { id: Id::new() }
     }
 
     pub fn try_current() -> Result<Self, TryCurrentError> {
