@@ -4,6 +4,8 @@ Rokio is a current-thread async runtime with native blocking workers for [Rattle
 Its first use case is a loopback TCP server that keeps serving other clients
 while one is idle or slow to read.
 
+[Tokio compatibility and remaining differences](PARITY.md)
+
 **Experimental.** Use trusted local inputs on x86-64 Linux. The build uses the self-hosted
 Rattle compiler with `--unproved`. This build has no production
 safety guarantees.
