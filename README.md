@@ -481,3 +481,5 @@ The driver scans the group and dynamic queue once per turn and processes one epo
 event at a time. Each task holds its own wait set and earliest deadline. It lacks work stealing
 and external wakers. The [separate scheduler model](https://github.com/KiwiPopLLC/rokio/blob/fdb6a1481e2b6b3e3051e00c2c030841aca2ec59/model/src/Lib.antt) covers selected wake and polling
 rules. It does not establish correctness of the executable.
+
+`TcpStream::split` borrows the socket and `into_split` consumes it. Both return a `Result` because the writer needs one extra close-on-exec descriptor for independent epoll waits. Dropping a borrowed writer leaves the socket open. Dropping an owned writer shuts down writes unless you call `forget`.

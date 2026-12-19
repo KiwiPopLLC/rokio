@@ -169,3 +169,7 @@ impl f64 {
 }
 
 pub mod process;
+
+#[lang = "phantom_data"]
+pub struct PhantomData<T>;
+impl<T> Copy for PhantomData<T> {}

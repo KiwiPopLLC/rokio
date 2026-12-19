@@ -1,0 +1,108 @@
+//! Separate descriptors allow simultaneous read and write waits in epoll.
+pub use super::{TcpListener, TcpSocket, TcpStream};
+use super::{Socket, SocketAddr};
+use crate::io::{AsyncRead, AsyncWrite};
+
+#[derive(Drop)]
+pub struct ReadHalf<'a> { stream: &'a mut TcpStream }
+#[derive(Drop)]
+pub struct OwnedReadHalf { stream: TcpStream }
+
+pub struct WriteHalf<'a> {
+    stream: TcpStream,
+    shutdown_on_drop: bool,
+    borrow: core::PhantomData<&'a mut TcpStream>,
+}
+pub type OwnedWriteHalf = WriteHalf<'static>;
+
+impl TcpStream {
+    fn duplicate(&self) -> Result<TcpStream, isize> {
+        // F_DUPFD_CLOEXEC returns a new descriptor owned by this Socket.
+        let fd = unsafe { os::fcntl_dupfd_cloexec(self.socket.fd, 1030, 0) };
+        if fd < 0 { return Err(fd); }
+        Ok(TcpStream { socket: Socket { fd: fd as u32 } })
+    }
+
+    pub fn split<'a>(&'a mut self) -> Result<(ReadHalf<'a>, WriteHalf<'a>), isize> {
+        let stream = match self.duplicate() { Ok(s) => s, Err(e) => return Err(e) };
+        Ok((ReadHalf { stream: self }, WriteHalf { stream, borrow: core::PhantomData, shutdown_on_drop: false }))
+    }
+
+    pub fn into_split(self) -> Result<(OwnedReadHalf, OwnedWriteHalf), isize> {
+        let stream = match self.duplicate() { Ok(s) => s, Err(e) => return Err(e) };
+        Ok((OwnedReadHalf { stream: self }, WriteHalf { stream, borrow: core::PhantomData, shutdown_on_drop: true }))
+    }
+}
+
+macro_rules! addresses {
+    () => {
+        pub fn local_addr(&self) -> Result<SocketAddr, isize> { self.stream.local_addr() }
+        pub fn peer_addr(&self) -> Result<SocketAddr, isize> { self.stream.peer_addr() }
+    };
+}
+
+macro_rules! reader {
+    () => {
+        addresses!();
+        pub async fn readable(&mut self) -> Result<(), isize> { self.stream.readable().await }
+        pub fn try_read<const N: usize>(&self, buf: &mut [u8; N]) -> Result<usize, isize> {
+            self.stream.try_read(buf)
+        }
+        pub async fn peek<const N: usize>(&mut self, buf: &mut [u8; N]) -> Result<usize, isize> {
+            self.stream.peek(buf).await
+        }
+    };
+}
+
+macro_rules! read_impl {
+    () => {
+        fn poll_read<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; N])
+            -> Poll<Result<usize, isize>> {
+            self.stream.poll_read(cx, buf)
+        }
+
+        fn poll_read_range<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; N],
+            offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+            self.stream.poll_read_range(cx, buf, offset, len)
+        }
+    };
+}
+
+impl<'a> ReadHalf<'a> { reader!(); }
+impl OwnedReadHalf { reader!(); }
+impl<'a> AsyncRead for ReadHalf<'a> { read_impl!(); }
+impl AsyncRead for OwnedReadHalf { read_impl!(); }
+
+impl<'a> WriteHalf<'a> {
+    addresses!();
+    pub async fn writable(&mut self) -> Result<(), isize> { self.stream.writable().await }
+
+    pub fn try_write<const N: usize>(&self, buf: &[u8; N], len: usize) -> Result<usize, isize> {
+        self.stream.try_write(buf, len)
+    }
+
+    pub fn forget(mut self) { self.shutdown_on_drop = false; }
+}
+
+impl<'a> Drop for WriteHalf<'a> {
+    fn drop(&mut self) {
+        if self.shutdown_on_drop {
+            // The descriptor remains live until the stream field drops.
+            unsafe { os::shutdown(self.stream.socket.fd, 1); }
+        }
+    }
+}
+
+impl<'a> AsyncWrite for WriteHalf<'a> {
+    fn poll_write<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &[u8; N],
+        offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+        self.stream.poll_write(cx, buf, offset, len)
+    }
+
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        match self.stream.poll_shutdown(cx) {
+            Poll::Ready(Ok(())) => { self.shutdown_on_drop = false; Poll::Ready(Ok(())) }
+            other => other,
+        }
+    }
+}

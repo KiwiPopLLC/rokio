@@ -71,3 +71,6 @@ pub unsafe fn getsockopt_sndbuf(fd: u32, level: u32, key: u32, value: *mut u8, l
 pub unsafe fn setsockopt_sndbuf(fd: u32, level: u32, key: u32, value: *const u8, len: u32) -> isize;
 #[system_call = "eventfd2"]
 pub unsafe fn eventfd2(initial: u32, flags: u32) -> isize;
+
+#[system_call = "fcntl_dupfd_cloexec"]
+pub unsafe fn fcntl_dupfd_cloexec(fd: u32, command: u32, minimum: u32) -> isize;
