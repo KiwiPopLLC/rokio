@@ -126,9 +126,9 @@ The [TCP test](tests/net/main.rt) uses these paths together.
 | `task::spawn` | `spawn(future)`, `JoinHandle`, `AbortHandle`, `JoinError` | Runtime-owned tasks on the current thread |
 | `task::yield_now` | `yield_now().await` | Yield for one turn |
 | `time::sleep` | `sleep(ms).await` | A `Duration` or a `u32` count of milliseconds |
-| `net::TcpListener` | `bind(port).await`, `local_addr()`, `accept().await` | Numeric IPv4. Accept returns the stream alone |
+| `net::TcpListener` | `bind(port).await`, `local_addr()`, `accept().await` | Numeric IPv4 and IPv6. Accept returns the stream alone |
 | `net::TcpStream` | `connect(port).await`, `local_addr()` | A `u16` port selects the loopback endpoint |
-| `net::TcpSocket` | `new_v4`, `bind`, `listen`, `connect` | Configure options before connecting or listening |
+| `net::TcpSocket` | `new_v4`, `new_v6`, `bind`, `listen`, `connect` | Configure options before connecting or listening |
 | `net::UdpSocket` | `bind`, `connect`, `recv_from`, `send_to`, `recv`, `send`, `peek` | Each operation handles one datagram |
 | `fs::File`, `fs::OpenOptions` | `open`, `create`, `create_new`, `try_clone`, `set_len`, `sync_all`, `sync_data` | Regular files on local Linux x86-64 filesystems |
 | `io::AsyncSeekExt` | `seek`, `rewind`, `stream_position` | Works with files and buffered readers and writers |
@@ -141,11 +141,22 @@ for a numeric IPv4 address. TCP and UDP methods also accept
 `([127u8, 0, 0, 1], 8080u16)` and borrowed addresses. The fallible
 `Resolve` trait also accepts existing `ToSocketAddrs` implementations.
 `net::lookup_host(address).await` yields a cursor whose `next()`
-returns one IPv4 address, then None. The only recognized hostname is
+returns one address, then None. The only recognized hostname is
 localhost (case insensitive), mapped directly to 127.0.0.1. There is no
-DNS resolution or IPv6 support. `SocketAddr::from_str` accepts numeric
-addresses only. Use four decimal octets without leading zeros and a
-decimal port in 0 through 65535. Invalid inputs return -22. All socket
+DNS resolution. `SocketAddr::from_str` accepts numeric addresses only.
+Use four decimal octets without leading zeros or bracketed IPv6 with
+a decimal port in 0 through 65535. Examples include `b"[::1]:8080"`,
+`b"[fe80::1%3]:80"` and `b"[::ffff:192.0.2.1]:80"`. Host tuples use
+unbracketed IPv6, e.g. `(b"::1", 8080u16)`. Scope IDs are numeric.
+
+`TcpSocket::new_v6()` selects IPv6 explicitly. Bind and connect helpers
+choose the address family automatically when creating a socket.
+`SocketAddr::new_v6(octets, port, scope)` takes 16 network-order bytes
+and a host-order scope ID. Use `ip_v4()` or `ip_v6()` for checked access.
+The legacy IPv4 `ip()` returns zeros for IPv6. Flow info is always zero.
+Live IPv6 tests skip hosts without IPv6 loopback.
+
+Invalid inputs return -22. All socket
 tests use loopback for network traffic.
 
 Pass zero to `TcpListener::bind` to request an available port. The resulting

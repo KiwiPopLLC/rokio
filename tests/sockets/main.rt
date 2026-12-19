@@ -30,7 +30,66 @@ async fn addresses() -> u8 {
     0
 }
 
+fn parse_v6() -> u8 {
+    if let Err(_) = SocketAddr::from_str(b"[::]:0") { return 101; }
+    if let Err(_) = SocketAddr::from_str(b"[a:b:c:d:e:f:0:1]:80") { return 102; }
+    let mut a = match SocketAddr::from_str(b"[2001:Db8::ab:1%4294967295]:65535") {
+        Ok(v) => v, _ => return 103,
+    };
+    if a.port() != 65535 || a.scope_id() != 4294967295 || a.is_ipv4() { return 104; }
+    match a.ip_v6() {
+        core::Option::Some(b) => if b[0] != 32 || b[3] != 184 || b[13] != 171 || b[15] != 1 { return 105; },
+        _ => return 106,
+    }
+    a.set_ip([127u8, 0, 0, 1]);
+    if a.is_ipv6() || a.scope_id() != 0 || a.port() != 65535 { return 107; }
+    let mapped = match SocketAddr::from_str(b"[::ffff:192.0.2.1]:443") { Ok(v) => v, _ => return 108 };
+    match mapped.ip_v6() {
+        core::Option::Some(b) => if b[11] != 255 || b[12] != 192 || b[15] != 1 { return 109; },
+        _ => return 110,
+    }
+    if let Ok(_) = SocketAddr::from_str(b"[1::2::3]:0") { return 111; }
+    if let Ok(_) = SocketAddr::from_str(b"[::1%4294967296]:0") { return 112; }
+    if let Ok(_) = SocketAddr::from_str(b"::1:0") { return 113; }
+    if let Ok(_) = SocketAddr::from_str(b"[1:2:3:4:5:6:7:8::]:1") { return 114; }
+    if let Ok(_) = SocketAddr::from_str(b"[1:2:3]:1") { return 115; }
+    if let Ok(_) = SocketAddr::from_str(b"[:::]:0") { return 116; }
+    if let Ok(_) = SocketAddr::from_str(b"[::1]:") { return 117; }
+    if let Ok(_) = SocketAddr::from_str(b"[::ffff:127.0.0.256]:1") { return 118; }
+    0
+}
+
+async fn ipv6() -> u8 {
+    let code = parse_v6();
+    if code != 0 { return code; }
+    let listener = match rokio::net::TcpListener::bind(b"[::1]:0").await {
+        Ok(l) => l, Err(-97) => return 0, Err(-99) => return 0, _ => return 119,
+    };
+    let addr = match listener.local_addr() { Ok(a) => a, _ => return 120 };
+    let sock = match TcpSocket::new_v6() { Ok(s) => s, _ => return 121 };
+    let client = match sock.connect(addr).await { Ok(s) => s, _ => return 122 };
+    let server = match listener.accept().await { Ok(s) => s, _ => return 123 };
+    let local = match client.local_addr() { Ok(a) => a, _ => return 124 };
+    match server.peer_addr() {
+        Ok(a) => if !a.is_ipv6() || a.port() != local.port() { return 125; }, _ => return 126,
+    }
+    let mut u = match UdpSocket::bind((b"::1", 0u16)).await { Ok(s) => s, _ => return 127 };
+    let mut v = match UdpSocket::bind(b"[::1]:0").await { Ok(s) => s, _ => return 128 };
+    let dest = match v.local_addr() { Ok(a) => a, _ => return 129 };
+    match u.send_to(b"a", 1, dest).await { Ok(1) => {}, _ => return 130 }
+    let mut buf = [0u8; 1];
+    let src = match v.recv_from(&mut buf).await { Ok((1, a)) => a, _ => return 131 };
+    if !src.is_ipv6() || buf[0] != 97 { return 132; }
+    if let Err(_) = v.connect(src).await { return 133; }
+    match v.send(b"b", 1).await { Ok(1) => {}, _ => return 134 }
+    match u.recv(&mut buf).await { Ok(1) => {}, _ => return 135 }
+    if buf[0] != 98 { return 136; }
+    0
+}
+
 async fn udp() -> u8 {
+    let v6 = ipv6().await;
+    if v6 != 0 { return v6; }
     let code = addresses().await;
     if code != 0 { return code; }
     let mut a = match UdpSocket::bind(0).await { Ok(s) => s, Err(_) => return 1 };

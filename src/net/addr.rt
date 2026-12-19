@@ -1,4 +1,4 @@
-//! Numeric IPv4 and local loopback resolution without blocking DNS.
+//! Numeric IP and local loopback resolution without blocking DNS.
 use super::{SocketAddr, ToSocketAddrs};
 
 impl ToSocketAddrs for ([u8; 4], u16) {
@@ -48,11 +48,95 @@ fn host<const N: usize>(bytes: &[u8; N], end: usize, local: bool) -> Result<[u8;
     Ok(ip)
 }
 
+fn ipv6<const N: usize>(bytes: &[u8; N], start: usize, end: usize, port: u16) -> Result<SocketAddr, isize> {
+    let mut limit = start;
+    while limit < end && bytes[limit] != 37 { limit += 1; }
+    let mut scope = 0usize;
+    if limit < end {
+        let mut pos = limit + 1;
+        if pos == end { return Err(-22); }
+        while pos < end {
+            if bytes[pos] < 48 || bytes[pos] > 57 { return Err(-22); }
+            scope = scope * 10 + (bytes[pos] - 48) as usize;
+            if scope > 4294967295 { return Err(-22); }
+            pos += 1;
+        }
+    }
+    let mut ip = [0u8; 16];
+    let mut i = start;
+    let mut used = 0usize;
+    // Remember the one gap, then move the suffix after its length is known.
+    let mut gap = 17usize;
+    if i < limit && bytes[i] == 58 {
+        if i + 1 >= limit || bytes[i + 1] != 58 { return Err(-22); }
+        gap = 0;
+        i += 2;
+    }
+    while i < limit {
+        if used >= 16 { return Err(-22); }
+        let first = i;
+        let mut value = 0usize;
+        while i < limit && bytes[i] != 58 && bytes[i] != 46 {
+            if i - first >= 4 { return Err(-22); }
+            let b = bytes[i];
+            let digit = if b >= 48 && b <= 57 { b - 48 }
+                else if b >= 65 && b <= 70 { b - 55 }
+                else if b >= 97 && b <= 102 { b - 87 }
+                else { return Err(-22); };
+            value = value * 16 + digit as usize;
+            i += 1;
+        }
+        if i == first { return Err(-22); }
+        if i < limit && bytes[i] == 46 {
+            if used > 12 || limit - first > 15 { return Err(-22); }
+            let mut tail = [0u8; 15];
+            let mut j = 0usize;
+            while first + j < limit { tail[j] = bytes[first + j]; j += 1; }
+            let v4 = match host(&tail, j, false) { Ok(v) => v, Err(e) => return Err(e) };
+            j = 0;
+            while j < 4 { ip[used + j] = v4[j]; j += 1; }
+            used += 4;
+            break;
+        }
+        ip[used] = (value / 256) as u8;
+        ip[used + 1] = (value % 256) as u8;
+        used += 2;
+        if i < limit {
+            i += 1;
+            if i == limit { return Err(-22); }
+            if bytes[i] == 58 {
+                if gap != 17 { return Err(-22); }
+                gap = used;
+                i += 1;
+            }
+        }
+    }
+    if gap == 17 {
+        if used != 16 { return Err(-22); }
+    } else {
+        if used >= 16 { return Err(-22); }
+        let shift = 16 - used;
+        while used > gap {
+            used -= 1;
+            ip[used + shift] = ip[used];
+            ip[used] = 0;
+        }
+    }
+    Ok(SocketAddr::new_v6(ip, port, scope as u32))
+}
+
 fn parse<const N: usize>(bytes: &[u8; N], local: bool) -> Result<SocketAddr, isize> {
     let mut i = 0usize;
-    while i < N && bytes[i] != 58 { i += 1; }
+    let bracket = N > 0 && bytes[0] == 91;
+    if bracket {
+        while i < N && bytes[i] != 93 { i += 1; }
+        if i + 1 >= N || bytes[i + 1] != 58 { return Err(-22); }
+        i += 1;
+    } else {
+        while i < N && bytes[i] != 58 { i += 1; }
+    }
     if i == N || i + 1 == N { return Err(-22); }
-    let ip = match host(bytes, i, local) { Ok(v) => v, Err(e) => return Err(e) };
+    let end = i;
     i += 1;
     let mut port = 0usize;
     while i < N {
@@ -61,15 +145,16 @@ fn parse<const N: usize>(bytes: &[u8; N], local: bool) -> Result<SocketAddr, isi
         if port > 65535 { return Err(-22); }
         i += 1;
     }
-    Ok(SocketAddr::new(ip, port as u16))
+    if bracket { return ipv6(bytes, 1, end - 1, port as u16); }
+    match host(bytes, end, local) { Ok(ip) => Ok(SocketAddr::new(ip, port as u16)), Err(e) => Err(e) }
 }
 
 impl SocketAddr {
     pub fn from_str<const N: usize>(input: &[u8; N]) -> Result<Self, isize> { parse(input, false) }
-    pub fn set_ip(&mut self, ip: [u8; 4]) { self.ip = ip; }
+    pub fn set_ip(&mut self, ip: [u8; 4]) { *self = SocketAddr::new(ip, self.port); }
     pub fn set_port(&mut self, port: u16) { self.port = port; }
-    pub fn is_ipv4(&self) -> bool { true }
-    pub fn is_ipv6(&self) -> bool { false }
+    pub fn is_ipv4(&self) -> bool { !self.v6 }
+    pub fn is_ipv6(&self) -> bool { self.v6 }
 }
 
 impl<'a, const N: usize> Resolve for &'a [u8; N] {
@@ -78,6 +163,11 @@ impl<'a, const N: usize> Resolve for &'a [u8; N] {
 
 impl<'a, const N: usize> Resolve for (&'a [u8; N], u16) {
     fn resolve(self) -> Result<SocketAddr, isize> {
+        let mut i = 0usize;
+        while i < N {
+            if self.0[i] == 58 { return ipv6(self.0, 0, N, self.1); }
+            i += 1;
+        }
         match host(self.0, N, true) { Ok(ip) => Ok(SocketAddr::new(ip, self.1)), Err(e) => Err(e) }
     }
 }
