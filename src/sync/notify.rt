@@ -73,7 +73,7 @@ impl Notify {
 
     pub fn notified(&self) -> Notified<'_> {
         let generation = unsafe { (*self.state.get()).generation };
-        Notified { notify: self, generation, id: 0, done: false }
+        Notified { notify: self, waiter: Waiter { generation, id: 0, done: false } }
     }
 
     fn give(&self, last: bool) {
@@ -99,12 +99,43 @@ impl Notify {
     }
 }
 
-pub struct Notified<'a> { notify: &'a Notify, generation: u64, id: u64, done: bool }
+use super::shared::Shared;
 
-impl<'a> Notified<'a> {
-    pub fn enable(&mut self) -> Result<bool, isize> {
+#[derive(Drop)]
+pub struct OwnedNotify { inner: Shared<'static, Notify> }
+
+impl Notify {
+    pub fn into_owned(self) -> Result<OwnedNotify, isize> {
+        match Shared::owned(self) { Ok(inner) => Ok(OwnedNotify { inner }), Err(e) => Err(e) }
+    }
+}
+
+impl core::ops::Deref for OwnedNotify {
+    type Target = Notify;
+    fn deref(&self) -> &Notify { &*self.inner }
+}
+
+impl OwnedNotify {
+    pub fn new() -> Result<Self, isize> {
+        match Notify::new() { Ok(n) => n.into_owned(), Err(e) => Err(e) }
+    }
+
+    pub fn clone(&self) -> Self { OwnedNotify { inner: self.inner.clone() } }
+
+    pub fn notified_owned(self) -> OwnedNotified {
+        // Snapshot before the first poll, just as for a borrowed waiter.
+        let generation = unsafe { (*self.state.get()).generation };
+        OwnedNotified { notify: self, waiter: Waiter { generation, id: 0, done: false } }
+    }
+}
+
+#[derive(Drop)]
+struct Waiter { generation: u64, id: u64, done: bool }
+
+impl Waiter {
+    fn enable(&mut self, notify: &Notify) -> Result<bool, isize> {
         if self.done { return Ok(true); }
-        let state = unsafe { &mut *self.notify.state.get() };
+        let state = unsafe { &mut *notify.state.get() };
         if state.error != 0 { return Err(state.error); }
         if self.id != 0 {
             let mut i = 0usize;
@@ -113,7 +144,7 @@ impl<'a> Notified<'a> {
             if let Wake::Waiting = state.entries[i].wake { return Ok(false); }
             state.remove(i);
             self.id = 0;
-            state.refresh(&self.notify.signal);
+            state.refresh(&notify.signal);
         } else if self.generation == state.generation {
             if !state.permit {
                 if state.len == 32 { return Err(-28); }
@@ -129,12 +160,10 @@ impl<'a> Notified<'a> {
         self.done = true;
         Ok(true)
     }
-}
 
-impl<'a> Drop for Notified<'a> {
-    fn drop(&mut self) {
+    fn cancel(&mut self, notify: &Notify) {
         if self.id == 0 { return; }
-        let state = unsafe { &mut *self.notify.state.get() };
+        let state = unsafe { &mut *notify.state.get() };
         let mut i = 0usize;
         while i < state.len && state.entries[i].id != self.id { i += 1; }
         if i == state.len { return; }
@@ -146,11 +175,43 @@ impl<'a> Drop for Notified<'a> {
             Wake::Last => state.give(true),
             _ => {},
         }
-        state.refresh(&self.notify.signal);
+        state.refresh(&notify.signal);
     }
 }
 
+pub struct Notified<'a> { notify: &'a Notify, waiter: Waiter }
+pub struct OwnedNotified { notify: OwnedNotify, waiter: Waiter }
+
+impl<'a> Notified<'a> {
+    pub fn enable(&mut self) -> Result<bool, isize> { self.waiter.enable(self.notify) }
+}
+
+impl OwnedNotified {
+    pub fn enable(&mut self) -> Result<bool, isize> { self.waiter.enable(&*self.notify) }
+}
+
+impl<'a> Drop for Notified<'a> {
+    fn drop(&mut self) { self.waiter.cancel(self.notify); }
+}
+
+impl Drop for OwnedNotified {
+    fn drop(&mut self) { self.waiter.cancel(&*self.notify); }
+}
+
 impl<'a> Future for Notified<'a> {
+    type Output = Result<(), isize>;
+
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match self.enable() {
+            Ok(true) => Poll::Ready(Ok(())),
+            Err(e) => Poll::Ready(Err(e)),
+            Ok(false) => { self.notify.signal.wait(cx); Poll::Pending }
+        }
+    }
+    fn finish(pin self) {}
+}
+
+impl Future for OwnedNotified {
     type Output = Result<(), isize>;
 
     fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {

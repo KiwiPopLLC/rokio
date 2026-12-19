@@ -33,6 +33,7 @@ async fn listen(mut rx: broadcast::Receiver<'static, u32, 2>) -> u32 {
 }
 
 async fn check() -> u8 {
+    let n = notifications().await; if n != 0 { return n; }
     let rc = locks().await; if rc != 0 { return rc; }
     let permits = semaphore().await;
     if permits != 0 { return permits; }
@@ -285,4 +286,27 @@ async fn locks() -> u8 {
     t.abort();
     match t.await { Err(e) => if !e.is_cancelled() { return 161; }, _ => return 162 }
     match l.read_owned().await { Ok(g) => if *g == 12 { 0 } else { 163 }, _ => 164 }
+}
+
+async fn notifications() -> u8 {
+    let n = match rokio::sync::OwnedNotify::new() { Ok(v) => v, _ => return 163 };
+    let wait: rokio::sync::futures::OwnedNotified = n.clone().notified_owned();
+    n.notify_waiters();
+    let task = rokio::spawn(wait);
+    match task.await { Ok(Ok(())) => {}, _ => return 164 }
+    let mut second = n.clone().notified_owned();
+    {
+        let mut first = n.clone().notified_owned();
+        match first.enable() { Ok(false) => {}, _ => return 165 }
+        match second.enable() { Ok(false) => {}, _ => return 166 }
+        n.notify_one();
+    }
+    match second.enable() { Ok(true) => {}, _ => return 167 }
+    if let Ok(_) = timeout(1, n.clone().notified_owned()).await { return 168; }
+    let task = rokio::spawn(n.clone().notified_owned());
+    yield_now().await;
+    n.notify_last();
+    match task.await { Ok(Ok(())) => {}, _ => return 169 }
+    n.notify_one();
+    match n.notified_owned().await { Ok(()) => 0, _ => 170 }
 }

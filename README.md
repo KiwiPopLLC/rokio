@@ -783,3 +783,10 @@ Guards keep the allocation alive. Borrowed and owned acquisitions share
 the same queue and cancellation rules. A write guard's `downgrade()` holds
 one reader permit throughout the transition. These handles cannot be
 shared across OS threads. See [the cancellation tests](tests/owned/main.rt).
+
+`sync::OwnedNotify::new()` and `Notify::into_owned()` allocate a shared
+notification handle for tasks on the same driver. Move a clone into
+`notified_owned()` to create a `sync::futures::OwnedNotified` without a
+borrow. Borrowed and owned waiters share the 32 registration slots and
+one stored permit. Dropping a selected waiter reassigns a single wake.
+Broadcasts cover futures already created, even before their first poll.

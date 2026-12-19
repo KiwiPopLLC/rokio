@@ -54,7 +54,8 @@ pub mod watch;
 pub mod broadcast;
 
 pub mod notify;
-pub use notify::Notify;
+pub use notify::{Notify, OwnedNotify};
+pub mod futures { pub use super::notify::{Notified, OwnedNotified}; }
 mod barrier;
 pub use barrier::{Barrier, BarrierWaitResult};
 mod once_cell;
