@@ -266,3 +266,19 @@ impl Drop for OwnedSemaphorePermit {
         let _release = SemaphorePermit { semaphore: &*self.semaphore, count: self.count };
     }
 }
+
+// Internal ownership handoff for lock guards. The receiving guard keeps
+// the same lock alive and returns the transferred permits exactly once.
+impl<'a> SemaphorePermit<'a> {
+    pub(super) fn transfer(mut self) -> usize {
+        let n = self.count;
+        self.count = 0;
+        n
+    }
+}
+
+impl Semaphore {
+    pub(super) fn return_held(&self, count: usize) {
+        let _release = SemaphorePermit { semaphore: self, count };
+    }
+}

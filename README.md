@@ -744,3 +744,16 @@ an acquisition removes its place in the queue. Dropping a permit returns
 its share unless `forget` consumed it. Splitting too many returns
 `TryAcquireError::NoPermits`. Merging a permit from another semaphore
 returns that permit unchanged. See [the owned-task tests](tests/owned/main.rt).
+
+### Moving lock guards into spawned tasks
+
+`OwnedMutex::new(value)`, `OwnedRwLock::new(value)`, and
+`OwnedRwLock::with_max_readers(value, n)` provide cloneable, single-driver
+handles. Existing locks can be converted with `into_owned()`. Construction
+returns a Linux error on allocation failure. Like Tokio's Arc receivers,
+`lock_owned`, `read_owned`, `write_owned` and their `try_` counterparts
+consume one handle. Clone it first if the caller needs to keep using it.
+Guards keep the allocation alive. Borrowed and owned acquisitions share
+the same queue and cancellation rules. A write guard's `downgrade()` holds
+one reader permit throughout the transition. These handles cannot be
+shared across OS threads. See [the cancellation tests](tests/owned/main.rt).

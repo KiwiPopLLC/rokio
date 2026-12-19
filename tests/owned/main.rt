@@ -33,6 +33,7 @@ async fn listen(mut rx: broadcast::Receiver<'static, u32, 2>) -> u32 {
 }
 
 async fn check() -> u8 {
+    let rc = locks().await; if rc != 0 { return rc; }
     let permits = semaphore().await;
     if permits != 0 { return permits; }
     let (tx, a) = match watch::owned_channel(1u32) { Ok(p) => p, _ => return 1 };
@@ -234,4 +235,54 @@ async fn semaphore() -> u8 {
     if sem.available_permits() != 2 { return 237; }
     sem.close();
     match sem.acquire_owned().await { Err(AcquireError::Closed) => 0, _ => 238 }
+}
+
+use rokio::sync::{OwnedMutex, OwnedMutexGuard, OwnedRwLock, OwnedRwLockReadGuard, OwnedRwLockWriteGuard};
+
+async fn increment(mut g: OwnedMutexGuard<u32>) {
+    *g += 1;
+    yield_now().await;
+}
+
+async fn hold_lock(mut g: OwnedRwLockWriteGuard<u32>) {
+    *g = 12;
+    rokio::time::sleep(10000).await;
+}
+
+async fn locks() -> u8 {
+    let m = match OwnedMutex::new(0u32) { Ok(m) => m, _ => return 140 };
+    let g = match m.clone().try_lock_owned() { Ok(g) => g, _ => return 141 };
+    if let Ok(_) = OwnedMutexGuard::mutex(&g).clone().try_lock_owned() { return 142; }
+    let t = rokio::spawn(increment(g));
+    if let Ok(_) = m.try_lock() { return 143; }
+    if let Err(_) = t.await { return 144; }
+    match m.lock_owned().await { Ok(g) => if *g != 1 { return 145; }, _ => return 146 }
+
+    if let Ok(_) = OwnedRwLock::with_max_readers(1u32, 0) { return 147; }
+    let l = match OwnedRwLock::with_max_readers(7u32, 2) { Ok(l) => l, _ => return 148 };
+    let mut w = match l.clone().write_owned().await { Ok(w) => w, _ => return 149 };
+    *w = 9;
+    if let Ok(_) = OwnedRwLockWriteGuard::rwlock(&w).try_read() { return 150; }
+    let r = w.downgrade();
+    {
+        let r2 = match OwnedRwLockReadGuard::rwlock(&r).clone().try_read_owned() {
+            Ok(g) => g, _ => return 151,
+        };
+        if *r2 != 9 { return 152; }
+        if let Ok(_) = l.try_read() { return 153; }
+    }
+    let t = rokio::spawn(l.clone().write_owned());
+    yield_now().await;
+    if let Ok(_) = l.try_read() { return 154; }
+    t.abort();
+    match t.await { Err(e) => if !e.is_cancelled() { return 155; }, _ => return 156 }
+    match l.try_read() { Ok(g) => if *g != 9 { return 157; }, _ => return 158 }
+    if let Ok(_) = l.clone().try_write_owned() { return 159; }
+    release(r);
+    let w = match l.clone().try_write_owned() { Ok(w) => w, _ => return 160 };
+    let t = rokio::spawn(hold_lock(w));
+    yield_now().await;
+    t.abort();
+    match t.await { Err(e) => if !e.is_cancelled() { return 161; }, _ => return 162 }
+    match l.read_owned().await { Ok(g) => if *g == 12 { 0 } else { 163 }, _ => 164 }
 }

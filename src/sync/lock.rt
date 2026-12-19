@@ -107,3 +107,104 @@ impl<'a, T> Deref for RwLockReadGuard<'a, T> {
         unsafe { &*self.data.get() }
     }
 }
+
+use super::shared::Shared;
+
+// An owned handle keeps the original lock in a stable allocation. Borrowed
+// guards and owned guards contend for exactly the same FIFO permits.
+macro_rules! shared_lock {
+    ($lock:ident, $owned:ident) => {
+        #[derive(Drop)]
+        pub struct $owned<T: Drop + 'static> { inner: Shared<'static, $lock<T>> }
+
+        impl<T: Drop + 'static> $lock<T> {
+            pub fn into_owned(self) -> Result<$owned<T>, isize> {
+                match Shared::owned(self) { Ok(inner) => Ok($owned { inner }), Err(e) => Err(e) }
+            }
+        }
+
+        impl<T: Drop + 'static> $owned<T> {
+            pub fn new(value: T) -> Result<Self, isize> {
+                match $lock::new(value) { Ok(lock) => lock.into_owned(), Err(e) => Err(e) }
+            }
+            pub fn clone(&self) -> Self { $owned { inner: self.inner.clone() } }
+        }
+
+        impl<T: Drop + 'static> Deref for $owned<T> {
+            type Target = $lock<T>;
+            fn deref(&self) -> &$lock<T> { &*self.inner }
+        }
+    };
+}
+shared_lock!(Mutex, OwnedMutex);
+shared_lock!(RwLock, OwnedRwLock);
+
+impl<T: Drop + 'static> OwnedRwLock<T> {
+    pub fn with_max_readers(value: T, max: usize) -> Result<Self, isize> {
+        match RwLock::with_max_readers(value, max) { Ok(lock) => lock.into_owned(), Err(e) => Err(e) }
+    }
+}
+
+macro_rules! owned_guard {
+    ($guard:ident, $owner:ident, $accessor:ident, $acquire:ident, $attempt:ident, $count:ident) => {
+        pub struct $guard<T: Drop + 'static> { owner: $owner<T>, held: usize }
+
+        impl<T: Drop + 'static> $owner<T> {
+            pub async fn $acquire(self) -> Result<$guard<T>, AcquireError> {
+                let n = owned_guard!(@count self $count);
+                let held = match self.inner.permits.acquire_many(n).await {
+                    Ok(p) => p.transfer(), Err(e) => return Err(e),
+                };
+                Ok($guard { owner: self, held })
+            }
+
+            pub fn $attempt(self) -> Result<$guard<T>, TryAcquireError> {
+                let n = owned_guard!(@count self $count);
+                let held = match self.inner.permits.try_acquire_many(n) {
+                    Ok(p) => p.transfer(), Err(e) => return Err(e),
+                };
+                Ok($guard { owner: self, held })
+            }
+        }
+
+        impl<T: Drop + 'static> $guard<T> {
+            pub fn $accessor(this: &Self) -> &$owner<T> { &this.owner }
+        }
+
+        impl<T: Drop + 'static> Drop for $guard<T> {
+            fn drop(&mut self) { self.owner.inner.permits.return_held(self.held); }
+        }
+
+        impl<T: Drop + 'static> Deref for $guard<T> {
+            type Target = T;
+            fn deref(&self) -> &T {
+                // Holding at least one permit excludes every other writer.
+                unsafe { &*self.owner.inner.data.get() }
+            }
+        }
+        owned_guard!(@exclusive $guard $count);
+    };
+    (@count $this:ident write) => { $this.inner.max };
+    (@count $this:ident $mode:ident) => { 1usize };
+    (@exclusive $guard:ident read) => {};
+    (@exclusive $guard:ident $mode:ident) => {
+        impl<T: Drop + 'static> DerefMut for $guard<T> {
+            fn deref_mut(&mut self) -> &mut T {
+                // Mutex and write guards own all permits during this borrow.
+                unsafe { &mut *self.owner.inner.data.get() }
+            }
+        }
+    };
+}
+owned_guard!(OwnedMutexGuard, OwnedMutex, mutex, lock_owned, try_lock_owned, lock);
+owned_guard!(OwnedRwLockReadGuard, OwnedRwLock, rwlock, read_owned, try_read_owned, read);
+owned_guard!(OwnedRwLockWriteGuard, OwnedRwLock, rwlock, write_owned, try_write_owned, write);
+
+impl<T: Drop + 'static> OwnedRwLockWriteGuard<T> {
+    pub fn downgrade(mut self) -> OwnedRwLockReadGuard<T> {
+        // Keep one permit through the transition. Drop returns only the
+        // excess so a waiting writer cannot run between these guards.
+        self.held -= 1;
+        OwnedRwLockReadGuard { owner: self.owner.clone(), held: 1 }
+    }
+}
