@@ -2,6 +2,9 @@
 //! all permits, so newly arriving readers cannot take its place.
 use core::ops::{Deref, DerefMut};
 use core::UnsafeCell;
+mod mapped;
+pub use mapped::{MappedMutexGuard, RwLockMappedWriteGuard, OwnedMappedMutexGuard,
+    OwnedRwLockMappedWriteGuard, OwnedRwLockReadGuard};
 use super::{Semaphore, SemaphorePermit, AcquireError, TryAcquireError};
 
 #[derive(Drop)]
@@ -68,14 +71,20 @@ impl<T> RwLock<T> {
 
     pub fn try_read(&self) -> Result<RwLockReadGuard<'_, T>, TryAcquireError> {
         match self.permits.try_acquire() {
-            Ok(permit) => Ok(RwLockReadGuard { data: &self.data, permit }),
+            Ok(permit) => {
+                // The reader permit excludes writes until the guard drops.
+                Ok(RwLockReadGuard { data: unsafe { &*self.data.get() }, permit })
+            },
             Err(e) => Err(e),
         }
     }
 
     pub async fn read(&self) -> Result<RwLockReadGuard<'_, T>, AcquireError> {
         match self.permits.acquire().await {
-            Ok(permit) => Ok(RwLockReadGuard { data: &self.data, permit }),
+            Ok(permit) => {
+                // The reader permit excludes writes until the guard drops.
+                Ok(RwLockReadGuard { data: unsafe { &*self.data.get() }, permit })
+            },
             Err(e) => Err(e),
         }
     }
@@ -98,13 +107,12 @@ impl<T> RwLock<T> {
 pub type RwLockWriteGuard<'a, T> = MutexGuard<'a, T>;
 
 #[derive(Drop)]
-pub struct RwLockReadGuard<'a, T> { data: &'a UnsafeCell<T>, permit: SemaphorePermit<'a> }
+pub struct RwLockReadGuard<'a, T> { data: &'a T, permit: SemaphorePermit<'a> }
 
 impl<'a, T> Deref for RwLockReadGuard<'a, T> {
     type Target = T;
     fn deref(&self) -> &T {
-        // This permit excludes all writers for the lifetime of the borrow.
-        unsafe { &*self.data.get() }
+        self.data
     }
 }
 
@@ -147,15 +155,13 @@ impl<T: Drop + 'static> OwnedRwLock<T> {
 
 macro_rules! owned_guard {
     ($guard:ident, $owner:ident, $accessor:ident, $acquire:ident, $attempt:ident, $count:ident) => {
-        pub struct $guard<T: Drop + 'static> { owner: $owner<T>, held: usize }
-
         impl<T: Drop + 'static> $owner<T> {
             pub async fn $acquire(self) -> Result<$guard<T>, AcquireError> {
                 let n = owned_guard!(@count self $count);
                 let held = match self.inner.permits.acquire_many(n).await {
                     Ok(p) => p.transfer(), Err(e) => return Err(e),
                 };
-                Ok($guard { owner: self, held })
+                Ok($guard::new(self, held))
             }
 
             pub fn $attempt(self) -> Result<$guard<T>, TryAcquireError> {
@@ -163,11 +169,20 @@ macro_rules! owned_guard {
                 let held = match self.inner.permits.try_acquire_many(n) {
                     Ok(p) => p.transfer(), Err(e) => return Err(e),
                 };
-                Ok($guard { owner: self, held })
+                Ok($guard::new(self, held))
             }
         }
 
+        owned_guard!(@exclusive $guard $owner $accessor $count);
+    };
+    (@count $this:ident write) => { $this.inner.max };
+    (@count $this:ident $mode:ident) => { 1usize };
+    (@exclusive $guard:ident $owner:ident $accessor:ident read) => {};
+    (@exclusive $guard:ident $owner:ident $accessor:ident $mode:ident) => {
+        pub struct $guard<T: Drop + 'static> { owner: $owner<T>, held: usize }
+
         impl<T: Drop + 'static> $guard<T> {
+            fn new(owner: $owner<T>, held: usize) -> Self { $guard { owner, held } }
             pub fn $accessor(this: &Self) -> &$owner<T> { &this.owner }
         }
 
@@ -182,12 +197,6 @@ macro_rules! owned_guard {
                 unsafe { &*self.owner.inner.data.get() }
             }
         }
-        owned_guard!(@exclusive $guard $count);
-    };
-    (@count $this:ident write) => { $this.inner.max };
-    (@count $this:ident $mode:ident) => { 1usize };
-    (@exclusive $guard:ident read) => {};
-    (@exclusive $guard:ident $mode:ident) => {
         impl<T: Drop + 'static> DerefMut for $guard<T> {
             fn deref_mut(&mut self) -> &mut T {
                 // Mutex and write guards own all permits during this borrow.
@@ -205,6 +214,6 @@ impl<T: Drop + 'static> OwnedRwLockWriteGuard<T> {
         // Keep one permit through the transition. Drop returns only the
         // excess so a waiting writer cannot run between these guards.
         self.held -= 1;
-        OwnedRwLockReadGuard { owner: self.owner.clone(), held: 1 }
+        OwnedRwLockReadGuard::new(self.owner.clone(), 1)
     }
 }

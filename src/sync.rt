@@ -48,7 +48,9 @@ mod semaphore;
 pub use semaphore::{OwnedSemaphore, OwnedSemaphorePermit, Semaphore, SemaphorePermit, Acquire, AcquireError, TryAcquireError};
 
 mod lock;
+pub use lock::{MappedMutexGuard, RwLockMappedWriteGuard};
 pub use lock::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+pub use lock::{OwnedMappedMutexGuard, OwnedRwLockMappedWriteGuard};
 pub use lock::{OwnedMutex, OwnedMutexGuard, OwnedRwLock, OwnedRwLockReadGuard, OwnedRwLockWriteGuard};
 pub mod mpsc;
 pub mod oneshot;

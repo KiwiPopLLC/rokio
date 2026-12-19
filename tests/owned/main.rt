@@ -1,3 +1,4 @@
+mod mapped;
 //! Move all four channel types across dynamically spawned tasks.
 use core::Option;
 use rokio::sync::{watch, broadcast, oneshot, mpsc};
@@ -114,6 +115,7 @@ async fn nested() -> u8 {
 }
 
 async fn run() -> u8 {
+    let mapped_rc = mapped::run().await; if mapped_rc != 0 { return mapped_rc; }
     let weak_rc = weak_senders().await;
     if weak_rc != 0 { return weak_rc; }
     let rc = permits().await;

@@ -1042,6 +1042,39 @@ the same queue and cancellation rules. A write guard's `downgrade()` holds
 one reader permit throughout the transition. These handles cannot be
 shared across OS threads. See [the cancellation tests](tests/owned/main.rt).
 
+### Mapping lock guards
+
+Use `map` to narrow a guard to one part of the protected value. The
+result holds the original permits until dropped, including across an
+await or task cancellation. Mapping again narrows the same guard.
+
+```rust
+use rokio::sync::{MutexGuard, MappedMutexGuard};
+
+fn second(pair: &mut [u32; 2]) -> &mut u32 { &mut pair[1] }
+
+fn project<'a>(g: MutexGuard<'a, [u32; 2]>) -> MappedMutexGuard<'a, u32> {
+    MutexGuard::map(g, second)
+}
+```
+
+Borrowed and owned mutex and write guards take a noncapturing
+`fn(&mut T) -> &mut U`. Read guards take `fn(&T) -> &U`. Use
+`try_map` with a callback returning `core::Option` of the reference.
+`None` yields `Err(original_guard)` with the lock still held, including
+any mutations the callback made. The target must be sized. An owned
+target must also be static. Owned guards keep the lock allocation alive
+even after every external handle is dropped.
+
+Borrowed and owned write guards support `downgrade`, `downgrade_map`
+and `try_downgrade_map`. The mapping callback borrows the value immutably
+while the lock is still exclusive. Success keeps one reader permit and
+releases the rest. Failure keeps the exclusive guard. Mapped write guards
+cannot be downgraded. Rokio retains its borrowed `RwLockWriteGuard` alias
+for `MutexGuard`, so the same downgrade operations also work on a borrowed
+mutex and keep its only permit. See [the mapping tests](tests/owned/mapped.rt)
+for queued writers, nested projections and cancellation.
+
 `sync::OwnedNotify::new()` and `Notify::into_owned()` allocate a shared
 notification handle for tasks on the same driver. Move a clone into
 `notified_owned()` to create a `sync::futures::OwnedNotified` without a
