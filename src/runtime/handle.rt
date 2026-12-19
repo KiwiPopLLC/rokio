@@ -1,0 +1,77 @@
+//! Handles identify a specific current-thread runtime. A handle does not
+//! keep the driver running or grant access to a later runtime.
+use crate::task::{dynamic, blocking, JoinHandle, BlockingJoinHandle};
+use core::UnsafeCell;
+
+#[derive(Copy, Drop)]
+pub struct Id { value: u64 }
+impl Id {
+    pub fn as_u64(&self) -> u64 { self.value }
+}
+
+#[derive(Copy, Drop)]
+pub enum RuntimeFlavor { CurrentThread }
+
+#[derive(Copy, Drop)]
+pub struct TryCurrentError {}
+impl TryCurrentError {
+    pub fn is_missing_context(&self) -> bool { true }
+    pub fn is_thread_local_destroyed(&self) -> bool { false }
+}
+
+static LAST: UnsafeCell<u64> = UnsafeCell::new(0);
+
+#[derive(Copy, Drop)]
+pub struct Handle { id: Id }
+
+impl Handle {
+    pub(super) fn new() -> Self {
+        // Like the driver queue, runtime construction is confined to
+        // the driver thread. Native callbacks cannot enter runtime APIs.
+        let n = unsafe { &mut *LAST.get() };
+        *n += 1;
+        Handle { id: Id { value: *n } }
+    }
+
+    pub fn try_current() -> Result<Self, TryCurrentError> {
+        let value = dynamic::current_runtime();
+        if value == 0 { return Err(TryCurrentError {}); }
+        Ok(Handle { id: Id { value } })
+    }
+
+    pub fn current() -> Result<Self, TryCurrentError> { Handle::try_current() }
+    pub fn clone(&self) -> Self { *self }
+    pub fn id(&self) -> Id { self.id }
+    pub fn runtime_flavor(&self) -> RuntimeFlavor { RuntimeFlavor::CurrentThread }
+    pub fn metrics(&self) -> RuntimeMetrics { RuntimeMetrics { handle: *self } }
+    fn active(&self) -> bool { self.id.value == dynamic::current_runtime() }
+
+    pub fn spawn<F: Future + Drop + 'static>(&self, future: F) -> JoinHandle<F::Output>
+        where F::Output: Drop + 'static {
+        if !self.active() { return dynamic::inactive(); }
+        dynamic::spawn(future)
+    }
+
+    /// Safety: the same thread isolation requirements as task::spawn_blocking.
+    pub unsafe fn spawn_blocking<A: Drop + 'static, T: Drop + 'static>(
+        &self, work: fn(A) -> T, arg: A,
+    ) -> BlockingJoinHandle<A, T> {
+        if !self.active() { return blocking::failed(dynamic::inactive_error()); }
+        unsafe { blocking::spawn_blocking(work, arg) }
+    }
+}
+
+#[derive(Copy, Drop)]
+pub struct RuntimeMetrics { handle: Handle }
+impl RuntimeMetrics {
+    pub fn num_workers(&self) -> usize { 1 }
+    pub fn num_alive_tasks(&self) -> usize {
+        if self.handle.active() { dynamic::alive() } else { 0 }
+    }
+    fn pool(&self) -> (usize, usize, usize) {
+        if self.handle.active() { blocking::snapshot() } else { (0, 0, 0) }
+    }
+    pub fn num_blocking_threads(&self) -> usize { self.pool().0 }
+    pub fn num_idle_blocking_threads(&self) -> usize { self.pool().1 }
+    pub fn blocking_queue_depth(&self) -> usize { self.pool().2 }
+}

@@ -31,17 +31,49 @@ impl<G: Tasks + Drop, F: Future<Output = ()> + Drop> Tasks for Group<G, F> {
 }
 
 #[derive(Drop)]
-pub struct Runtime<G> { tasks: G }
+pub struct Runtime<G> { tasks: G, blocking: usize, keep_alive: u64, handle: Handle }
+
+mod handle;
+pub use handle::{Handle, Id, RuntimeFlavor, RuntimeMetrics, TryCurrentError};
+
+#[derive(Drop)]
+pub struct Builder { blocking: usize, keep_alive: u64 }
+
+impl Builder {
+    pub fn new_current_thread() -> Self { Builder { blocking: 64, keep_alive: 10000000000 } }
+
+    /// I/O and time are always available on Rokio's driver.
+    pub fn enable_all(&mut self) -> &mut Self { self }
+
+    pub fn thread_keep_alive(&mut self, duration: crate::time::Duration) -> &mut Self {
+        self.keep_alive = duration.as_nanos();
+        self
+    }
+
+    pub fn max_blocking_threads(&mut self, limit: usize) -> &mut Self {
+        self.blocking = limit;
+        self
+    }
+
+    pub fn build(&mut self) -> Result<Runtime<Empty>, isize> {
+        if self.blocking == 0 || self.blocking > 64 { return Err(-22); }
+        Ok(Runtime { tasks: Empty {}, handle: Handle::new(), blocking: self.blocking, keep_alive: self.keep_alive })
+    }
+}
 
 async fn finished() {}
 
 impl Runtime<Empty> {
-    pub fn new() -> Runtime<Empty> { Runtime { tasks: Empty {} } }
+    pub fn new() -> Runtime<Empty> { Runtime { tasks: Empty {}, handle: Handle::new(), blocking: 64, keep_alive: 10000000000 } }
 }
 
 impl<G: Tasks + Drop> Runtime<G> {
+    pub fn handle(&self) -> &Handle { &self.handle }
+    pub fn metrics(&self) -> RuntimeMetrics { self.handle.metrics() }
+
     pub fn spawn<F: Future<Output = ()> + Drop>(self, f: F) -> Runtime<Group<G, F>> {
-        Runtime { tasks: Group { earlier: self.tasks, newest: task(f) } }
+        Runtime { handle: self.handle, blocking: self.blocking, keep_alive: self.keep_alive,
+            tasks: Group { earlier: self.tasks, newest: task(f) } }
     }
 
     /// Wait for every task in this group.
@@ -57,10 +89,11 @@ impl<G: Tasks + Drop> Runtime<G> {
     fn drive<F: Future + Drop>(self, root: F, drain: bool) -> Result<F::Output, isize> {
         let ep = unsafe { os::epoll_create1(524288) };
         if ep < 0 { return Err(ep); }
-        if !dynamic::enter() {
+        if !dynamic::enter(self.handle.id().as_u64()) {
             unsafe { os::close(ep as u32); }
             return Err(-35);
         }
+        crate::task::blocking::start(self.blocking, self.keep_alive);
         let mut turn = Turn::start(ep as u32);
         let mut tasks = self.tasks;
         let mut main = task(root);

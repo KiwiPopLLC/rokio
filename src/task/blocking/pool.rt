@@ -1,0 +1,166 @@
+//! One FIFO per active runtime. Only the driver submits. A worker takes
+//! ownership of a job before invoking it, outside the pool lock.
+use core::{UnsafeCell, worker};
+
+#[derive(Copy, Drop)]
+struct Work { ptr: *mut u8, run: fn(*mut u8) }
+fn empty(_ptr: *mut u8) {}
+
+struct Pool {
+    queue: [Work; 128],
+    head: usize,
+    len: usize,
+    busy: usize,
+    threads: usize,
+    limit: usize,
+    keep_alive: u64,
+    closing: bool,
+}
+
+static POOL: UnsafeCell<Pool> = UnsafeCell::new(Pool {
+    queue: [Work { ptr: 0 as *mut u8, run: empty }; 128],
+    head: 0, len: 0, busy: 0, threads: 0, limit: 0, keep_alive: 0, closing: true,
+});
+static LOCK: UnsafeCell<u32> = UnsafeCell::new(0);
+static READY: UnsafeCell<u32> = UnsafeCell::new(0);
+static STOPPED: UnsafeCell<u32> = UnsafeCell::new(1);
+
+// 0 unlocked, 1 uncontended, 2 possibly contended. A waking waiter
+// acquires with 2 so that unlock hands off to the next sleeper.
+struct Guard {}
+fn lock() -> Guard {
+    let p = LOCK.get();
+    unsafe {
+        if worker::compare_exchange(p, 0, 1) == 0 { return Guard {}; }
+        loop {
+            if worker::compare_exchange(p, 0, 2) == 0 { return Guard {}; }
+            worker::compare_exchange(p, 1, 2);
+            worker::wait(p, 2);
+        }
+    }
+}
+
+impl Guard {
+    fn get(&mut self) -> &mut Pool {
+        // The sole guard bounds this borrow. All pool fields are protected.
+        unsafe { &mut *POOL.get() }
+    }
+}
+
+impl Drop for Guard {
+    fn drop(&mut self) {
+        let p = LOCK.get();
+        unsafe {
+            if worker::compare_exchange(p, 1, 0) != 1 {
+                worker::store(p, 0);
+                worker::wake(p, 1);
+            }
+        }
+    }
+}
+
+pub(crate) fn start(limit: usize, keep_alive: u64) {
+    // The preceding runtime drained all jobs before releasing the driver.
+    let mut guard = lock();
+    let state = guard.get();
+    state.limit = limit;
+    state.keep_alive = keep_alive;
+    state.closing = false;
+    unsafe { worker::store(READY.get(), 0); }
+}
+
+/// The caller transfers one live job reference on success. The callback
+/// matches its original type and must call completed once before returning.
+pub(super) unsafe fn submit(ptr: *mut u8, run: fn(*mut u8)) -> bool {
+    let mut guard = lock();
+    let state = guard.get();
+    if state.closing || state.len + state.busy >= 128 { return false; }
+    if state.threads < state.limit && state.len + state.busy >= state.threads {
+        // The argument is a permanent word. The new worker must acquire
+        // this lock before touching the queue. No task callback runs here.
+        if unsafe { worker::spawn(serve, READY.get(), 0) } {
+            state.threads += 1;
+            unsafe { worker::store(STOPPED.get(), 0); }
+        } else if state.threads == 0 {
+            return false;
+        }
+    }
+    let tail = (state.head + state.len) % 128;
+    state.queue[tail] = Work { ptr, run };
+    state.len += 1;
+    unsafe { worker::store(READY.get(), 1); }
+    worker::wake(READY.get(), 1);
+    true
+}
+
+enum Action { Run(Work), Park(u64), Stop }
+
+fn take(expired: bool) -> Action {
+    let mut guard = lock();
+    let state = guard.get();
+    if state.len != 0 {
+        let head = state.head;
+        let item = state.queue[head];
+        state.queue[head] = Work { ptr: 0 as *mut u8, run: empty };
+        state.head = (head + 1) % 128;
+        state.len -= 1;
+        state.busy += 1;
+        if state.len == 0 && !state.closing { unsafe { worker::store(READY.get(), 0); } }
+        return Action::Run(item);
+    }
+    // Retire only under the queue lock. An arriving job either keeps
+    // this worker alive or observes a free slot and starts a new one.
+    if !expired && !state.closing && state.keep_alive > 0 { return Action::Park(state.keep_alive); }
+    state.threads -= 1;
+    if state.threads == 0 {
+        unsafe { worker::store(STOPPED.get(), 1); }
+        worker::wake_all(STOPPED.get());
+    }
+    Action::Stop
+}
+
+unsafe fn serve(ready: *mut u32) {
+    let mut expired = false;
+    loop {
+        match take(expired) {
+            Action::Run(item) => {
+                expired = false;
+                (item.run)(item.ptr);
+            },
+            // READY stays set while work is available or shutdown is
+            // underway. The expected-value wait closes the wake-up race.
+            Action::Park(nanos) => {
+                // Instant uses only a stack-local clock_gettime call.
+                let start = crate::time::Instant::now();
+                unsafe { worker::timed_wait(ready, 0, nanos); }
+                expired = start.elapsed().as_nanos() >= nanos;
+            },
+            Action::Stop => return,
+        }
+    }
+}
+
+pub(super) fn completed() {
+    let mut guard = lock();
+    guard.get().busy -= 1;
+}
+
+pub(crate) fn drain() {
+    {
+        let mut guard = lock();
+        guard.get().closing = true;
+        unsafe { worker::store(READY.get(), 1); }
+    }
+    worker::wake_all(READY.get());
+    unsafe {
+        while worker::load(STOPPED.get()) == 0 { worker::wait(STOPPED.get(), 0); }
+    }
+}
+
+pub(crate) fn snapshot() -> (usize, usize, usize) {
+    let mut guard = lock();
+    let state = guard.get();
+    let occupied = state.busy + state.len;
+    let idle = if occupied >= state.threads { 0 } else { state.threads - occupied };
+    (state.threads, idle, state.len)
+}

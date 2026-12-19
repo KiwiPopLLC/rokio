@@ -53,6 +53,8 @@ struct Queue {
     head: *mut Header,
     tail: *mut Header,
     len: usize,
+    runtime: u64,
+    alive: usize,
     running: bool,
     closing: bool,
     changed: bool,
@@ -63,7 +65,7 @@ struct Queue {
 
 static CURRENT: UnsafeCell<Queue> = UnsafeCell::new(Queue {
     head: 0 as *mut Header, tail: 0 as *mut Header, len: 0,
-    running: false, closing: false, changed: false, current: Id { value: 0 }, last: 0, completed: 0,
+    runtime: 0, alive: 0, running: false, closing: false, changed: false, current: Id { value: 0 }, last: 0, completed: 0,
 });
 
 // Only the single active driver sets the current ID. Copy it without
@@ -81,9 +83,22 @@ pub fn id() -> Result<Id, isize> {
     match try_id() { core::Option::Some(value) => Ok(value), _ => Err(-6) }
 }
 
-pub(crate) fn enter() -> bool {
+pub(crate) fn current_runtime() -> u64 {
+    // No reference into the driver survives this lookup.
+    let q = unsafe { &*CURRENT.get() };
+    if q.running && !q.closing { q.runtime } else { 0 }
+}
+
+pub(crate) fn alive() -> usize {
+    // Count a task while it is temporarily unlinked during polling.
+    // An unread result can also set the current ID after task completion.
+    unsafe { (*CURRENT.get()).alive }
+}
+
+pub(crate) fn enter(runtime: u64) -> bool {
     let q = unsafe { &mut *CURRENT.get() };
     if q.running { return false; }
+    q.runtime = runtime;
     q.running = true;
     q.changed = false;
     true
@@ -151,6 +166,7 @@ fn poll_job<F, T>(p: *mut Header, turn: &mut Turn, closing: bool) -> bool
     let previous = switch_id(unsafe { (*p).id });
     let done = poll_frame::<F, T>(p, turn, closing);
     switch_id(previous);
+    if done { unsafe { (*CURRENT.get()).alive -= 1; } }
     done
 }
 
@@ -232,6 +248,14 @@ pub(crate) fn shutdown(turn: &mut Turn) {
 pub struct JoinHandle<T: Drop> { ptr: *mut Shared<T>, error: JoinError }
 pub struct AbortHandle { ptr: *mut Header, id: Id }
 
+pub(crate) fn inactive<T: Drop>() -> JoinHandle<T> {
+    failed(Id { value: 0 }, -125)
+}
+
+pub(crate) fn inactive_error() -> JoinError {
+    JoinError { id: Id { value: 0 }, code: -125 }
+}
+
 fn failed<T: Drop>(id: Id, code: isize) -> JoinHandle<T> {
     JoinHandle { ptr: 0 as *mut Shared<T>, error: JoinError { id, code } }
 }
@@ -262,7 +286,10 @@ pub fn spawn<F: Future + Drop + 'static>(future: F) -> JoinHandle<F::Output>
     // The fresh mapping is private, page aligned and large enough for the
     // concrete job. This is the only move of the frame before its first poll.
     unsafe { mem::store(p as *mut Job<F, F::Output>, Job { shared, frame: task(future) }); }
-    unsafe { (*CURRENT.get()).changed = true; }
+    unsafe {
+        (*CURRENT.get()).changed = true;
+        (*CURRENT.get()).alive += 1;
+    }
     push(p as *mut Header);
     JoinHandle { ptr: p as *mut Shared<F::Output>, error: JoinError { id, code: -125 } }
 }

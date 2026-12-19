@@ -1,3 +1,4 @@
+use rokio::runtime::{Builder, Handle, RuntimeFlavor};
 use core::{worker, UnsafeCell};
 use rokio::task::{spawn_blocking, yield_now};
 use rokio::time::timeout;
@@ -58,7 +59,14 @@ async fn exercise() -> u8 {
 }
 
 pub fn run() -> u8 {
-    match rokio::block_on(saturation()) { Ok(0) => {}, Ok(n) => return n, _ => return 81 }
+    let idle = retirement(); if idle != 0 { return idle; }
+    let rc = handles(); if rc != 0 { return rc; }
+    let mut builder = rokio::runtime::Builder::new_current_thread();
+    match builder.max_blocking_threads(0).build() { Err(-22) => {}, _ => return 82 }
+    match builder.max_blocking_threads(65).build() { Err(-22) => {}, _ => return 83 }
+    let rt = match builder.enable_all().max_blocking_threads(1).build() { Ok(rt) => rt, _ => return 84 };
+    match rt.spawn(yield_now()).block_on(saturation()) { Ok(0) => {}, Ok(n) => return n, _ => return 81 }
+    if unsafe { worker::load(ORDER.get()) } != 126 { return 85; }
     let outside = unsafe { spawn_blocking(increment, 7) };
     match rokio::block_on(outside) {
         Ok(Err(e)) => if e.raw_os_error() != -6 { return 74; }, _ => return 75,
@@ -77,18 +85,133 @@ fn hold(n: u32) -> u32 {
     n
 }
 
+static ORDER: UnsafeCell<u32> = UnsafeCell::new(0);
+fn ordered(expected: u32) -> u32 {
+    let p = ORDER.get();
+    if unsafe { worker::compare_exchange(p, expected, expected + 1) } != expected {
+        unsafe { worker::store(p, 999); }
+    }
+    expected
+}
+
 async fn saturation() -> u8 {
+    // With a one-thread builder the first job gates every later job.
+    let first = unsafe { spawn_blocking(hold, 42) };
+    let canceled = unsafe { spawn_blocking(ordered, 500) };
+    canceled.abort();
     let mut i = 0u32;
-    while i < 64 {
-        let handle = unsafe { spawn_blocking(hold, i) };
+    while i < 126 {
+        let handle = unsafe { spawn_blocking(ordered, i) };
         if handle.is_finished() { break; }
         i += 1;
     }
     let extra = unsafe { spawn_blocking(increment, 0) };
     let rejected = extra.is_finished();
-    // Release detached workers on every exit, including resource failures.
+    let no_progress = unsafe { worker::load(ORDER.get()) } == 0;
+    // Release the worker on every exit, including resource failures.
     unsafe { worker::store(HOLD.get(), 1); }
     worker::wake_all(HOLD.get());
-    if i != 64 || !rejected { return 78; }
+    if i != 126 || !rejected || !no_progress { return 78; }
+    match first.await { Ok(42) => {}, _ => return 86 }
+    match canceled.await { Err(e) => if !e.is_cancelled() { return 87; }, _ => return 88 }
     match extra.await { Err(e) => if e.raw_os_error() == -11 { 0 } else { 79 }, _ => 80 }
+}
+
+static BLOCKED: UnsafeCell<u32> = UnsafeCell::new(0);
+
+fn barrier(n: u32) -> u32 {
+    unsafe {
+        worker::store(BLOCKED.get(), 1);
+        while worker::load(BLOCKED.get()) == 1 { worker::wait(BLOCKED.get(), 1); }
+    }
+    n
+}
+
+async fn count() -> usize {
+    match Handle::current() { Ok(h) => h.metrics().num_alive_tasks(), _ => 999 }
+}
+
+async fn inspect(h: Handle) -> u8 {
+    let current = match Handle::try_current() { Ok(h) => h, _ => return 101 };
+    if h.id().as_u64() != current.id().as_u64() { return 102; }
+    match h.runtime_flavor() { RuntimeFlavor::CurrentThread => {} }
+    let m = h.metrics();
+    if m.num_workers() != 1 || m.num_blocking_threads() != 0 { return 103; }
+    let child = h.spawn(count());
+    if m.num_alive_tasks() != 1 { return 104; }
+    match child.await { Ok(1) => {}, _ => return 105 }
+    if m.num_alive_tasks() != 0 { return 106; }
+    let first = unsafe { h.spawn_blocking(barrier, 4) };
+    while unsafe { worker::load(BLOCKED.get()) } == 0 {
+        if first.is_finished() { return 107; }
+        yield_now().await;
+    }
+    let canceled = unsafe { h.spawn_blocking(increment, 4) };
+    canceled.abort();
+    let next = unsafe { h.spawn_blocking(increment, 5) };
+    let queued = m.num_blocking_threads() == 1 && m.num_idle_blocking_threads() == 0
+        && m.blocking_queue_depth() == 2;
+    unsafe { worker::store(BLOCKED.get(), 2); }
+    worker::wake_all(BLOCKED.get());
+    if !queued { return 108; }
+    match first.await { Ok(4) => {}, _ => return 109 }
+    match canceled.await { Err(e) => if !e.is_cancelled() { return 110; }, _ => return 111 }
+    match next.await { Ok(6) => {}, _ => return 112 }
+    let mut n = 0u32;
+    while n < 200 {
+        let work = unsafe { h.spawn_blocking(increment, n) };
+        match work.await { Ok(v) => if v != n + 1 { return 113; }, _ => return 114 }
+        n += 1;
+    }
+    if m.blocking_queue_depth() != 0 || m.num_blocking_threads() != 1 || m.num_idle_blocking_threads() != 1 {
+        return 115;
+    }
+    0
+}
+
+async fn stale(h: Handle) -> u8 {
+    let current = match Handle::current() { Ok(h) => h, _ => return 116 };
+    if current.id().as_u64() == h.id().as_u64() { return 117; }
+    match h.spawn(count()).await { Err(e) => if !e.is_cancelled() { return 118; }, _ => return 119 }
+    let worker = unsafe { h.spawn_blocking(increment, 41) };
+    match worker.await { Err(e) => if !e.is_cancelled() { return 120; }, _ => return 121 }
+    0
+}
+
+fn handles() -> u8 {
+    match Handle::try_current() {
+        Err(e) => if !e.is_missing_context() || e.is_thread_local_destroyed() { return 122; },
+        _ => return 123,
+    }
+    let mut builder = Builder::new_current_thread();
+    let rt = match builder.max_blocking_threads(1).build() { Ok(rt) => rt, _ => return 124 };
+    let h = rt.handle().clone();
+    match rt.block_on(inspect(h)) { Ok(0) => {}, Ok(e) => return e, _ => return 125 }
+    if h.metrics().num_blocking_threads() != 0 { return 126; }
+    match rokio::block_on(stale(h)) { Ok(rc) => rc, _ => 127 }
+}
+
+async fn reuse() -> u8 {
+    let h = match Handle::current() { Ok(h) => h, _ => return 130 };
+    let mut i = 0u32;
+    while i < 4 {
+        let job = unsafe { h.spawn_blocking(increment, i) };
+        match job.await { Ok(v) => if v != i + 1 { return 131; }, _ => return 132 }
+        let mut retry = 0usize;
+        while h.metrics().num_blocking_threads() != 0 {
+            if retry == 100 { return 133; }
+            rokio::time::sleep(1).await;
+            retry += 1;
+        }
+        i += 1;
+    }
+    0
+}
+
+fn retirement() -> u8 {
+    let mut builder = Builder::new_current_thread();
+    let rt = match builder.thread_keep_alive(rokio::time::Duration::from_millis(2)).build() {
+        Ok(rt) => rt, _ => return 134,
+    };
+    match rt.block_on(reuse()) { Ok(n) => n, _ => 135 }
 }

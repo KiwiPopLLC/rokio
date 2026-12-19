@@ -186,6 +186,10 @@ pub mod worker {
     pub unsafe fn compare_exchange<T>(target: *mut T, expected: T, new: T) -> T;
     #[intrinsic = "wait"]
     pub unsafe fn wait(word: *const u32, expected: u32);
+    #[intrinsic = "wait"]
+    pub unsafe fn timed_wait(word: *const u32, expected: u32, nanoseconds: u64);
     #[intrinsic = "wake"]
     pub fn wake_all(word: *const u32);
+    #[intrinsic = "wake"]
+    pub fn wake(word: *const u32, count: u32);
 }

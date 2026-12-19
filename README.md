@@ -123,6 +123,8 @@ The [TCP test](tests/net/main.rt) uses these paths together.
 | Import from Rokio | Operations | Current Rattle behavior |
 | --- | --- | --- |
 | `runtime::Runtime` | `new`, `spawn`, `block_on` | Scoped groups with a single driver thread |
+| `runtime::Builder` | `new_current_thread`, `max_blocking_threads`, `thread_keep_alive`, `build` | One async driver and a bounded blocking pool |
+| `runtime::Handle` | `try_current`, `spawn`, `spawn_blocking`, `metrics` | Submissions require an active matching runtime |
 | `task::spawn` | `spawn(future)`, `JoinHandle`, `AbortHandle`, `JoinError` | Runtime-owned tasks on the current thread |
 | `task::try_id`, `task::id` | Current spawned task during poll, cancellation and unread output destruction | Outside a spawned task (including the root of `block_on`), returns `None` or `Err(-6)` respectively. The bootstrap has no panic unwinding. |
 | `task::yield_now` | `yield_now().await` | Yield for one turn |
@@ -484,8 +486,8 @@ destination referring to the same inode with `-22`.
 Each file allows one outstanding read or write. `max_buf_size()` defaults
 to 8192 bytes. `set_max_buf_size(n)` accepts 1 through 8192 and returns
 `-22` otherwise. `try_clone` inherits the limit. Each transfer uses a
-native worker, an owned buffer and a duplicate descriptor. Small limits
-increase thread and descriptor overhead. The kernel offset is shared, so
+pooled worker, an owned buffer and a duplicate descriptor. Small limits
+increase scheduling and descriptor overhead. The kernel offset is shared, so
 coordinate concurrent use of clones.
 
 Canceling a read retains its data for a retry on that handle. A smaller
@@ -531,13 +533,55 @@ instead of a capturing closure. Both input and output must be static.
 `BlockingJoinHandle<A, T>` provides `id`, `is_finished` and `abort`.
 Async futures continue to run on one driver thread.
 
-Each job has a native thread, an eventfd and one page-rounded mapping.
-Up to 64 jobs may run concurrently. There is no waiting queue or worker
-reuse. Exhausting slots or failing to start a native thread returns a join
-error with code `-11`. Spawning outside the runtime returns `-6`. The
-[worker tests](tests/spawn/blocking.rt) need room for 64 native threads.
-They check simultaneous progress, cancellation, capacity, join errors,
-detached cleanup and shutdown. Builds require the updated bootstrap core.
+### Configuring the pool
+
+```rattle
+use rokio::runtime::{Builder, Handle};
+use rokio::time::Duration;
+
+async fn check() -> u8 {
+    let h = match Handle::try_current() { Ok(h) => h, Err(_) => return 1 };
+    if h.metrics().num_workers() == 1 { 0 } else { 2 }
+}
+
+fn main() -> u8 {
+    let mut builder = Builder::new_current_thread();
+    let rt = match builder.enable_all().max_blocking_threads(4)
+        .thread_keep_alive(Duration::from_secs(5)).build() {
+        Ok(rt) => rt, Err(_) => return 3,
+    };
+    match rt.block_on(check()) { Ok(code) => code, Err(_) => 4 }
+}
+```
+
+Blocking workers start on demand and retire after ten idle seconds by
+default. Set the thread limit from 1 to 64 (default 64). Invalid limits
+return `-22` from `build`. I/O and timers are always enabled.
+The pool admits up to 128 jobs including running callbacks. Excess work
+or failure to start the first worker yields join error `-11`. An existing
+worker can service the FIFO if starting another worker fails. Each job
+owns an eventfd and a page-rounded mapping. Aborting queued work skips
+its callback when dequeued. Shutdown drains accepted jobs including
+detached ones. Tokio can discard queued nonmandatory work on shutdown.
+
+`Runtime::handle()` borrows the runtime's identity. Clone it to keep a
+handle across `block_on`. `Handle::current` and `try_current` both return
+a result because Rokio reports missing context without panicking. A
+handle can spawn only while its own driver is active. Before startup
+or after shutdown a handle returns canceled joins. Direct
+`task::spawn_blocking` outside a runtime returns `-6`. Runtime construction
+and handle access are confined to the driver thread.
+
+`metrics()` reports the single async worker and the live dynamically
+spawned tasks, excluding the root and statically scoped group. The
+blocking thread count, idle count and queue depth are separate snapshots.
+These three metrics correspond to Tokio's unstable metrics. Inactive
+handles report zero live tasks and blocking counts.
+
+The [worker tests](tests/spawn/blocking.rt) cover queue capacity, FIFO
+dispatch on one worker, abort before and after startup, idle retirement,
+reuse, stale handles and shutdown. They require the updated bootstrap
+core and enough file descriptors for 128 queued and active jobs.
 
 ## Clocks and deadlines
 

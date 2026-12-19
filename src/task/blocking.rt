@@ -2,10 +2,10 @@
 //! the mapping. Neither holds a reference to the entire job after spawn.
 use super::{dynamic, Id, JoinError};
 use crate::sync::Signal;
-use core::{mem, worker, UnsafeCell};
+use core::{mem, worker};
 
-static ACTIVE: UnsafeCell<u32> = UnsafeCell::new(0);
-const LIMIT: u32 = 64;
+mod pool;
+pub(crate) use pool::{start, drain, snapshot};
 const QUEUED: u32 = 0;
 const RUNNING: u32 = 1;
 const ABORTED: u32 = 2;
@@ -30,30 +30,6 @@ fn pages<A, T>() -> usize {
     let n = mem::size_of::<Job<A, T>>();
     if n > 18446744073709547520 || mem::align_of::<Job<A, T>>() > 4096 { return 0; }
     ((n + 4095) / 4096) * 4096
-}
-
-// Only the driver increments. Any worker can retire, including during spawn.
-fn change(add: bool) -> bool {
-    let p = ACTIVE.get();
-    loop {
-        let before = unsafe { worker::load(p) };
-        if add && before >= LIMIT { return false; }
-        let after = if add { before + 1 } else { before - 1 };
-        if unsafe { worker::compare_exchange(p, before, after) } == before {
-            if after == 0 { worker::wake_all(p); }
-            return true;
-        }
-    }
-}
-
-pub(super) fn drain() {
-    let p = ACTIVE.get();
-    loop {
-        let count = unsafe { worker::load(p) };
-        if count == 0 { return; }
-        // The permanent counter cannot disappear between load and wait.
-        unsafe { worker::wait(p, count); }
-    }
 }
 
 unsafe fn destroy<A: Drop, T: Drop>(p: *mut Job<A, T>) {
@@ -85,19 +61,21 @@ unsafe fn execute<A: Drop, T: Drop>(p: *mut Job<A, T>) {
     }
 }
 
-unsafe fn run<A: Drop, T: Drop>(p: *mut Job<A, T>) {
+fn run<A: Drop, T: Drop>(raw: *mut u8) {
+    // submit pairs this monomorphization with its exact job allocation.
+    let p = raw as *mut Job<A, T>;
     // The worker alone moves input out. DONE publishes the output before
     // signaling epoll. The worker reference keeps the descriptor open.
     unsafe {
         execute(p);
+        pool::completed();
         worker::store(&raw mut (*p).state, DONE);
         (*p).signal.set(true);
         release(p);
     }
-    change(false);
 }
 
-fn failed<A: Drop, T: Drop>(error: JoinError) -> BlockingJoinHandle<A, T> {
+pub(crate) fn failed<A: Drop, T: Drop>(error: JoinError) -> BlockingJoinHandle<A, T> {
     BlockingJoinHandle { job: 0 as *mut Job<A, T>, error }
 }
 
@@ -117,13 +95,8 @@ pub unsafe fn spawn_blocking<A: Drop + 'static, T: Drop + 'static>(
     // exist before the native thread can run, even if it finishes first.
     unsafe {
         mem::store(p, Job { state: QUEUED, released: 0, signal, work, input: Ok(arg), output: Err(()) });
-        if !change(true) {
+        if !pool::submit(p as *mut u8, run::<A, T>) {
             destroy(p);
-            return failed(JoinError { id, code: -11 });
-        }
-        if !worker::spawn(run::<A, T>, p, 0) {
-            destroy(p);
-            change(false);
             return failed(JoinError { id, code: -11 });
         }
     }
