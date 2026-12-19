@@ -5,7 +5,7 @@ use rokio::time::{sleep, timeout};
 async fn later(n: u32, ms: u32) -> u32 { sleep(ms).await; n }
 async fn first() -> u32 { 11 }
 
-async fn checks() -> u8 {
+async fn checks(stale: rokio::runtime::Handle) -> u8 {
     let mut set = JoinSet::new();
     if let Some(_) = set.join_next().await { return 1; }
     let slow = match set.spawn(later(22, 10000)) { Ok(h) => h, Err(_) => return 2 };
@@ -53,9 +53,74 @@ async fn checks() -> u8 {
     };
     yield_now().await;
     if !pending.is_finished() { return 25; }
+    let runtime = match rokio::runtime::Handle::current() { Ok(h) => h, _ => return 26 };
+    match set.spawn_on(first(), &stale) { Err(-125) => {}, _ => return 27 }
+    match set.join_all().await { Ok(v) => if !v.is_empty() { return 28; }, _ => return 29 }
+    let mut batch = JoinSet::new();
+    if let Err(_) = batch.spawn_on(later(22, 5), &runtime) { return 30; }
+    if let Err(_) = batch.spawn(first()) { return 31; }
+    let mut values = match batch.join_all().await { Ok(v) => v, Err(_) => return 32 };
+    if values.len() != 2 { return 33; }
+    match values.get(0) { Some(v) => if *v != 11 { return 34; }, _ => return 35 }
+    match values.get_mut(1) { Some(v) => *v += 1, _ => return 36 }
+    match values.next_back() { Some(23) => {}, _ => return 37 }
+    if let Some(_) = values.get(1) { return 38; }
+    match values.next() { Some(11) => {}, _ => return 39 }
+    if let Some(_) = values.next_back() { return 40; }
+    {
+        let mut full = JoinSet::new();
+        i = 0;
+        while i < 16 {
+            if let Err(_) = full.spawn_on(tracked(Guard {}, 0), &runtime) { return 41; }
+            i += 1;
+        }
+        match full.spawn_on(tracked(Guard {}, 0), &runtime) { Err(-28) => {}, _ => return 42 }
+        let mut outputs = match full.join_all().await { Ok(v) => v, _ => return 43 };
+        if outputs.len() != 16 || drops() != 1 { return 44; }
+        outputs.next();
+        if drops() != 2 { return 45; }
+    }
+    if drops() != 17 { return 46; }
+    let mut fail = JoinSet::new();
+    if let Err(_) = fail.spawn(tracked(Guard {}, 0)) { return 47; }
+    let cancelled = match fail.spawn(tracked(Guard {}, 10000)) {
+        Ok(h) => h.clone(), _ => return 48,
+    };
+    let other = match fail.spawn(tracked(Guard {}, 10000)) { Ok(h) => h, _ => return 49 };
+    yield_now().await;
+    cancelled.abort();
+    match fail.join_all().await {
+        Err(e) => if !e.is_cancelled() || e.id().as_u64() != cancelled.id().as_u64() { return 50; },
+        _ => return 51,
+    }
+    yield_now().await;
+    if !other.is_finished() || drops() != 20 { return 52; }
+    let mut timed = JoinSet::new();
+    let pending = match timed.spawn(tracked(Guard {}, 10000)) { Ok(h) => h, _ => return 53 };
+    if let Ok(_) = timeout(1, timed.join_all()).await { return 54; }
+    yield_now().await;
+    if !pending.is_finished() || drops() != 21 { return 55; }
+    let mut detached = JoinSet::new();
+    let clone = match detached.spawn(tracked(Guard {}, 10000)) {
+        Ok(h) => h.clone(), _ => return 56,
+    };
+    detached.detach_all();
+    clone.abort();
+    yield_now().await;
+    if !clone.is_finished() || drops() != 22 { return 57; }
     0
 }
 
+static DROPS: core::UnsafeCell<u32> = core::UnsafeCell::new(0);
+struct Guard {}
+impl Drop for Guard { fn drop(&mut self) { unsafe { *DROPS.get() += 1; } } }
+fn drops() -> u32 { unsafe { *DROPS.get() } }
+async fn tracked(guard: Guard, ms: u32) -> Guard { sleep(ms).await; guard }
+async fn capture() -> Result<rokio::runtime::Handle, rokio::runtime::TryCurrentError> {
+    rokio::runtime::Handle::current()
+}
+
 fn main() -> u8 {
-    match rokio::block_on(timeout(2000, checks())) { Ok(Ok(n)) => n, _ => 99 }
+    let stale = match rokio::block_on(capture()) { Ok(Ok(h)) => h, _ => return 98 };
+    match rokio::block_on(timeout(2000, checks(stale))) { Ok(Ok(n)) => n, _ => 99 }
 }

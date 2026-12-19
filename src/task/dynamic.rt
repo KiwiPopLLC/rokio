@@ -308,6 +308,12 @@ fn request_abort(p: *mut Header) {
 }
 
 impl AbortHandle {
+    fn retain(ptr: *mut Header, id: Id) -> Self {
+        if mem::addr(ptr) != 0 { unsafe { (*ptr).refs += 1; } }
+        AbortHandle { ptr, id }
+    }
+
+    pub fn clone(&self) -> Self { Self::retain(self.ptr, self.id) }
     pub fn id(&self) -> Id { self.id }
     pub fn abort(&self) { request_abort(self.ptr); }
     pub fn is_finished(&self) -> bool { finished(self.ptr) }
@@ -325,9 +331,7 @@ impl<T: Drop> JoinHandle<T> {
     pub fn is_finished(&self) -> bool { finished(self.ptr as *mut Header) }
 
     pub fn abort_handle(&self) -> AbortHandle {
-        let ptr = self.ptr as *mut Header;
-        if mem::addr(ptr) != 0 { unsafe { (*ptr).refs += 1; } }
-        AbortHandle { ptr, id: self.id() }
+        AbortHandle::retain(self.ptr as *mut Header, self.id())
     }
 
     pub(super) fn started(&self) -> Result<(), isize> {

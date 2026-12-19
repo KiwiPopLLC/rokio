@@ -106,6 +106,8 @@ async fn total() -> Result<u32, isize> {
 A `task::JoinSet<T>` owns up to 16 tasks with a common output type, the
 current driver's wait-set limit. Task types may differ. `spawn` returns
 `Result<AbortHandle, isize>`. A full set rejects a new task with `-28`.
+`spawn_on(future, &handle)` targets the active runtime and rejects stale
+handles with `-125`. Cloned abort handles work even after detachment.
 Each queued or completed task counts toward `len()` until it is collected.
 
 `join_next` and `join_next_with_id` deliver completions in driver order.
@@ -114,6 +116,13 @@ Canceling either pending wait leaves the collection intact. Use
 `abort_all` requests cancellation and keeps results available. `shutdown`
 also waits and discards the results. `detach_all` relinquishes ownership.
 Dropping the set requests cancellation of any tasks still in it.
+
+`join_all().await` consumes the set and returns `Result<Joined<T>, JoinError>`.
+The inline collection holds up to 16 outputs in completion order. Use
+`get` and `get_mut` for the remaining range or consume it with `next` and
+`next_back`. Tokio panics on a canceled task in this operation. Rokio
+returns the first error with its task ID. Failure or cancellation of this
+wait drops collected outputs and requests cancellation of outstanding tasks.
 
 ## Porting Tokio code
 

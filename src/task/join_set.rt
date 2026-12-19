@@ -27,7 +27,17 @@ impl<T: Drop> JoinSet<T> {
     pub fn spawn<F: Future<Output = T> + Drop + 'static>(&mut self, future: F)
         -> Result<AbortHandle, isize> where T: 'static {
         if self.count == 16 { return Err(-28); }
-        let handle = spawn(future);
+        self.insert(spawn(future))
+    }
+
+    pub fn spawn_on<F: Future<Output = T> + Drop + 'static>(
+        &mut self, future: F, runtime: &crate::runtime::Handle,
+    ) -> Result<AbortHandle, isize> where T: 'static {
+        if self.count == 16 { return Err(-28); }
+        self.insert(runtime.spawn(future))
+    }
+
+    fn insert(&mut self, handle: JoinHandle<T>) -> Result<AbortHandle, isize> {
         if let Err(e) = handle.started() { return Err(e); }
         let abort = handle.abort_handle();
         self.entries[self.count] = Some(handle);
@@ -114,6 +124,26 @@ impl<T: Drop> JoinSet<T> {
     pub fn join_next_with_id(&mut self) -> JoinNextWithId<'_, T> { JoinNextWithId { set: self } }
     pub fn join_next(&mut self) -> JoinNext<'_, T> { JoinNext { set: self } }
 
+    /// Consume the set. An error drops earlier outputs and aborts remaining tasks.
+    pub async fn join_all(mut self) -> Result<Joined<T>, JoinError> {
+        let mut out = Joined {
+            values: [None, None, None, None, None, None, None, None,
+                     None, None, None, None, None, None, None, None],
+            front: 0usize, back: 0usize,
+        };
+        while !self.is_empty() {
+            match self.join_next().await {
+                Some(Ok(v)) => {
+                    out.values[out.back] = Some(v);
+                    out.back += 1;
+                },
+                Some(Err(e)) => return Err(e),
+                None => break,
+            }
+        }
+        Ok(out)
+    }
+
     pub async fn shutdown(&mut self) {
         self.abort_all();
         while !self.is_empty() { self.join_next().await; }
@@ -155,4 +185,36 @@ impl<'a, T: Drop> Future for JoinNext<'a, T> {
         self.set.poll_join_next(cx)
     }
     fn finish(pin self) {}
+}
+
+/// Inline task outputs in completion order. Indices are relative to the
+/// remaining range after consuming either end.
+#[derive(Drop)]
+pub struct Joined<T: Drop> {
+    values: [Option<T>; 16],
+    front: usize,
+    back: usize,
+}
+
+impl<T: Drop> Joined<T> {
+    pub fn len(&self) -> usize { self.back - self.front }
+    pub fn is_empty(&self) -> bool { self.front == self.back }
+    pub fn get(&self, index: usize) -> Option<&T> {
+        if index >= self.len() { return None; }
+        match &self.values[self.front + index] { Some(v) => Some(v), None => None }
+    }
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut T> {
+        if index >= self.len() { return None; }
+        match &mut self.values[self.front + index] { Some(v) => Some(v), None => None }
+    }
+    pub fn next(&mut self) -> Option<T> {
+        if self.is_empty() { return None; }
+        self.front += 1;
+        mem::replace(&mut self.values[self.front - 1], None)
+    }
+    pub fn next_back(&mut self) -> Option<T> {
+        if self.is_empty() { return None; }
+        self.back -= 1;
+        mem::replace(&mut self.values[self.back], None)
+    }
 }
