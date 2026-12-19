@@ -80,7 +80,7 @@ async fn parent() -> Result<u32, JoinError> {
   one event descriptor. The last handle can outlive the frame and retains
   this mapping. Join errors expose `raw_os_error()` for setup failures,
   including `-6` outside the running driver. Nested runtime entry returns
-  `-35`. This bootstrap supports one thread per process. There is no
+  `-35`. This bootstrap supports one async driver per process. There is no
   panic unwinding or cross-thread task submission.
 
 ### Joining a group
@@ -134,8 +134,7 @@ The [TCP test](tests/net/main.rt) uses these paths together.
 | `io::AsyncWriteExt` | `write`, `write_all`, `flush`, `shutdown` | Use an explicit length for the borrowed array prefix |
 
 Pass a `u16` for IPv4 loopback or use `SocketAddr::new([127u8, 0, 0, 1], port)`
-for a numeric IPv4 address. All examples and tests stay on loopback. There
-is no DNS resolution or IPv6 support. Pass zero to `TcpListener::bind` to request an available port. The resulting
+for a numeric IPv4 address. All examples and tests stay on loopback. Use `lookup_host` for explicit DNS resolution. IPv6 is unsupported. Pass zero to `TcpListener::bind` to request an available port. The resulting
 `local_addr()` gives a `SocketAddr` with `ip()` and `port()`. See the
 [echo server](examples/echo/main.rt) for four workers sharing a listener.
 The original `bind_loopback` (synchronous), `connect_loopback` and `local_port`
@@ -145,6 +144,29 @@ Implement `io::AsyncRead::poll_read` or `io::AsyncWrite::poll_write` to get
 the extension methods on other types. Both borrow the stream exclusively.
 The [short writer test](tests/smoke/main.rt) demonstrates a writer that
 accepts one byte each turn.
+
+### DNS and blocking work
+
+`net::lookup_host(b"db.example", 5432, resolver).await` accepts an explicit
+IPv4 DNS server as a `SocketAddr`. It returns the first direct A record with
+the requested port. Wrap it in `time::timeout` for a deadline. Cancellation
+closes the connected UDP socket. Use a trusted resolver. DNS is unauthenticated.
+ASCII hostnames may contain up to 253 bytes, with 1–63 bytes per label and
+no final dot. Errors include invalid name (-22), absent answer (-2),
+truncation or packets above 512 bytes (-90), mismatched replies (-71)
+and unsupported first record such as a CNAME (-95). There is no search
+list, system resolver discovery, cache, retry or TCP fallback.
+
+`unsafe { task::spawn_blocking(work, input) }` starts one dedicated OS thread
+and returns `Result<BlockingTask, isize>`. The function pointer takes and
+returns a u64. Await the handle for `Result<u64, isize>`. Each job uses
+a page for launch data and a private socket pair for completion. Limit
+parallelism at the caller. Dropping the handle closes the receiver and
+detaches the worker. The worker may finish after the runtime exits.
+
+**Safety** The callback must be thread-safe and cannot use driver state,
+including Rokio tasks, channels, locks or the runtime. Pass owned numeric
+values. Only the driver polls async tasks. There is no work stealing.
 
 ### Inline concurrency
 
@@ -451,7 +473,8 @@ Set `manifest` to the desired test file before building.
 | [crates-select](crates-select) | Simultaneous socket waits, deadlines and reuse of canceled acceptors |
 | [crates-io](crates-io) | Partial reads and writes, EOF, flush, shutdown, adapters and copy |
 | [crates-net](crates-net) | Generic I/O, TCP acceptance and refusal |
-| [crates-sockets](crates-sockets) | TCP and UDP readiness, socket options, half-close and datagrams |
+| [crates-blocking](crates-blocking) | Worker thread IDs and full-width results |
+| [crates-sockets](crates-sockets) | DNS loopback fixtures, TCP and UDP readiness, socket options, half-close and datagrams |
 | [crates-echo-test](crates-echo-test) | The real echo workers, an idle client, backpressure and 100 reconnects |
 | [crates-echo](crates-echo) | Four-worker loopback example. The first line is its port |
 

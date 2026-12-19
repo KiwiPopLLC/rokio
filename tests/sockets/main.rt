@@ -1,3 +1,4 @@
+mod dns;
 use rokio::net::{SocketAddr, TcpSocket, TcpStream, UdpSocket};
 use rokio::runtime::Runtime;
 use rokio::time::timeout;
@@ -64,6 +65,12 @@ async fn tcp() -> u8 {
 }
 
 fn main() -> u8 {
+    match Runtime::new().block_on(timeout(1000, dns::check(false))) {
+        Ok(Ok(0)) => {}, Ok(Ok(n)) => return n, _ => return 80,
+    }
+    match Runtime::new().block_on(timeout(1000, dns::check(true))) {
+        Ok(Ok(0)) => {}, Ok(Ok(n)) => return n, _ => return 81,
+    }
     match Runtime::new().block_on(timeout(1000, udp())) {
         Ok(Ok(0)) => {}, Ok(Ok(n)) => return n, _ => return 60,
     }

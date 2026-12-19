@@ -327,3 +327,6 @@ impl AsyncWrite for TcpStream {
         Poll::Pending
     }
 }
+
+mod dns;
+pub use dns::lookup_host;

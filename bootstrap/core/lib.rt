@@ -174,3 +174,6 @@ impl f64 {
 }
 
 pub mod process;
+
+#[intrinsic = "spawn"]
+pub unsafe fn spawn_thread<T>(entry: unsafe fn(*mut T), argument: *mut T, stack_size: u64) -> bool;
