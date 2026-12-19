@@ -11,7 +11,7 @@ const MSG_PEEK: u32 = 2;
 mod options;
 mod addr;
 mod dns;
-pub use addr::{Resolve, SocketAddrs, lookup_host, lookup_host_with};
+pub use addr::{IpAddr, Resolve, SocketAddrs, lookup_host, lookup_host_with};
 mod udp;
 pub use udp::UdpSocket;
 

@@ -158,6 +158,12 @@ The [TCP test](tests/net/main.rt) uses these paths together.
 | `io::AsyncReadExt` | `read`, `read_exact`, `take`, `chain` | Borrow a fixed array or compose owned readers |
 | `io::AsyncWriteExt` | `write`, `write_all`, `flush`, `shutdown` | Use an explicit length for the borrowed array prefix |
 
+Parse bare numeric addresses with `net::IpAddr::from_str(b"::1")` or
+`IpAddr::from_slice(&buffer, len)`. Both return network-order octets in
+`V4` or `V6` and reject host names, brackets, zone IDs and ports.
+`is_loopback()` recognizes 127.0.0.0/8 and ::1. Use `(ip, port)` as a
+socket address.
+
 Pass a `u16` for IPv4 loopback or use `SocketAddr::new([127u8, 0, 0, 1], port)`
 for a numeric IPv4 address. TCP and UDP methods also accept
 `b"127.0.0.1:8080"`, `b"localhost:8080"`, `(b"localhost", 8080u16)`,

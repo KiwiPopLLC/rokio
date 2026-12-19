@@ -284,3 +284,56 @@ pub async fn lookup_host_with<A: Resolve + Drop>(address: A, server: SocketAddr)
     }
     Ok(out)
 }
+
+/// Numeric network-order octets, without a socket port or interface ID.
+#[derive(Copy, Drop)]
+pub enum IpAddr { V4([u8; 4]), V6([u8; 16]) }
+
+impl IpAddr {
+    pub fn from_str<const N: usize>(bytes: &[u8; N]) -> Result<Self, isize> {
+        Self::from_slice(bytes, N)
+    }
+
+    pub fn from_slice<const N: usize>(bytes: &[u8; N], len: usize) -> Result<Self, isize> {
+        if len == 0 || len > N { return Err(-22); }
+        let mut v6 = false;
+        let mut i = 0usize;
+        while i < len {
+            if bytes[i] == 37 { return Err(-22); }
+            if bytes[i] == 58 { v6 = true; }
+            i += 1;
+        }
+        if v6 {
+            match ipv6(bytes, 0, len, 0) {
+                Ok(addr) => Ok(IpAddr::V6(addr.octets)), Err(e) => Err(e),
+            }
+        } else {
+            match host(bytes, len, false) {
+                Ok(addr) => Ok(IpAddr::V4(addr)), Err(e) => Err(e),
+            }
+        }
+    }
+
+    pub fn is_loopback(&self) -> bool {
+        match self {
+            IpAddr::V4(ip) => ip[0] == 127,
+            IpAddr::V6(ip) => {
+                let mut i = 0usize;
+                while i < 15 {
+                    if ip[i] != 0 { return false; }
+                    i += 1;
+                }
+                ip[15] == 1
+            }
+        }
+    }
+}
+
+impl ToSocketAddrs for (IpAddr, u16) {
+    fn to_socket_addrs(self) -> SocketAddr {
+        match self.0 {
+            IpAddr::V4(ip) => SocketAddr::new(ip, self.1),
+            IpAddr::V6(ip) => SocketAddr::new_v6(ip, self.1, 0),
+        }
+    }
+}

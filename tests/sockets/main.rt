@@ -6,6 +6,7 @@ use rokio::runtime::Runtime;
 use rokio::time::timeout;
 
 async fn addresses() -> u8 {
+    let rc = numeric(); if rc != 0 { return rc; }
     use rokio::net::lookup_host;
     let mut addrs = match lookup_host(b"192.0.2.1:65535").await { Ok(v) => v, _ => return 70 };
     match addrs.next() {
@@ -205,4 +206,18 @@ fn main() -> u8 {
     match Runtime::new().block_on(timeout(1000, tcp())) {
         Ok(Ok(n)) => n, _ => 61,
     }
+}
+
+fn numeric() -> u8 {
+    use rokio::net::{IpAddr, ToSocketAddrs};
+    let v4 = match IpAddr::from_str(b"127.1.2.3") { Ok(a) => a, _ => return 180 };
+    if !v4.is_loopback() || (v4, 42u16).to_socket_addrs().ip()[2] != 2 { return 181; }
+    let v6 = match IpAddr::from_slice(b"0:0:0:0:0:0:0:1!", 15) { Ok(a) => a, _ => return 182 };
+    if !v6.is_loopback() || !(v6, 80u16).to_socket_addrs().is_ipv6() { return 183; }
+    match IpAddr::from_str(b"::ffff:127.0.0.1") { Ok(a) => if a.is_loopback() { return 184; }, _ => return 185 }
+    if let Ok(_) = IpAddr::from_str(b"::1%0") { return 186; }
+    if let Ok(_) = IpAddr::from_str(b"[::1]") { return 187; }
+    if let Ok(_) = IpAddr::from_str(b"127.0.01.1") { return 188; }
+    if let Ok(_) = IpAddr::from_slice(b"::1", 4) { return 189; }
+    0
 }
