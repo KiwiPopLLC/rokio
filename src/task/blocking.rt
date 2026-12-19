@@ -61,15 +61,16 @@ unsafe fn execute<A: Drop, T: Drop>(p: *mut Job<A, T>) {
     }
 }
 
-fn run<A: Drop, T: Drop>(raw: *mut u8) {
+fn run<A: Drop, T: Drop>(raw: *mut u8, shared: *mut pool::Shared, cancel: bool) {
     // submit pairs this monomorphization with its exact job allocation.
     let p = raw as *mut Job<A, T>;
     // The worker alone moves input out. DONE publishes the output before
     // signaling epoll. The worker reference keeps the descriptor open.
     unsafe {
+        if cancel { worker::compare_exchange(&raw mut (*p).state, QUEUED, ABORTED); }
         execute(p);
         worker::store(&raw mut (*p).state, DONE);
-        pool::completed(&(*p).signal);
+        pool::completed(shared, &(*p).signal);
         release(p);
     }
 }
@@ -91,6 +92,21 @@ pub unsafe fn spawn_blocking<A: Drop + 'static, T: Drop + 'static>(
 pub(super) unsafe fn submit<A: Drop + 'static, T: Drop + 'static>(
     id: Id, work: fn(A) -> T, arg: A,
 ) -> BlockingJoinHandle<A, T> {
+    unsafe { enqueue(id, work, arg, false) }
+}
+
+// Writes already reported to a caller must run even during timed shutdown.
+// The caller must meet spawn_blocking's ownership and isolation requirements.
+pub(crate) unsafe fn mandatory<A: Drop + 'static, T: Drop + 'static>(
+    work: fn(A) -> T, arg: A,
+) -> BlockingJoinHandle<A, T> {
+    let id = match dynamic::reserve_id() { Ok(id) => id, Err(e) => return failed(e) };
+    unsafe { enqueue(id, work, arg, true) }
+}
+
+unsafe fn enqueue<A: Drop + 'static, T: Drop + 'static>(
+    id: Id, work: fn(A) -> T, arg: A, mandatory: bool,
+) -> BlockingJoinHandle<A, T> {
     let n = pages::<A, T>();
     if n == 0 { return failed(JoinError { id, code: -75 }); }
     let signal = match Signal::new() { Ok(s) => s, Err(e) => return failed(JoinError { id, code: e }) };
@@ -100,9 +116,9 @@ pub(super) unsafe fn submit<A: Drop + 'static, T: Drop + 'static>(
     // exist before the native thread can run, even if it finishes first.
     unsafe {
         mem::store(p, Job { state: QUEUED, released: 0, signal, work, input: Ok(arg), output: Err(()) });
-        if !pool::submit(p as *mut u8, run::<A, T>) {
+        if let Err(code) = pool::submit(p as *mut u8, run::<A, T>, mandatory) {
             destroy(p);
-            return failed(JoinError { id, code: -11 });
+            return failed(JoinError { id, code });
         }
     }
     BlockingJoinHandle { job: p, error: JoinError { id, code: -125 } }

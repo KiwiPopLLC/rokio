@@ -1,3 +1,4 @@
+mod shutdown;
 mod local;
 mod blocking;
 use rokio::task::{self, yield_now, JoinHandle};
@@ -136,6 +137,7 @@ async fn exercise() -> u8 {
 fn main() -> u8 {
     let local = local::run(); if local != 0 { return local; }
     let workers = blocking::run(); if workers != 0 { return workers; }
+    let stop = shutdown::run(); if stop != 0 { return stop; }
     match rokio::block_on(ids()) { Ok(0) => {}, Ok(n) => return n, _ => return 67 }
     match rokio::block_on(numerics()) { Ok(0) => {}, Ok(n) => return n, _ => return 55 }
     let outside = task::spawn(number(1));

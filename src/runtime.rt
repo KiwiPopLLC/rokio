@@ -31,7 +31,7 @@ impl<G: Tasks + Drop, F: Future<Output = ()> + Drop> Tasks for Group<G, F> {
 }
 
 #[derive(Drop)]
-pub struct Runtime<G> { paused: bool, tasks: G, blocking: usize, keep_alive: u64, handle: Handle }
+pub struct Runtime<G> { timeout: core::Option<u64>, paused: bool, tasks: G, blocking: usize, keep_alive: u64, handle: Handle }
 
 mod handle;
 pub use handle::{Handle, Id, RuntimeFlavor, RuntimeMetrics, TryCurrentError};
@@ -62,22 +62,33 @@ impl Builder {
 
     pub fn build(&mut self) -> Result<Runtime<Empty>, isize> {
         if self.blocking == 0 || self.blocking > 64 { return Err(-22); }
-        Ok(Runtime { paused: self.paused, tasks: Empty {}, handle: Handle::new(), blocking: self.blocking, keep_alive: self.keep_alive })
+        Ok(Runtime { timeout: core::Option::None, paused: self.paused, tasks: Empty {}, handle: Handle::new(), blocking: self.blocking, keep_alive: self.keep_alive })
     }
 }
 
 async fn finished() {}
 
 impl Runtime<Empty> {
-    pub fn new() -> Runtime<Empty> { Runtime { paused: false, tasks: Empty {}, handle: Handle::new(), blocking: 64, keep_alive: 10000000000 } }
+    pub fn new() -> Runtime<Empty> { Runtime { timeout: core::Option::None, paused: false, tasks: Empty {}, handle: Handle::new(), blocking: 64, keep_alive: 10000000000 } }
 }
 
 impl<G: Tasks + Drop> Runtime<G> {
+    /// Configure the shutdown performed by the consuming run or block_on.
+    /// Only the wait for blocking workers is bounded by this real duration.
+    pub fn shutdown_timeout(mut self, duration: crate::time::Duration) -> Self {
+        self.timeout = core::Option::Some(duration.as_nanos());
+        self
+    }
+
+    pub fn shutdown_background(self) -> Self {
+        self.shutdown_timeout(crate::time::Duration::from_nanos(0))
+    }
+
     pub fn handle(&self) -> &Handle { &self.handle }
     pub fn metrics(&self) -> RuntimeMetrics { self.handle.metrics() }
 
     pub fn spawn<F: Future<Output = ()> + Drop>(self, f: F) -> Runtime<Group<G, F>> {
-        Runtime { paused: self.paused, handle: self.handle, blocking: self.blocking, keep_alive: self.keep_alive,
+        Runtime { timeout: self.timeout, paused: self.paused, handle: self.handle, blocking: self.blocking, keep_alive: self.keep_alive,
             tasks: Group { earlier: self.tasks, newest: task(f) } }
     }
 
@@ -102,7 +113,7 @@ impl<G: Tasks + Drop> Runtime<G> {
         let mut turn = Turn::start(ep as u32);
         if self.paused {
             if let Err(e) = crate::time::pause() {
-                dynamic::shutdown(&mut turn);
+                dynamic::shutdown(&mut turn, self.timeout);
                 unsafe { os::close(ep as u32); }
                 return Err(e);
             }
@@ -114,7 +125,7 @@ impl<G: Tasks + Drop> Runtime<G> {
             dynamic::step(&mut turn);
             if turn.error == 0 && (!drain || !turn.active) {
                 if let Poll::Ready(output) = main.step(&mut turn) {
-                    dynamic::shutdown(&mut turn);
+                    dynamic::shutdown(&mut turn, self.timeout);
                     unsafe { os::close(ep as u32); }
                     return Ok(output);
                 }
@@ -129,7 +140,7 @@ impl<G: Tasks + Drop> Runtime<G> {
             dynamic::wake(&mut turn);
             if turn.error == 0 { turn.park(); }
             if turn.error != 0 {
-                dynamic::shutdown(&mut turn);
+                dynamic::shutdown(&mut turn, self.timeout);
                 unsafe { os::close(ep as u32); }
                 return Err(turn.error);
             }

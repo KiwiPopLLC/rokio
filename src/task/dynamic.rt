@@ -271,7 +271,7 @@ pub(crate) fn wake(turn: &mut Turn) {
     }
 }
 
-pub(crate) fn shutdown(turn: &mut Turn) {
+pub(crate) fn shutdown(turn: &mut Turn, timeout: core::Option<u64>) {
     unsafe { (*CURRENT.get()).closing = true; }
     while unsafe { (*CURRENT.get()).len > 0 } {
         let p = pop();
@@ -279,7 +279,7 @@ pub(crate) fn shutdown(turn: &mut Turn) {
         run(p, turn, true);
         release(p);
     }
-    super::blocking::drain();
+    super::blocking::drain(timeout);
     crate::time::reset();
     unsafe {
         (*CURRENT.get()).closing = false;

@@ -140,7 +140,7 @@ The [TCP test](tests/net/main.rt) uses these paths together.
 
 | Import from Rokio | Operations | Current Rattle behavior |
 | --- | --- | --- |
-| `runtime::Runtime` | `new`, `spawn`, `block_on` | Scoped groups with a single driver thread |
+| `runtime::Runtime` | `new`, `spawn`, `block_on`, `run`, `shutdown_timeout`, `shutdown_background` | Scoped groups with a single driver thread |
 | `runtime::Builder` | `new_current_thread`, `start_paused`, `max_blocking_threads`, `thread_keep_alive`, `build` | One async driver and a bounded blocking pool |
 | `runtime::Handle` | `try_current`, `spawn`, `spawn_blocking`, `metrics` | Submissions require an active matching runtime |
 | `task::spawn` | `spawn(future)`, `JoinHandle`, `AbortHandle`, `JoinError` | Runtime-owned tasks on the current thread |
@@ -576,7 +576,7 @@ Like [Tokio spawn_blocking](https://docs.rs/tokio/latest/tokio/task/fn.spawn_blo
 a started job runs to completion even after `abort()`. Aborting before
 the worker claims the input can cancel the job. Dropping the handle
 detaches the work. Await `&mut handle` to keep it after a timeout. A
-runtime waits for all its workers at shutdown, including detached jobs.
+runtime waits for all its workers by default, including detached jobs.
 Workers must be able to finish independently of the async driver.
 
 The bootstrap core lacks thread transfer checks for Rokio's driver-local
@@ -616,8 +616,32 @@ The pool admits up to 128 jobs including running callbacks. Excess work
 or failure to start the first worker yields join error `-11`. An existing
 worker can service the FIFO if starting another worker fails. Each job
 owns an eventfd and a page-rounded mapping. Aborting queued work skips
-its callback when dequeued. Shutdown drains accepted jobs including
-detached ones. Tokio can discard queued nonmandatory work on shutdown.
+its callback when dequeued. The queue mapping is allocated on the
+first submission. Mapping failures return `-12`.
+
+### Bounded shutdown
+
+Rokio consumes the runtime in `block_on` and `run`. Select shutdown behavior
+**before** driving it, for example
+`rt.shutdown_timeout(Duration::from_millis(50)).block_on(root)` or
+`rt.shutdown_background().run()`. Tokio takes the shutdown call after
+`block_on`. Rokio's default still drains every accepted blocking job.
+
+The timeout bounds the wait for blocking workers after async cancellation.
+It uses the real monotonic clock even when async time is paused. Background
+shutdown gives the workers zero wait time. Neither option interrupts a
+running callback or limits the time spent in synchronous destructors.
+As in Tokio, busy workers can continue taking queued jobs, while idle
+workers woken by shutdown may cancel queued jobs. Accepted file writes
+are mandatory. Await `flush` before shutdown to observe write errors.
+
+A new runtime can start while old workers finish. Each pool retains its
+own queue, thread limit and wake words until the last worker exits. A
+callback that never returns retains those resources indefinitely.
+A surviving blocking handle can be awaited in a new runtime. The
+[shutdown tests](tests/spawn/shutdown.rt) use a temporary
+`.rokio-shutdown-test` file in the working directory and require that
+name to be unused.
 
 `Runtime::handle()` borrows the runtime's identity. Clone it to keep a
 handle across `block_on`. `Handle::current` and `try_current` both return

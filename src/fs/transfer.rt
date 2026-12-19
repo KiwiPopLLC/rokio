@@ -98,7 +98,11 @@ impl File {
         if fd < 0 { return Err(fd); }
         let request = Request { descriptor: Descriptor { fd: fd as u32 }, data, write };
         // Owned byte arrays and a unique descriptor are thread-independent.
-        let job = unsafe { spawn_blocking(transfer, request) };
+        let job = if write {
+            unsafe { crate::task::blocking::mandatory(transfer, request) }
+        } else {
+            unsafe { spawn_blocking(transfer, request) }
+        };
         if let Err(e) = job.started() { return Err(e); }
         self.transfer = State { job: Some(job), write, consumed: 0, discarded: core::UnsafeCell::new(false) };
         Ok(())
