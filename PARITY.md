@@ -6,6 +6,7 @@
 
 | Workflow | Rokio checks |
 | --- | --- |
+| Join futures, cancel on error and race guarded branches | [Polling and cancellation](tests/join/main.rt), [TCP selection](tests/select/main.rt) |
 | Schedule tasks, local scopes and blocking jobs | [Spawn](tests/spawn/main.rt), [local tasks](tests/spawn/local.rt), [workers](tests/spawn/blocking.rt), [join sets](tests/join-set/main.rt) |
 | Coordinate tasks and handle cancellation | [Channels](tests/channels/main.rt), [synchronization](tests/sync/main.rt), [mapped guards](tests/owned/mapped.rt) |
 | Run timers, buffered I/O, filesystem and pipe operations | [Time](tests/time/main.rt), [I/O](tests/io/main.rt), [files](tests/fs/main.rt), [pipes](tests/pipe/main.rt) |
@@ -15,8 +16,18 @@ Raxum and Rokio Postgres exercise this runtime with live HTTP and database
 sessions. Start with a current-thread runtime. Keep asynchronous state on
 its driver, including handles passed between tasks.
 
+Compared 144 poll traces and results across one to 16 branches with
+Tokio. Cases include rotating and biased joins, simultaneous errors,
+guarded selection, mismatched results and fallback handlers. The
+[upstream macro tests](https://github.com/tokio-rs/tokio/blob/acee7320aab8c8c1a359dd3eb1b87d17b0e8d03a/tokio/tests/macros_join.rs)
+also exercise fairness and output ordering.
+
 ## Remaining differences
 
+* Inline concurrency macros accept up to 16 futures. Selection supports
+  simple bindings and common Option and Result patterns. Unbiased
+  selection samples the clock. An exhausted selection without a fallback
+  reports `-22` through the runtime. See [inline concurrency](README.md#inline-concurrency).
 * Async scheduling is single-driver. Native blocking workers do not provide
   a multi-thread work-stealing executor. `spawn_blocking` is unsafe and
   requires isolation from driver state. Cancellation cannot interrupt a

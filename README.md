@@ -241,23 +241,48 @@ async fn incoming(first: &TcpListener, second: &TcpListener) -> bool {
 }
 ```
 
-- `rokio::join!(a, b)` polls two futures in declaration order. Each result
-  stays in the task while the other branch finishes. The pair is returned
-  in argument order. Completed frames drop in place.
-- `rokio::try_join!(a, b)` accepts two results with the same error type.
-  The first observed error cancels the other branch and drops cached values.
-- `rokio::select!` accepts two branches with identifiers or `_`. It uses
-  a clock sample to pick the first poll order. `biased;` always starts with
-  the first branch. There is no starvation guarantee. Losing futures drop
-  before the handler runs. A partial I/O operation may already have side effects.
+The three macros await inline on one driver. Each accepts up to 16
+futures. Prefix the list with `biased;` to poll in declaration order.
 
-These macros await inline. To compose a future before awaiting it, use
-`future::join(a, b)`, `future::try_join(a, b)` or
-`future::select(a, b, biased)`. Selection returns `future::Either`.
-A combined wait supports up to 16 distinct descriptors and the earliest
-live deadline. Exceeding that limit returns `-28` from the runtime.
-Two-branch syntax, fixed join order and a single driver thread are current
-limits. Guards and refutable patterns are unsupported.
+- `rokio::join!(a, b, c)` rotates the starting branch on each poll.
+  Completed frames drop in place and their values stay cached. The
+  output tuple follows argument order. Zero inputs return `()` and
+  one input returns a one-element tuple.
+- `rokio::try_join!(a, b, c)` uses the same rotation for futures with
+  a common error type. The first observed error cancels pending branches
+  and drops cached results. Zero inputs return `Ok(())`.
+- `rokio::select!` uses a clock sample to choose a starting branch on
+  each poll unless biased. It offers no starvation guarantee. Losing
+  futures drop before the selected handler runs. A partial I/O operation
+  may already have side effects.
+
+```rattle
+use rokio::net::{TcpListener, TcpStream};
+
+async fn choose(first: &TcpListener, second: &TcpListener, allow_first: bool)
+    -> core::Option<TcpStream> {
+    rokio::select! {
+        biased;
+        Ok(stream) = first.accept(), if allow_first => core::Option::Some(stream),
+        Ok(stream) = second.accept() => core::Option::Some(stream),
+        else => core::Option::None,
+    }
+}
+```
+
+Conditions run before any future expression. A disabled
+branch is still constructed but never polled. A result that misses its
+pattern disables that branch for this invocation. Use an identifier,
+`_`, `Some(v)`, `None`, `Ok(v)` or `Err(e)` and separate arms with commas.
+General refutable patterns and per-arm configuration attributes are
+unsupported. If every branch is disabled, `else` runs. Without `else`
+the runtime reports `-22` where Tokio panics.
+
+The two-input functions `future::join(a, b)` and `future::try_join(a, b)`
+retain fixed order for existing callers. `future::select(a, b, biased)`
+returns `future::Either` and picks its order at construction. A combined
+wait supports up to 16 distinct descriptors and the earliest live
+deadline. Exceeding that limit returns `-28` from the runtime.
 
 ### Synchronization
 

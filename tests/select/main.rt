@@ -35,7 +35,8 @@ async fn exercise(first: &TcpListener, second: &TcpListener) -> u8 {
     let value = rokio::select! {
         biased;
         _ = accept(first) => Err(-1),
-        v = accept(second) => v
+        Ok(v) = accept(second) => Ok(v),
+        _ = sleep(1500) => Err(-2),
     };
     match value { Ok(20) => {}, _ => return 3 }
     match accept(first).await { Ok(10) => {}, _ => return 4 }
