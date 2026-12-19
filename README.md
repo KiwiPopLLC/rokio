@@ -582,6 +582,15 @@ Use `peek_from` to inspect the sender before consuming a message.
 See the [socket tests](tests/sockets/main.rt) for examples of changing
 TTL, TCP_NODELAY, reuse and buffer settings before or after binding.
 
+## Child processes
+
+The [optional process manifest](process/README.md) provides
+`rokio::process::Command`, `Child`, standard stream pipes and exit
+status on glibc Linux. It supports nonblocking waits and cancellation,
+concurrent output capture and explicit termination. The default build
+does not link libc. See the [compiled examples](process/tests.rt) for
+the 16 KiB capture limit, pipe backpressure and child cleanup.
+
 ## Local files
 
 ```rattle

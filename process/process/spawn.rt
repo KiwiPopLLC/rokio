@@ -1,0 +1,240 @@
+use super::{Command, Child, ChildStdin, Stdio, ffi};
+use rokio_base::net::unix::pipe::{self, OwnedFd};
+use core::Option;
+use core::Option::{Some, None};
+
+// Linux glibc x86-64 posix_spawn_file_actions_t is 80 bytes aligned
+// to 8. Only libc reads or writes it. Destroy each initialized list once.
+struct Actions { storage: [u64; 10], active: bool }
+
+impl Drop for Actions {
+    fn drop(&mut self) {
+        if self.active { unsafe { ffi::posix_spawn_file_actions_destroy(self.ptr()); } }
+    }
+}
+
+impl Actions {
+    fn ptr(&mut self) -> *mut u8 { &raw mut self.storage[0] as *mut u8 }
+
+    fn setup(&mut self, cmd: &Command) -> Result<(), isize> {
+        let code = unsafe { ffi::posix_spawn_file_actions_init(self.ptr()) };
+        if code != 0 { return Err(-(code as isize)); }
+        self.active = true;
+        if cmd.chdir {
+            // The stored directory is NUL-terminated and live through spawn.
+            let rc = unsafe { ffi::posix_spawn_file_actions_addchdir_np(self.ptr(), cmd.directory.ptr()) };
+            if rc != 0 { return Err(-(rc as isize)); }
+        }
+        Ok(())
+    }
+
+    fn install(&mut self, dest: i32, source: &Option<OwnedFd>) -> Result<(), isize> {
+        let rc = match source {
+            Some(fd) => {
+                let n = fd.as_raw_fd();
+                // Reject a pipe in a closed stdio slot rather than mistakenly
+                // clobbering another action's source while installing it.
+                if n < 3 { return Err(-9); }
+                unsafe { ffi::posix_spawn_file_actions_adddup2(self.ptr(), n as i32, dest) }
+            },
+            None => {
+                let path = b"/dev/null\0";
+                let mode = if dest == 0 { 0i32 } else { 1i32 };
+                unsafe { ffi::posix_spawn_file_actions_addopen(self.ptr(), dest, &raw const path[0], mode, 0) }
+            },
+        };
+        if rc == 0 { Ok(()) } else { Err(-(rc as isize)) }
+    }
+}
+
+pub(super) fn launch(cmd: &Command) -> Result<Child, isize> {
+    let mut actions = Actions { storage: [0u64; 10], active: false };
+    if let Err(e) = actions.setup(cmd) { return Err(e); }
+    let mut stdin = None;
+    let mut stdout = None;
+    let mut stderr = None;
+    // All pipe ends have CLOEXEC. Only the child's dup2 destinations
+    // survive exec. Keep their source descriptors live through spawnp.
+    let mut sources = [None, None, None];
+    let mut i = 0usize;
+    while i < 3 {
+        match cmd.streams[i] {
+            Stdio::Inherit => { i += 1; continue; },
+            Stdio::Null => {},
+            Stdio::Piped => {
+                let (tx, rx) = match pipe::pipe() { Ok(p) => p, Err(e) => return Err(e) };
+                let fd = if i == 0 {
+                    stdin = Some(ChildStdin::new(tx));
+                    rx.into_blocking_fd()
+                } else {
+                    if i == 1 { stdout = Some(rx); } else { stderr = Some(rx); }
+                    tx.into_blocking_fd()
+                };
+                sources[i] = match fd { Ok(f) => Some(f), Err(e) => return Err(e) };
+            },
+        }
+        if let Err(e) = actions.install(i as i32, &sources[i]) { return Err(e); }
+        i += 1;
+    }
+    let pid = match start(cmd, &mut actions) { Ok(n) => n, Err(e) => return Err(e) };
+    Ok(Child::new(pid, cmd.kill, stdin, stdout, stderr))
+}
+
+fn start(cmd: &Command, actions: &mut Actions) -> Result<i32, isize> {
+    let null = 0 as *const u8;
+    let mut args = [null; 33];
+    let mut vars = [null; 513];
+    let mut data = [0u8; 65536];
+    let mut i = 0usize;
+    while i < cmd.argc { args[i] = cmd.argv[i].ptr(); i += 1; }
+    let mut count = 0usize;
+    if !cmd.clear {
+        let env = core::process::variables();
+        if env.len() > 65536 { return Err(-7); }
+        let mut pos = 0usize;
+        while pos < env.len() {
+            let start = pos;
+            while pos < env.len() && env.byte(pos) != 0 {
+                data[pos] = env.byte(pos);
+                pos += 1;
+            }
+            if pos == env.len() { return Err(-22); }
+            let mut end = start;
+            while end < pos && data[end] != b'=' { end += 1; }
+            if cmd.find(&data, start, end - start) == cmd.count {
+                if count == 512 { return Err(-7); }
+                vars[count] = &raw const data[start];
+                count += 1;
+            }
+            pos += 1;
+        }
+    }
+    i = 0;
+    while i < cmd.count {
+        if !cmd.changes[i].remove {
+            if count == 512 { return Err(-7); }
+            vars[count] = cmd.changes[i].word.ptr();
+            count += 1;
+        }
+        i += 1;
+    }
+    let mut attrs = Attrs { storage: [0u64; 42], active: false };
+    if let Err(e) = attrs.setup(cmd.group) { return Err(e); }
+    let vectors = Vectors { args: &args, vars: &vars, actions, attrs: &mut attrs };
+    let mut j = 0usize;
+    while j < cmd.program.len {
+        if cmd.program.data[j] == b'/' { return vectors.run(&cmd.program, false); }
+        j += 1;
+    }
+    if cmd.program.len == 0 { return Err(-2); }
+    let index = cmd.find(b"PATH", 0, 4);
+    if index < cmd.count && !cmd.changes[index].remove {
+        let path = &cmd.changes[index].word;
+        return vectors.search(&cmd.program, &path.data, 5, path.len);
+    }
+    if cmd.clear || index < cmd.count {
+        return vectors.search(&cmd.program, b"/bin:/usr/bin", 0, 13);
+    }
+    vectors.run(&cmd.program, true)
+}
+
+// glibc x86-64 posix_spawnattr_t is 336 bytes, aligned to 8.
+struct Attrs { storage: [u64; 42], active: bool }
+
+impl Drop for Attrs {
+    fn drop(&mut self) {
+        if self.active { unsafe { ffi::posix_spawnattr_destroy(self.ptr()); } }
+    }
+}
+
+impl Attrs {
+    fn ptr(&mut self) -> *mut u8 { &raw mut self.storage[0] as *mut u8 }
+
+    fn setup(&mut self, group: i32) -> Result<(), isize> {
+        let init = unsafe { ffi::posix_spawnattr_init(self.ptr()) };
+        if init != 0 { return Err(-(init as isize)); }
+        self.active = true;
+        // Restore SIGPIPE in children. The parent ignores it so pipe
+        // writes can return EPIPE. glibc sigset_t stores signal n at bit n-1.
+        let mut signals = [0u64; 16];
+        signals[0] = 4096;
+        let rc = unsafe { ffi::posix_spawnattr_setsigdefault(self.ptr(), &raw const signals[0] as *const u8) };
+        if rc != 0 { return Err(-(rc as isize)); }
+        let mut flags = 4i16;
+        if group >= 0 {
+            let rc = unsafe { ffi::posix_spawnattr_setpgroup(self.ptr(), group) };
+            if rc != 0 { return Err(-(rc as isize)); }
+            flags = 6;
+        }
+        let rc = unsafe { ffi::posix_spawnattr_setflags(self.ptr(), flags) };
+        if rc != 0 { return Err(-(rc as isize)); }
+        Ok(())
+    }
+}
+
+use super::Word;
+
+#[derive(Drop)]
+struct Vectors<'a> {
+    args: &'a [*const u8; 33],
+    vars: &'a [*const u8; 513],
+    actions: &'a Actions,
+    attrs: &'a Attrs,
+}
+
+impl<'a> Vectors<'a> {
+    fn run(&self, name: &Word, search: bool) -> Result<i32, isize> {
+        let mut pid = 0i32;
+        // Private call from start. Both vectors have an extra null slot.
+        // Strings stay live in cmd and data through this synchronous call.
+        let actions = &raw const self.actions.storage[0] as *const u8;
+        let attrs = &raw const self.attrs.storage[0] as *const u8;
+        let rc = unsafe {
+            if search {
+                ffi::posix_spawnp(&raw mut pid, name.ptr(), actions, attrs,
+                    &raw const self.args[0], &raw const self.vars[0])
+            } else {
+                ffi::posix_spawn(&raw mut pid, name.ptr(), actions, attrs,
+                    &raw const self.args[0], &raw const self.vars[0])
+            }
+        };
+        if rc != 0 { return Err(-(rc as isize)); }
+        Ok(pid)
+    }
+
+    // spawnp searches the parent PATH. Resolve a child override in the
+    // child's directory by trying each candidate directly without a shell.
+    fn search<const N: usize>(&self, name: &Word, path: &[u8; N], start: usize, len: usize)
+        -> Result<i32, isize>
+        requires { start ≤ len }
+        requires { len ≤ N }
+    {
+        let mut i = start;
+        let mut failure = -2isize;
+        loop {
+            let mut candidate = Word::empty();
+            while i < len && path[i] != b':' {
+                if candidate.len == 1023 { return Err(-36); }
+                candidate.data[candidate.len] = path[i];
+                candidate.len += 1;
+                i += 1;
+            }
+            if candidate.len != 0 && candidate.append("/") != 0 { return Err(-36); }
+            if name.len > 1023 - candidate.len { return Err(-36); }
+            let mut j = 0usize;
+            while j < name.len {
+                candidate.data[candidate.len] = name.data[j];
+                candidate.len += 1;
+                j += 1;
+            }
+            match self.run(&candidate, false) {
+                Err(-2) | Err(-20) => {},
+                Err(-13) => failure = -13,
+                result => return result,
+            }
+            if i == len { break; }
+            i += 1;
+        }
+        Err(failure)
+    }
+}

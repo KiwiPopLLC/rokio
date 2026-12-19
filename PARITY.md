@@ -41,6 +41,19 @@ sent 2 MiB under backpressure, read a fragmented reply and distinguished
 close_notify from a truncated stream. It rejected missing ALPN and sent
 the expected SNI. The connector is a separate client-only adapter.
 
+## Child processes
+
+The [optional process tests](process/tests.rt) follow
+[Tokio Command and Child](https://github.com/tokio-rs/tokio/blob/acee7320aab8c8c1a359dd3eb1b87d17b0e8d03a/tokio/src/process/mod.rs)
+and upstream process tests for argument zero, changing runtimes, repeated
+waits, killing after wait, kill on drop, stdin shutdown and issues
+42, 2174, 7051 and 8042. The 16 Rust tests in those ten files passed.
+The Rattle tests include 100 concurrent launches, a 512 KiB write under
+backpressure, 128 KiB packet-mode output, and a pending writer whose
+reader exits. A separate comparison checked child PATH overrides,
+environment replacement, signal status, timeouts and capture overflow.
+Six Rally fixture processes ran concurrently with matching exit codes.
+
 ## Remaining differences
 
 * Inline concurrency macros accept up to 16 futures. Selection supports
@@ -50,7 +63,11 @@ the expected SNI. The connector is a separate client-only adapter.
 * Async scheduling is single-driver. Native blocking workers do not provide
   a multi-thread work-stealing executor. `spawn_blocking` is unsafe and
   requires isolation from driver state. Cancellation cannot interrupt a
-  running blocking callback. Process spawning is unavailable.
+  running blocking callback.
+* [Process support](process/README.md) requires an optional glibc build.
+  Launch errors use negative errno. Capture holds 16 KiB per stream.
+  Use explicit waits for reliable cleanup. Arbitrary descriptor passing,
+  non-UTF-8 arguments, uid/gid changes and pre-exec hooks are unavailable.
 * The Linux runtime uses epoll and eventfd. A combined wait has room for
   16 descriptors. A join set holds 16 tasks. File transfers use bounded
   worker buffers. Check returned errors on allocation and registration.
