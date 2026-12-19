@@ -803,3 +803,12 @@ Each `DirEntry` shares the open descriptor and can still call
 `file_name()` for raw bytes and length (up to 255 bytes), `ino()` for
 the inode, or `path(&mut out)` for a joined path. A short path buffer
 returns -36 without changing it. Filesystem calls run on the driver.
+
+Custom futures can use `Receiver::poll_recv(cx)` and
+`poll_recv_many(cx, &mut buffer, &mut used, limit)` on bounded mpsc
+channels. Pending calls register the read descriptor and leave the queue
+and output untouched. Only one task may use the receiver at a time. The
+next poll or `try_recv` consumes any pending wake. Batch reads wait only
+for the first item. At EOF a single receive returns
+`Err(RecvError::Disconnected)` and a batch returns `Ok(0)`. Both paths
+wait for outstanding permits and queued messages after receiver close.

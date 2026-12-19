@@ -48,6 +48,7 @@ async fn blocked(tx: Sender<'_, u32, 1>) -> u8 {
 }
 
 async fn drain() -> u8 {
+    let polling = poll_receiver().await; if polling != 0 { return polling; }
     let rc = batches().await;
     if rc != 0 { return rc; }
     let code = reservations().await;
@@ -145,4 +146,42 @@ async fn batches() -> u8 {
     match rx.recv_many(&mut out, &mut len, 3).await { Ok(1) => {}, _ => return 242 }
     if out[0] != 12 || len != 1 { return 243; }
     match rx.recv_many(&mut out, &mut len, 3).await { Ok(0) => 0, _ => 244 }
+}
+
+async fn poll_receiver() -> u8 {
+    let mut buf = Storage::<u32, 3>::new();
+    let (tx, mut rx) = match channel(&mut buf) { Ok(v) => v, _ => return 160 };
+    let mut out = [10u32; 4];
+    let mut used = 1usize;
+    let mut wait = core::Wait::Dormant;
+    {
+        let mut cx = core::Context(&mut wait);
+        match rx.poll_recv(&mut cx) { Poll::Pending => {}, _ => return 161 }
+    }
+    match wait { core::Wait::Io(_, 1) => {}, _ => return 162 }
+    let mut cx = core::Context(&mut wait);
+    match rx.poll_recv_many(&mut cx, &mut out, &mut used, 0) {
+        Poll::Ready(Ok(0)) => {}, _ => return 163,
+    }
+    match rx.poll_recv_many(&mut cx, &mut out, &mut used, 3) {
+        Poll::Pending => {}, _ => return 164,
+    }
+    if used != 1 { return 165; }
+    if let Err(_) = tx.try_send(11) { return 166; }
+    if let Err(_) = tx.try_send(12) { return 167; }
+    match rx.poll_recv_many(&mut cx, &mut out, &mut used, 3) {
+        Poll::Ready(Ok(2)) => {}, _ => return 168,
+    }
+    if used != 3 || out[0] != 10 || out[1] != 11 || out[2] != 12 { return 169; }
+    let p = match tx.reserve().await { Ok(v) => v, _ => return 170 };
+    rx.close();
+    match rx.poll_recv(&mut cx) { Poll::Pending => {}, _ => return 171 }
+    p.send(13);
+    match rx.try_recv() { Ok(13) => {}, _ => return 172 }
+    match rx.poll_recv(&mut cx) {
+        Poll::Ready(Err(RecvError::Disconnected)) => {}, _ => return 173,
+    }
+    match rx.poll_recv_many(&mut cx, &mut out, &mut used, 1) {
+        Poll::Ready(Ok(0)) => 0, _ => 174,
+    }
 }
