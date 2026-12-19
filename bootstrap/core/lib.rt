@@ -1,4 +1,6 @@
 // Minimal language items for the self-hosted build, isolated from the library.
+pub mod any;
+
 #[lang = "prelude"]
 pub mod prelude {
     pub use crate::{Future, Poll, Context, Drop, Result};
@@ -65,7 +67,7 @@ pub trait Unpin {}
 // Field names produced by derive macros borrow static UTF-8 bytes.
 #[macro_export]
 macro_rules! stringify {
-    ($field:ident) => { builtin # stringify };
+    ($($token:tt)*) => { builtin # stringify };
 }
 
 #[lang = "non_null"]
@@ -109,8 +111,10 @@ pub mod mem {
     pub unsafe fn unmap_pages(start: *mut u8, bytes: usize);
     #[intrinsic = "drop_in_place"]
     pub unsafe fn drop_in_place<T: Drop>(target: *mut T);
+    /// Move out an initialized value. The caller owns the storage and
+    /// must not read or drop it again before reinitializing it.
     #[intrinsic = "load"]
-    unsafe fn load<T>(source: *const T) -> T;
+    pub unsafe fn load<T>(source: *const T) -> T;
     #[intrinsic = "store"]
     pub unsafe fn store<T>(target: *mut T, value: T);
 
