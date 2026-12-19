@@ -819,6 +819,7 @@ Set `manifest` to the desired filename and repeat the commands above.
 | [crates-io](crates-io) | Partial reads and writes, EOF, flush, shutdown, adapters and copy |
 | [crates-net](crates-net) | Generic I/O, TCP acceptance and refusal |
 | [crates-sockets](crates-sockets) | TCP, UDP and Unix-domain sockets, readiness, socket options and half-close |
+| [crates-pipe](crates-pipe) | Linux anonymous pipes, readiness, backpressure, descriptor ownership and optional FIFO tests |
 | [crates-echo-test](crates-echo-test) | The real echo workers, an idle client, backpressure and 100 reconnects |
 | [crates-echo](crates-echo) | Four-worker loopback example. The first line is its port |
 
@@ -1113,3 +1114,46 @@ root and all children. Overflow reports -28. Timers share one earliest
 deadline. There is no persistent enter guard, panic policy or migration
 between threads. As elsewhere in Rokio, native blocking callbacks must
 never access the single-threaded scheduler.
+
+### Unix pipes and readiness
+
+`net::unix::pipe::pipe()` returns a nonblocking `(Sender, Receiver)`.
+Use `AsyncWriteExt` and `AsyncReadExt` for backpressure and exact reads,
+or `try_write(&data, len)` and `try_read(&mut buf)` for one attempt.
+A pending poll transfers no bytes. A cancelled multi-step operation
+may have transferred a prefix. As in Tokio, sender shutdown flushes.
+Dropping the last writer signals EOF once buffered bytes are drained.
+A closed reader causes a write to fail with `-32`.
+
+`pipe::OpenOptions::new().open_receiver(path)` and `open_sender(path)`
+open an existing FIFO synchronously with O_NONBLOCK and O_CLOEXEC.
+Paths accept at most 4095 non-NUL bytes. The default checks the
+descriptor type and rejects non-FIFOs with `-22`. Use `unchecked(true)`
+only on a known pipe. A writer without a reader receives `-6`. A reader
+waits for the first writer, then sees EOF when writers disconnect.
+Linux `read_write(true)` keeps both ends open and suppresses that EOF.
+The caller owns creation and removal of the filesystem entry.
+
+`into_blocking_fd()` and `into_nonblocking_fd()` transfer ownership.
+`Sender::from_owned_fd` and `Receiver::from_owned_fd` check the type
+and access direction and enable nonblocking mode. Changing mode affects
+duplicates of the same open file description. The unsafe raw constructor
+requires exclusive ownership. Closing the descriptor manually while it
+is owned by Rokio violates that requirement.
+
+Pipes and TCP, UDP and Unix sockets support `ready(Interest::READABLE)`
+and `ready(Interest::WRITABLE)`. Combine interests with `add` on sockets.
+Socket waits borrow the socket exclusively. Pipes wait on one direction.
+Readiness is a fresh poll snapshot, so retry after `-11`. The `try_io`
+callback is a function pointer taking the borrowed descriptor number.
+It must leave the descriptor open and nonblocking. Stream and pipe
+`try_read_vectored` and `try_write_vectored` accept arrays of
+`io::IoSliceMut` and `io::IoSlice` built from borrowed arrays. One
+system call processes at most the first 1024 entries.
+
+For [the FIFO cases](tests/pipe/main.rt), build `crates-pipe`, then
+run the binary with `--fifo` in a temporary directory containing a
+FIFO named `test.fifo`. Without arguments the tests use anonymous pipes.
+The pinned compiler's Linux syscall table lacks fork, execve and wait4.
+Child-process spawning and Tokio's process-to-pipe conversions remain
+unsupported. Regular `fs::File` handles are separate from pipe descriptors.

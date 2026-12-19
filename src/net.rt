@@ -193,17 +193,48 @@ struct Readiness { fd: u32, flags: u32 }
 impl Future for Readiness {
     type Output = Result<(), isize>;
     fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // A timeout or a different branch may poll before the I/O event.
-        // Probe without blocking. Linux poll and epoll share IN and OUT bits.
-        let mut entry = PollFd { fd: self.fd, events: self.flags as u16, revents: 0 };
-        let rc = unsafe { os::poll(&raw mut entry as *mut u8, 1, 0) };
-        if rc > 0 { return Poll::Ready(Ok(())); }
-        if rc == -4 { cx.wake_by_ref(); }
-        else if rc < 0 { return Poll::Ready(Err(rc)); }
-        else { *cx.0 = Wait::Io(self.fd, self.flags); }
-        Poll::Pending
+        poll_ready(self.fd, self.flags, cx)
     }
 
+    fn finish(pin self) {}
+}
+
+// Probe without blocking because another branch may have woken the task.
+// Linux poll and epoll share IN and OUT bits. POLLHUP and POLLERR are
+// reported even if the caller didn't ask for them.
+fn probe(fd: u32, flags: u32) -> Result<crate::io::Ready, isize> {
+    // POLLRDHUP detects a peer half-close even with unread bytes.
+    let events = if flags & READABLE != 0 { flags | 8192 } else { flags };
+    let mut entry = PollFd { fd, events: events as u16, revents: 0 };
+    // poll updates one repr(C) pollfd through the exclusive borrow.
+    let rc = unsafe { os::poll(&raw mut entry as *mut u8, 1, 0) };
+    if rc < 0 { return Err(rc); }
+    if rc == 0 { return Err(-11); }
+    if entry.revents & 32 != 0 { return Err(-9); }
+    Ok(crate::io::Ready::from_poll(entry.revents, flags))
+}
+
+fn poll_result<T>(result: Result<T, isize>, fd: u32, flags: u32, cx: &mut Context<'_>)
+    -> Poll<Result<T, isize>> {
+    match result {
+        Err(-11) => { *cx.0 = Wait::Io(fd, flags); Poll::Pending }
+        Err(-4) => { cx.wake_by_ref(); Poll::Pending }
+        other => Poll::Ready(other),
+    }
+}
+
+fn poll_ready(fd: u32, flags: u32, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+    let status = match probe(fd, flags) { Ok(_) => Ok(()), Err(e) => Err(e) };
+    poll_result(status, fd, flags, cx)
+}
+
+#[derive(Drop)]
+struct Event { fd: u32, flags: u32 }
+impl Future for Event {
+    type Output = Result<crate::io::Ready, isize>;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        poll_result(probe(self.fd, self.flags), self.fd, self.flags, cx)
+    }
     fn finish(pin self) {}
 }
 
@@ -373,3 +404,49 @@ impl AsyncWrite for TcpStream {
 pub mod tcp;
 pub mod unix;
 pub use unix::{UnixDatagram, UnixListener, UnixStream};
+
+impl TcpStream {
+    pub async fn ready(&mut self, interest: crate::io::Interest) -> Result<crate::io::Ready, isize> {
+        crate::net::Event { fd: self.socket.fd, flags: interest.0 }.await
+    }
+
+    pub fn poll_read_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        crate::net::poll_ready(self.socket.fd, READABLE, cx)
+    }
+
+    pub fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        crate::net::poll_ready(self.socket.fd, WRITABLE, cx)
+    }
+
+    pub fn try_io<T>(&self, interest: crate::io::Interest, f: fn(u32) -> Result<T, isize>) -> Result<T, isize> {
+        let fd = self.socket.fd;
+        match crate::net::probe(fd, interest.0) { Ok(_) => f(fd), Err(e) => Err(e) }
+    }
+}
+
+fn write_vectored<const N: usize>(fd: u32, bufs: &[crate::io::IoSlice<'_>; N]) -> Result<usize, isize> {
+    let count = if N > 1024 { 1024usize } else { N };
+    if count == 0 { return Ok(0); }
+    // Each IoSlice describes a borrowed input. One writev preserves Linux
+    // pipe atomicity up to PIPE_BUF. The runtime ignores SIGPIPE.
+    size(unsafe { os::writev(fd, &raw const bufs[0] as *const u8, count) })
+}
+
+fn read_vectored<const N: usize>(fd: u32, bufs: &mut [crate::io::IoSliceMut<'_>; N]) -> Result<usize, isize> {
+    let count = if N > 1024 { 1024usize } else { N };
+    let mut i = 0usize;
+    while i < count && bufs[i].len() == 0 { i += 1; }
+    if i == count { return Ok(0); }
+    if let Err(e) = probe(fd, READABLE) { return Err(e); }
+    // Exclusive borrows keep all ranges disjoint until readv returns.
+    size(unsafe { os::readv(fd, &raw mut bufs[0] as *mut u8, count) })
+}
+
+impl TcpStream {
+    pub fn try_write_vectored<const N: usize>(&self, bufs: &[crate::io::IoSlice<'_>; N]) -> Result<usize, isize> {
+        write_vectored(self.socket.fd, bufs)
+    }
+    pub fn try_read_vectored<const N: usize>(&self, bufs: &mut [crate::io::IoSliceMut<'_>; N]) -> Result<usize, isize> {
+        read_vectored(self.socket.fd, bufs)
+    }
+}

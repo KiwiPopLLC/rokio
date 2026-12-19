@@ -143,3 +143,13 @@ pub unsafe fn getrandom(buffer: *mut u8, size: usize, flags: u32) -> isize;
 
 #[system_call = "getdents64"]
 pub unsafe fn getdents64(fd: u32, buf: *mut u8, count: u32) -> isize;
+#[system_call = "pipe2"]
+pub unsafe fn pipe2(pair: *mut u8, flags: u32) -> isize;
+#[system_call = "fcntl_getfl"]
+pub unsafe fn fcntl_getfl(fd: u32, command: u32) -> isize;
+#[system_call = "ioctl_fionbio"]
+pub unsafe fn ioctl_fionbio(fd: u32, request: u32, enable: *const u8) -> isize;
+#[system_call = "readv"]
+pub unsafe fn readv(fd: u32, buffers: *mut u8, count: usize) -> isize;
+#[system_call = "writev"]
+pub unsafe fn writev(fd: u32, buffers: *const u8, count: usize) -> isize;

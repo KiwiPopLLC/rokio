@@ -2,9 +2,9 @@
 use crate::io::{AsyncRead, AsyncWrite, AsyncReadExt, AsyncWriteExt, SeekFrom};
 use crate::task::yield_now;
 
-const CWD: u32 = 4294967196; // AT_FDCWD (-100)
+pub(crate) const CWD: u32 = 4294967196; // AT_FDCWD (-100)
 
-fn path<const N: usize>(bytes: &[u8; N]) -> Result<[u8; 4096], isize> {
+pub(crate) fn path<const N: usize>(bytes: &[u8; N]) -> Result<[u8; 4096], isize> {
     if N >= 4096 { return Err(-36); }
     let mut p = [0u8; 4096];
     let mut i = 0usize;
@@ -27,11 +27,12 @@ impl Metadata {
     pub fn is_dir(&self) -> bool { self.mode & 61440 == 16384 }
     pub fn is_file(&self) -> bool { self.mode & 61440 == 32768 }
     pub fn is_symlink(&self) -> bool { self.mode & 61440 == 40960 }
+    pub fn is_fifo(&self) -> bool { self.mode & 61440 == 4096 }
     pub fn len(&self) -> u64 { self.size }
     pub fn is_empty(&self) -> bool { self.size == 0 }
 }
 
-fn decode(stat: &[u8; 144], rc: isize) -> Result<Metadata, isize> {
+pub(crate) fn decode(stat: &[u8; 144], rc: isize) -> Result<Metadata, isize> {
     if rc < 0 { return Err(rc); }
     // Linux x86-64 stat has st_mode at offset 24 and st_size at 48.
     let mode = stat[24] as u32 + 256 * stat[25] as u32;

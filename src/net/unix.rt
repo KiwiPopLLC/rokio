@@ -1,4 +1,5 @@
 //! Linux Unix-domain sockets. A pathname is never unlinked automatically.
+pub mod pipe;
 use super::{Socket, TcpListener, TcpStream, NONBLOCK_CLOEXEC};
 use crate::io::{AsyncRead, AsyncWrite};
 
@@ -271,5 +272,44 @@ impl UnixDatagram {
                 result => return result,
             }
         }
+    }
+}
+
+impl UnixStream {
+    pub async fn ready(&mut self, interest: crate::io::Interest) -> Result<crate::io::Ready, isize> {
+        self.inner.ready(interest).await
+    }
+    pub fn poll_read_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        self.inner.poll_read_ready(cx)
+    }
+    pub fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        self.inner.poll_write_ready(cx)
+    }
+    pub fn try_io<T>(&self, interest: crate::io::Interest, f: fn(u32) -> Result<T, isize>) -> Result<T, isize> {
+        self.inner.try_io(interest, f)
+    }
+}
+
+impl UnixDatagram {
+    pub async fn ready(&mut self, interest: crate::io::Interest) -> Result<crate::io::Ready, isize> {
+        self.inner.ready(interest).await
+    }
+    pub fn poll_recv_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        self.inner.poll_recv_ready(cx)
+    }
+    pub fn poll_send_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        self.inner.poll_send_ready(cx)
+    }
+    pub fn try_io<T>(&self, interest: crate::io::Interest, f: fn(u32) -> Result<T, isize>) -> Result<T, isize> {
+        self.inner.try_io(interest, f)
+    }
+}
+
+impl UnixStream {
+    pub fn try_write_vectored<const N: usize>(&self, bufs: &[crate::io::IoSlice<'_>; N]) -> Result<usize, isize> {
+        self.inner.try_write_vectored(bufs)
+    }
+    pub fn try_read_vectored<const N: usize>(&self, bufs: &mut [crate::io::IoSliceMut<'_>; N]) -> Result<usize, isize> {
+        self.inner.try_read_vectored(bufs)
     }
 }

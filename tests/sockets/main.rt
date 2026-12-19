@@ -1,3 +1,4 @@
+use rokio::io::Interest;
 mod dns;
 mod unix;
 use rokio::net::{SocketAddr, TcpSocket, TcpStream, UdpSocket};
@@ -24,6 +25,10 @@ async fn addresses() -> u8 {
     }
     let a = match UdpSocket::bind(b"localhost:0").await { Ok(s) => s, _ => return 83 };
     let mut b = match UdpSocket::bind(([127u8,0,0,1], 0u16)).await { Ok(s) => s, _ => return 84 };
+    if let Ok(_) = timeout(2, b.ready(Interest::READABLE)).await { return 225; }
+    match b.ready(Interest::READABLE.add(Interest::WRITABLE)).await {
+        Ok(ev) => if ev.is_readable() || !ev.is_writable() { return 226; }, _ => return 227,
+    }
     let dest = match b.local_addr() { Ok(v) => v, _ => return 85 };
     if let Err(_) = a.try_send_to(b"a", 1, &dest) { return 86; }
     let mut buf = [0u8; 1];
@@ -149,6 +154,9 @@ async fn tcp() -> u8 {
     let addr = match listener.local_addr() { Ok(a) => a, Err(_) => return 42 };
     let mut a = match TcpStream::connect((b"LOCALHOST", addr.port())).await { Ok(s) => s, Err(_) => return 43 };
     let mut b = match listener.accept().await { Ok(s) => s, Err(_) => return 44 };
+    match b.ready(Interest::WRITABLE).await {
+        Ok(ev) => if !ev.is_writable() || ev.is_write_closed() { return 228; }, _ => return 229,
+    }
     match b.linger() { Ok(Some(d)) => if d.as_secs() != 2 { return 188; }, _ => return 189 }
     if let Err(_) = b.set_linger(None) { return 190; }
     if let Err(_) = a.set_zero_linger() { return 191; }

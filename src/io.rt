@@ -319,3 +319,67 @@ impl<T: AsyncSeek> AsyncSeekExt for T {}
 pub use crate::sync::memory::{duplex, simplex, DuplexStream, SimplexReader, SimplexWriter};
 mod relay;
 pub use relay::{copy_bidirectional, copy_bidirectional_with_sizes, CopyBidirectional};
+
+/// Linux poll interests for nonblocking descriptors.
+#[derive(Copy, Drop)]
+pub struct Interest(pub(crate) u32);
+impl Interest {
+    pub const READABLE: Self = Interest(1);
+    pub const WRITABLE: Self = Interest(4);
+    pub fn add(self, other: Self) -> Self { Interest(self.0 | other.0) }
+    pub fn remove(self, other: Self) -> core::Option<Self> {
+        let remaining = self.0 & !other.0;
+        if remaining == 0 { core::Option::None } else { core::Option::Some(Interest(remaining)) }
+    }
+    pub fn is_readable(&self) -> bool { self.0 & 1 != 0 }
+    pub fn is_writable(&self) -> bool { self.0 & 4 != 0 }
+}
+
+#[derive(Copy, Drop)]
+pub struct Ready(pub(crate) u16);
+impl Ready {
+    pub const EMPTY: Self = Ready(0);
+    pub const READABLE: Self = Ready(1);
+    pub const WRITABLE: Self = Ready(4);
+    pub const READ_CLOSED: Self = Ready(16);
+    pub const WRITE_CLOSED: Self = Ready(32);
+    pub const ERROR: Self = Ready(8);
+    pub fn is_empty(&self) -> bool { self.0 == 0 }
+    pub fn is_readable(&self) -> bool { self.0 & 17 != 0 }
+    pub fn is_writable(&self) -> bool { self.0 & 36 != 0 }
+    pub fn is_read_closed(&self) -> bool { self.0 & 16 != 0 }
+    pub fn is_write_closed(&self) -> bool { self.0 & 32 != 0 }
+    pub fn is_error(&self) -> bool { self.0 & 8 != 0 }
+
+    // Normalize Linux poll bits to mio close events, then restrict the
+    // result to the requested interests. POLLERR alone closes a pipe writer.
+    pub(crate) fn from_poll(bits: u16, flags: u32) -> Self {
+        let mut result = bits & flags as u16 & 5;
+        if flags & 1 != 0 && bits & 8208 != 0 { result |= 16; }
+        if flags & 4 != 0 && (bits & 16 != 0 || bits & 12 == 12 || bits == 8) { result |= 32; }
+        Ready(result)
+    }
+}
+
+// Linux iovec layout. The pointer's type carries the borrow of the
+// entire source array. It is passed to the kernel, never dereferenced
+// as a pointer to a Rattle reference.
+#[repr(C)]
+#[derive(Copy, Drop)]
+pub struct IoSlice<'a> { data: *const &'a u8, len: usize }
+#[repr(C)]
+#[derive(Drop)]
+pub struct IoSliceMut<'a> { data: *mut &'a mut u8, len: usize }
+
+impl<'a> IoSlice<'a> {
+    pub fn new<const N: usize>(data: &'a [u8; N]) -> Self {
+        IoSlice { data: &raw const *data as *const &'a u8, len: N }
+    }
+    pub fn len(&self) -> usize { self.len }
+}
+impl<'a> IoSliceMut<'a> {
+    pub fn new<const N: usize>(data: &'a mut [u8; N]) -> Self {
+        IoSliceMut { data: &raw mut *data as *mut &'a mut u8, len: N }
+    }
+    pub fn len(&self) -> usize { self.len }
+}

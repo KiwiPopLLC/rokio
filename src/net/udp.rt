@@ -142,3 +142,22 @@ impl UdpSocket {
         match self.peek_from(buf).await { Ok((n, _)) => Ok(n), Err(e) => Err(e) }
     }
 }
+
+impl UdpSocket {
+    pub async fn ready(&mut self, interest: crate::io::Interest) -> Result<crate::io::Ready, isize> {
+        crate::net::Event { fd: self.socket.fd, flags: interest.0 }.await
+    }
+
+    pub fn poll_recv_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        crate::net::poll_ready(self.socket.fd, READABLE, cx)
+    }
+
+    pub fn poll_send_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        crate::net::poll_ready(self.socket.fd, WRITABLE, cx)
+    }
+
+    pub fn try_io<T>(&self, interest: crate::io::Interest, f: fn(u32) -> Result<T, isize>) -> Result<T, isize> {
+        let fd = self.socket.fd;
+        match crate::net::probe(fd, interest.0) { Ok(_) => f(fd), Err(e) => Err(e) }
+    }
+}
