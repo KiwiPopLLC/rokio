@@ -1,8 +1,12 @@
-//! Numeric IP and local loopback resolution without blocking DNS.
+//! Numeric addresses and deferred host lookup for async socket operations.
 use super::{SocketAddr, ToSocketAddrs};
 
 impl ToSocketAddrs for ([u8; 4], u16) {
     fn to_socket_addrs(self) -> SocketAddr { SocketAddr::new(self.0, self.1) }
+}
+
+impl ToSocketAddrs for ([u8; 16], u16) {
+    fn to_socket_addrs(self) -> SocketAddr { SocketAddr::new_v6(self.0, self.1, 0) }
 }
 
 impl<'a> ToSocketAddrs for &'a SocketAddr {
@@ -11,13 +15,16 @@ impl<'a> ToSocketAddrs for &'a SocketAddr {
 
 pub trait Resolve {
     fn resolve(self) -> Result<SocketAddr, isize>;
+    fn addresses(self) -> Result<SocketAddrs, isize> {
+        match self.resolve() { Ok(a) => Ok(SocketAddrs::one(a)), Err(e) => Err(e) }
+    }
 }
 
 impl<T: ToSocketAddrs> Resolve for T {
     fn resolve(self) -> Result<SocketAddr, isize> { Ok(self.to_socket_addrs()) }
 }
 
-fn host<const N: usize>(bytes: &[u8; N], end: usize, local: bool) -> Result<[u8; 4], isize> {
+pub(super) fn host<const N: usize>(bytes: &[u8; N], end: usize, local: bool) -> Result<[u8; 4], isize> {
     if local && end == 9 {
         let mut i = 0usize;
         while i < 9 {
@@ -48,7 +55,7 @@ fn host<const N: usize>(bytes: &[u8; N], end: usize, local: bool) -> Result<[u8;
     Ok(ip)
 }
 
-fn ipv6<const N: usize>(bytes: &[u8; N], start: usize, end: usize, port: u16) -> Result<SocketAddr, isize> {
+pub(super) fn ipv6<const N: usize>(bytes: &[u8; N], start: usize, end: usize, port: u16) -> Result<SocketAddr, isize> {
     let mut limit = start;
     while limit < end && bytes[limit] != 37 { limit += 1; }
     let mut scope = 0usize;
@@ -125,7 +132,7 @@ fn ipv6<const N: usize>(bytes: &[u8; N], start: usize, end: usize, port: u16) ->
     Ok(SocketAddr::new_v6(ip, port, scope as u32))
 }
 
-fn parse<const N: usize>(bytes: &[u8; N], local: bool) -> Result<SocketAddr, isize> {
+fn split<const N: usize>(bytes: &[u8; N]) -> Result<(usize, u16), isize> {
     let mut i = 0usize;
     let bracket = N > 0 && bytes[0] == 91;
     if bracket {
@@ -145,8 +152,13 @@ fn parse<const N: usize>(bytes: &[u8; N], local: bool) -> Result<SocketAddr, isi
         if port > 65535 { return Err(-22); }
         i += 1;
     }
-    if bracket { return ipv6(bytes, 1, end - 1, port as u16); }
-    match host(bytes, end, local) { Ok(ip) => Ok(SocketAddr::new(ip, port as u16)), Err(e) => Err(e) }
+    Ok((end, port as u16))
+}
+
+fn parse<const N: usize>(bytes: &[u8; N], local: bool) -> Result<SocketAddr, isize> {
+    let (end, port) = match split(bytes) { Ok(v) => v, Err(e) => return Err(e) };
+    if bytes[0] == 91 { return ipv6(bytes, 1, end - 1, port); }
+    match host(bytes, end, local) { Ok(ip) => Ok(SocketAddr::new(ip, port)), Err(e) => Err(e) }
 }
 
 impl SocketAddr {
@@ -159,9 +171,18 @@ impl SocketAddr {
 
 impl<'a, const N: usize> Resolve for &'a [u8; N] {
     fn resolve(self) -> Result<SocketAddr, isize> { parse(self, true) }
+    fn addresses(self) -> Result<SocketAddrs, isize> {
+        if let Ok(a) = parse(self, true) { return Ok(SocketAddrs::one(a)); }
+        let (end, port) = match split(self) { Ok(v) => v, Err(e) => return Err(e) };
+        SocketAddrs::named(self, end, port)
+    }
 }
 
 impl<'a, const N: usize> Resolve for (&'a [u8; N], u16) {
+    fn addresses(self) -> Result<SocketAddrs, isize> {
+        if let Ok(a) = self.resolve() { return Ok(SocketAddrs::one(a)); }
+        SocketAddrs::named(self.0, N, self.1)
+    }
     fn resolve(self) -> Result<SocketAddr, isize> {
         let mut i = 0usize;
         while i < N {
@@ -173,18 +194,93 @@ impl<'a, const N: usize> Resolve for (&'a [u8; N], u16) {
 }
 
 #[derive(Drop)]
-pub struct SocketAddrs { address: SocketAddr, pending: bool }
+pub struct SocketAddrs {
+    pub(super) items: [SocketAddr; 16],
+    pub(super) len: usize,
+    index: usize,
+    pub(super) name: [u8; 254],
+    pub(super) size: usize,
+    pub(super) port: u16,
+}
 
 impl SocketAddrs {
+    fn one(a: SocketAddr) -> Self {
+        SocketAddrs { items: [a; 16], len: 1, index: 0, name: [0u8; 254], size: 0, port: a.port() }
+    }
+
+    fn named<const N: usize>(src: &[u8; N], mut end: usize, port: u16) -> Result<Self, isize> {
+        if end > N || end == 0 { return Err(-22); }
+        if src[end - 1] == 46 { end -= 1; }
+        if end == 0 || end > 253 { return Err(-22); }
+        if let Ok(ip) = host(src, end, true) { return Ok(Self::one(SocketAddr::new(ip, port))); }
+        let mut out = Self::one(SocketAddr::new([0u8; 4], port));
+        out.len = 0;
+        let mut i = 0usize;
+        let mut label = 0usize;
+        let mut numeric = true;
+        while i < end {
+            let mut c = src[i];
+            if c >= 65 && c <= 90 { c += 32; }
+            if c == 46 {
+                if label == 0 || src[i - 1] == 45 { return Err(-22); }
+                label = 0;
+            } else {
+                if c < 48 || c > 57 {
+                    if (c < 97 || c > 122) && c != 45 && c != 95 { return Err(-22); }
+                    numeric = false;
+                }
+                if (label == 0 && c == 45) || label == 63 { return Err(-22); }
+                label += 1;
+            }
+            out.name[i] = c;
+            i += 1;
+        }
+        if numeric || label == 0 || src[end - 1] == 45 { return Err(-22); }
+        out.size = end;
+        Ok(out)
+    }
+
     pub fn next(&mut self) -> core::Option<SocketAddr> {
-        if !self.pending { return core::Option::None; }
-        self.pending = false;
-        core::Option::Some(self.address)
+        if self.index == self.len { return core::Option::None; }
+        let a = self.items[self.index];
+        self.index += 1;
+        core::Option::Some(a)
     }
 }
 
-pub async fn lookup_host<A: Resolve + Drop>(address: A) -> Result<SocketAddrs, isize> {
-    match address.resolve() {
-        Ok(address) => Ok(SocketAddrs { address, pending: true }), Err(e) => Err(e),
+impl<'a, const N: usize> Resolve for &'a [SocketAddr; N] {
+    fn resolve(self) -> Result<SocketAddr, isize> {
+        if N == 0 { Err(-22) } else { Ok(self[0]) }
     }
+    fn addresses(self) -> Result<SocketAddrs, isize> {
+        if N > 16 { return Err(-105); }
+        let mut out = SocketAddrs::one(SocketAddr::new([0u8; 4], 0));
+        out.len = N;
+        let mut i = 0usize;
+        while i < N { out.items[i] = self[i]; i += 1; }
+        Ok(out)
+    }
+}
+
+impl Resolve for SocketAddrs {
+    fn resolve(mut self) -> Result<SocketAddr, isize> {
+        match self.next() { core::Option::Some(a) => Ok(a), _ => Err(-22) }
+    }
+    fn addresses(self) -> Result<SocketAddrs, isize> { Ok(self) }
+}
+
+pub async fn lookup_host<A: Resolve + Drop>(address: A) -> Result<SocketAddrs, isize> {
+    let mut out = match address.addresses() { Ok(v) => v, Err(e) => return Err(e) };
+    if out.size != 0 && out.len == 0 {
+        if let Err(e) = super::dns::system(&mut out).await { return Err(e); }
+    }
+    Ok(out)
+}
+
+pub async fn lookup_host_with<A: Resolve + Drop>(address: A, server: SocketAddr) -> Result<SocketAddrs, isize> {
+    let mut out = match address.addresses() { Ok(v) => v, Err(e) => return Err(e) };
+    if out.size != 0 && out.len == 0 {
+        if let Err(e) = super::dns::resolve(&mut out, server).await { return Err(e); }
+    }
+    Ok(out)
 }

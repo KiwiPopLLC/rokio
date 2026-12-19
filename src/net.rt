@@ -10,7 +10,8 @@ const MSG_NOSIGNAL: u32 = 16384;
 const MSG_PEEK: u32 = 2;
 mod options;
 mod addr;
-pub use addr::{Resolve, SocketAddrs, lookup_host};
+mod dns;
+pub use addr::{Resolve, SocketAddrs, lookup_host, lookup_host_with};
 mod udp;
 pub use udp::UdpSocket;
 
@@ -140,7 +141,12 @@ pub struct TcpStream { socket: Socket }
 
 impl TcpListener {
     pub async fn bind<A: Resolve + Drop>(addr: A) -> Result<TcpListener, isize> {
-        match addr.resolve() { Ok(a) => listen(a), Err(e) => Err(e) }
+        let mut addresses = match lookup_host(addr).await { Ok(v) => v, Err(e) => return Err(e) };
+        let mut last = -22isize;
+        while let core::Option::Some(a) = addresses.next() {
+            match listen(a) { Ok(l) => return Ok(l), Err(e) => last = e }
+        }
+        Err(last)
     }
 
     pub fn bind_loopback(port: u16) -> Result<TcpListener, isize> {
@@ -266,9 +272,13 @@ impl TcpStream {
     }
 
     pub async fn connect<A: Resolve + Drop>(address: A) -> Result<TcpStream, isize> {
-        let address = match address.resolve() { Ok(a) => a, Err(e) => return Err(e) };
-        let sock = match TcpSocket::open(address.family()) { Ok(s) => s, Err(e) => return Err(e) };
-        sock.connect(address).await
+        let mut addresses = match lookup_host(address).await { Ok(v) => v, Err(e) => return Err(e) };
+        let mut last = -22isize;
+        while let core::Option::Some(a) = addresses.next() {
+            let sock = match TcpSocket::open(a.family()) { Ok(s) => s, Err(e) => { last = e; continue; } };
+            match sock.connect(a).await { Ok(s) => return Ok(s), Err(e) => last = e }
+        }
+        Err(last)
     }
 
     pub async fn readable(&mut self) -> Result<(), isize> {

@@ -141,10 +141,36 @@ for a numeric IPv4 address. TCP and UDP methods also accept
 `b"127.0.0.1:8080"`, `b"localhost:8080"`, `(b"localhost", 8080u16)`,
 `([127u8, 0, 0, 1], 8080u16)` and borrowed addresses. The fallible
 `Resolve` trait also accepts existing `ToSocketAddrs` implementations.
-`net::lookup_host(address).await` yields a cursor whose `next()`
-returns one address, then None. The only recognized hostname is
-localhost (case insensitive), mapped directly to 127.0.0.1. There is no
-DNS resolution. `SocketAddr::from_str` accepts numeric addresses only.
+`net::lookup_host(address).await` returns a cursor over up to 16 addresses.
+Pass a hostname and port as `b"api.example.org:443"` or
+`(b"api.example.org", 443u16)`. A borrowed array of socket addresses,
+a cursor with unconsumed results or an IPv6 octet tuple also works.
+TCP stream connect, listener bind, UDP bind and UDP connect try addresses
+in order until one succeeds. UDP send_to uses the first. Synchronous
+operations, including try_send_to, and pre-created TcpSocket handles
+require an already resolved address or a literal.
+
+Numeric inputs and case-insensitive localhost (127.0.0.1) bypass I/O.
+Other names use /etc/hosts aliases first and then the first numeric
+nameserver in /etc/resolv.conf. Each file is limited to 16 KiB. The
+resolver sends A then AAAA queries using connected UDP, checks the
+question and random transaction ID, and retries truncated replies over
+TCP. Each family has a 1500 ms deadline including fallback. A successful
+family can supply the result if the other fails. The fixed IPv4-first
+order can differ from Tokio's platform resolver. DNS names support ASCII
+labels of up to 63 bytes, 253 bytes total excluding a final dot. Replies
+are limited to 4096 bytes and eight in-order aliases in the answer section.
+No search suffixes, NSS plugins, IDNA conversion or resolver caching.
+Errors include -22 for invalid input, -2 for no records, -71 for malformed
+answers, -90 for oversized TCP replies and -110 for timeout.
+
+`net::lookup_host_with(address, server)` selects a numeric DNS endpoint
+directly for hostname queries. The [loopback tests](tests/sockets/dns.rt)
+use an ephemeral resolver and do not contact public DNS. The optional
+`--resolver` check requires an isolated fixture with rokio.fixture mapped
+to 127.0.0.3 in /etc/hosts and api.test resolving to 127.0.0.1 and ::1.
+
+`SocketAddr::from_str` accepts numeric addresses only.
 Use four decimal octets without leading zeros or bracketed IPv6 with
 a decimal port in 0 through 65535. Examples include `b"[::1]:8080"`,
 `b"[fe80::1%3]:80"` and `b"[::ffff:192.0.2.1]:80"`. Host tuples use

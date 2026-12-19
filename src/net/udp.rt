@@ -8,7 +8,15 @@ pub struct UdpSocket { pub(crate) socket: Socket }
 
 impl UdpSocket {
     pub async fn bind<A: Resolve + Drop>(address: A) -> Result<UdpSocket, isize> {
-        let address = match address.resolve() { Ok(a) => a, Err(e) => return Err(e) };
+        let mut addresses = match super::lookup_host(address).await { Ok(v) => v, Err(e) => return Err(e) };
+        let mut last = -22isize;
+        while let core::Option::Some(a) = addresses.next() {
+            match Self::bind_addr(a) { Ok(s) => return Ok(s), Err(e) => last = e }
+        }
+        Err(last)
+    }
+
+    pub(super) fn bind_addr(address: SocketAddr) -> Result<UdpSocket, isize> {
         let socket = match Socket::new(2, address.family()) { Ok(s) => s, Err(e) => return Err(e) };
         if let Err(e) = socket.bind(address) { return Err(e); }
         Ok(UdpSocket { socket })
@@ -18,7 +26,16 @@ impl UdpSocket {
     pub fn peer_addr(&self) -> Result<SocketAddr, isize> { self.socket.address(true) }
 
     pub async fn connect<A: Resolve + Drop>(&mut self, address: A) -> Result<(), isize> {
-        let addr = match address.resolve() { Ok(a) => a, Err(e) => return Err(e) }.native();
+        let mut addresses = match super::lookup_host(address).await { Ok(v) => v, Err(e) => return Err(e) };
+        let mut last = -22isize;
+        while let core::Option::Some(a) = addresses.next() {
+            match self.connect_addr(a) { Ok(()) => return Ok(()), Err(e) => last = e }
+        }
+        Err(last)
+    }
+
+    pub(super) fn connect_addr(&mut self, address: SocketAddr) -> Result<(), isize> {
+        let addr = address.native();
         // Socket address lives through this datagram peer selection.
         unit(unsafe { os::connect(self.socket.fd, &raw const addr as *const u8, addr.len()) })
     }
@@ -57,7 +74,8 @@ impl UdpSocket {
     pub async fn send_to<const N: usize, A: Resolve + Drop>(
         &mut self, data: &[u8; N], len: usize, address: A,
     ) -> Result<usize, isize> {
-        let dest = match address.resolve() { Ok(a) => a, Err(e) => return Err(e) };
+        let mut addresses = match super::lookup_host(address).await { Ok(v) => v, Err(e) => return Err(e) };
+        let dest = match addresses.next() { core::Option::Some(v) => v, _ => return Err(-22) };
         loop {
             match self.try_send_to(data, len, dest) {
                 Err(-11) => if let Err(e) = self.writable().await { return Err(e); },
