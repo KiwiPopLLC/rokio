@@ -77,3 +77,5 @@ pub unsafe fn socketpair(family: u32, kind: u32, protocol: u32, pair: *mut u8) -
 pub unsafe fn gettid() -> isize;
 #[system_call = "getrandom"]
 pub unsafe fn getrandom(buffer: *mut u8, size: usize, flags: u32) -> isize;
+#[system_call = "fcntl_dupfd_cloexec"]
+pub unsafe fn fcntl_dupfd_cloexec(fd: u32, command: u32, minimum: u32) -> isize;

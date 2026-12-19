@@ -7,25 +7,78 @@ async fn nested(delay: u64) -> u64 {
 
 async fn work(input: u64) -> u64 {
     let thread = (unsafe { os::gettid() }) as u64;
+    if input >= 1000 {
+        let fd = (input - 1000) as u32;
+        // The test transfers this endpoint to exactly one job. Signal that
+        // the driver is occupied, then block it until the peer closes.
+        let mut event = [fd, 1u32];
+        let ok = unsafe {
+            let sent = os::write(fd, &raw const thread as *const u8, 8);
+            let ready = os::poll(&raw mut event as *mut u8, 1, 3000);
+            os::close(fd);
+            sent == 8 && ready == 1
+        };
+        return if ok { thread } else { 0 };
+    }
     let child = rokio::spawn(nested(input));
     match child.await { Ok(id) => if id == thread { id } else { 0 }, Err(_) => 0 }
 }
 
+fn close_pool(_pool: MultiThread) {}
+
+async fn echo(value: u64) -> u64 {
+    rokio::task::yield_now().await;
+    value
+}
+
+async fn exercise(count: usize) -> bool {
+    // The factory only copies its argument and yields locally.
+    let mut pool = match unsafe { MultiThread::new(count, echo) } { Ok(v) => v, _ => return false };
+    // Allow all drivers to park, then dispatch over two full rotations.
+    rokio::time::sleep(5).await;
+    let mut i = 0usize;
+    while i < count {
+        let a = match pool.spawn(i as u64) { Ok(v) => v, _ => return false };
+        let b = match pool.spawn((100 + i) as u64) { Ok(v) => v, _ => return false };
+        match b.await { Ok(v) => if v != (100 + i) as u64 { return false; }, _ => return false }
+        match a.await { Ok(v) => if v != i as u64 { return false; }, _ => return false }
+        i += 1;
+    }
+    let last = match pool.spawn(1234) { Ok(v) => v, _ => return false };
+    close_pool(pool);
+    match last.await { Ok(v) => v == 1234, _ => false }
+}
+
 async fn check() -> u8 {
-    // The factory and its children use only local timers and gettid.
+    // Jobs only use thread-local tasks and exclusively owned descriptors.
     if let Ok(_) = unsafe { MultiThread::new(0, work) } { return 1; }
     if let Ok(_) = unsafe { MultiThread::new(17, work) } { return 2; }
+    if !exercise(1).await || !exercise(16).await { return 15; }
     let mut pool = match unsafe { MultiThread::new(2, work) } { Ok(v) => v, _ => return 3 };
-    let a = match pool.spawn(120) { Ok(v) => v, _ => return 4 };
-    let b = match pool.spawn(20) { Ok(v) => v, _ => return 5 };
-    let c = match pool.spawn(1) { Ok(v) => v, _ => return 6 };
-    // The same driver can run c while a awaits its child.
-    let first = match rokio::time::timeout(90, c).await { Ok(Ok(id)) => id, _ => return 7 };
-    let second = match b.await { Ok(id) => id, _ => return 8 };
-    if first == 0 || second == 0 || first == second || first == (unsafe { os::gettid() }) as u64 { return 9; }
-    match a.await { Ok(id) => if id == first { 0 } else { 10 }, _ => 11 }
+    let mut gate = [0u32; 2];
+    // Nonblocking SOCK_SEQPACKET. The test owns the peer until both jobs finish.
+    if unsafe { os::socketpair(1, 526341, 0, &raw mut gate as *mut u8) } < 0 { return 4; }
+    let a = match pool.spawn(1000 + gate[1] as u64) { Ok(v) => v, _ => return 5 };
+    let mut blocked = 0u64;
+    loop {
+        let n = unsafe { os::read(gate[0], &raw mut blocked as *mut u8, 8) };
+        if n == 8 { break; }
+        if n != -11 { return 6; }
+        rokio::time::sleep(1).await;
+    }
+    // Round-robin puts one job on each queue. Both must finish on the
+    // unblocked worker, even if the first job itself was stolen.
+    let b = match pool.spawn(20) { Ok(v) => v, _ => return 7 };
+    let c = match pool.spawn(1) { Ok(v) => v, _ => return 8 };
+    let first = match c.await { Ok(id) => id, _ => return 9 };
+    let second = match b.await { Ok(id) => id, _ => return 10 };
+    unsafe { os::close(gate[0]); }
+    if first == 0 || first != second || first == blocked || first == (unsafe { os::gettid() }) as u64 {
+        return 11;
+    }
+    match a.await { Ok(id) => if id == blocked { 0 } else { 12 }, _ => 13 }
 }
 
 fn main() -> u8 {
-    match rokio::block_on(rokio::time::timeout(2000, check())) { Ok(Ok(code)) => code, _ => 12 }
+    match rokio::block_on(rokio::time::timeout(2000, check())) { Ok(Ok(code)) => code, _ => 14 }
 }

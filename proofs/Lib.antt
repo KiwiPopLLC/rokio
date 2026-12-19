@@ -1,0 +1,1 @@
+pub from RattleIntegers.Proofs.Integer use integers as default_tactic

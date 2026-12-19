@@ -18,7 +18,7 @@ impl<T: Drop> JoinSet<T> {
     }
 
     pub fn len(&self) -> usize
-        ensures { result ≡ self.count }
+        ensures { result ≡ self.now.count }
     { self.count }
 
     pub fn is_empty(&self) -> bool { self.count == 0 }

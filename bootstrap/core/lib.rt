@@ -44,16 +44,27 @@ impl<'a> Context<'a> {
 }
 
 #[lang = "future"]
-pub trait Future {
+// Proof interface aligned with Rattle core future.rt and ops.rt
+// (Copyright 2026 Anthropic PBC, Apache-2.0).
+pub trait Future<level m> {
     type Output;
-    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<Self::Output>;
-    fn finish(pin self);
+    ghost reaches: { (start now : Self) → Poll Self-Output → Type m } = { λ _ _ _. Unit {m} };
+    ghost finished: { Self → Type m } = { λ _. Unit {m} };
+    ghost suspends: { Self → Bool } = { λ _. false };
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<Self::Output>
+        ensures advances { (start : Self) → reaches start self.old Poll.Pending → reaches start self.new result }
+        ensures can_finish { (output : Self-Output) → result ≡ Poll.Ready output → (start : Self) × reaches start self.new result }
+        ensures waits { (output : Self-Output) → result ≡ Poll.Ready output → suspends self.old ≡ false };
+    fn finish(pin self)
+        requires { (start : Self) × (output : Self-Output) × reaches start self (Poll.Ready output) }
+        ensures { finished self };
 }
 #[lang = "overlap"]
 pub enum Overlap<A, B> { First(A), Second(B) }
 #[lang = "drop"]
-pub trait Drop {
-    fn drop(&mut self);
+pub trait Drop<level m> {
+    ghost dropped: { Self → Type m } = { λ _. Unit {m} };
+    fn drop(&mut self) ensures { dropped self };
 }
 #[lang = "pin_ref"]
 #[derive(Drop)]

@@ -89,10 +89,17 @@ async fn parent() -> Result<u32, JoinError> {
 worker threads with independent task queues, epoll drivers and timers.
 The factory is a function pointer taking a u64 and returning a static
 future with u64 output. For example, see [the worker tests](tests/workers.rt).
-Call `pool.spawn(input)` to schedule a job round-robin. On success, await
-the returned handle for `Result<u64, isize>`. Each worker constructs and
-pins futures locally. It can start other jobs while earlier jobs await I/O.
-Nested `task::spawn` uses the same worker. Jobs never migrate or steal work.
+Call `pool.spawn(input)` to enqueue a job round-robin. On success, await
+the returned handle for `Result<u64, isize>`. Each worker checks its own
+queue first, then steals queued jobs from the other workers in rotating
+order. An idle worker waits on all open queues. A single packet read
+claims the input and its reply descriptor together.
+
+The worker that claims a job constructs and pins its future locally. It
+can start other jobs while earlier jobs await I/O. Started futures and
+nested `task::spawn` jobs remain on that worker. With N workers the pool
+uses N sending descriptors and N² queue readers, plus driver and reply
+descriptors. Setup temporarily needs another N queue readers.
 
 **Safety** The bootstrap core cannot check Send or Sync. The factory and
 its tasks must support concurrent execution on independent threads.
@@ -500,13 +507,28 @@ Set `manifest` to the desired test file before building.
 | [crates-select](crates-select) | Simultaneous socket waits, deadlines and reuse of canceled acceptors |
 | [crates-io](crates-io) | Partial reads and writes, EOF, flush, shutdown, adapters and copy |
 | [crates-net](crates-net) | Generic I/O, TCP acceptance and refusal |
-| [crates-workers](crates-workers) | Parallel drivers, nested spawning, concurrent timers and worker bounds |
+| [crates-workers](crates-workers) | Stealing while a driver is blocked, pinned children, queue draining and 1–16 workers |
 | [crates-blocking](crates-blocking) | Worker thread IDs and full-width results |
 | [crates-sockets](crates-sockets) | A and AAAA loopback fixtures, IPv4 and IPv6 TCP and UDP readiness, socket options, half-close and datagrams |
 | [crates-echo-test](crates-echo-test) | The real echo workers, an idle client, backpressure and 100 reconnects |
 | [crates-echo](crates-echo) | Four-worker loopback example. The first line is its port |
 
 The driver scans the group and dynamic queue once per turn and processes one epoll
-event at a time. Each task holds its own wait set and earliest deadline. It lacks work stealing
-and external wakers. The [separate scheduler model](https://github.com/KiwiPopLLC/rokio/blob/fdb6a1481e2b6b3e3051e00c2c030841aca2ec59/model/src/Lib.antt) covers selected wake and polling
+event at a time. Each task holds its own wait set and earliest deadline. It lacks
+external wakers. The [separate scheduler model](https://github.com/KiwiPopLLC/rokio/blob/fdb6a1481e2b6b3e3051e00c2c030841aca2ec59/model/src/Lib.antt) covers selected wake and polling
 rules. It does not establish correctness of the executable.
+
+### Formal checks
+
+With Rattle `3237c1496`, run the contracts step for the bootstrap core,
+OS and Rokio in dependency order. Use `--antt Lib.antt=proofs/Lib.antt`
+and `--only runtime-workers-rotation` in Rokio's theorem step, then run
+typing on that theorem with the dependencies' contracts. Use
+`--max-type-depth 12` for the focused checks.
+
+The checked [rotation contracts](src/runtime/workers/rotation.rt) cover
+queue bounds, wraparound, local-first selection and the cyclic scan
+formula. They assume the documented index and worker-count bounds.
+The full library theorem still has open obligations, including raw
+pointer accesses. These checks leave descriptor ownership, scheduling
+progress and concurrency to separate review and testing.
