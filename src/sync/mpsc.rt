@@ -1,7 +1,7 @@
 //! Bounded multi-producer, single-consumer channels.
 use core::{UnsafeCell, Copy};
 use super::shared::Shared;
-use super::{Semaphore, SemaphorePermit, TryAcquireError, AcquireError};
+use super::{Notify, Semaphore, SemaphorePermit, TryAcquireError, AcquireError};
 
 pub mod error {
     #[derive(Drop)]
@@ -26,6 +26,7 @@ struct Ring<T, const N: usize> {
     head: usize,
     len: usize,
     senders: usize,
+    weak: usize,
     reserved: usize,
     closed: bool,
 }
@@ -35,6 +36,7 @@ struct Channel<T, const N: usize> {
     ring: UnsafeCell<Ring<T, N>>,
     spaces: Semaphore,
     items: Semaphore,
+    shutdown: Notify,
 }
 
 #[derive(Drop)]
@@ -47,7 +49,7 @@ impl<T, const N: usize> Storage<T, N> {
 pub struct Sender<'a, T, const N: usize> { channel: Shared<'a, Channel<T, N>> }
 pub struct Receiver<'a, T, const N: usize> { channel: Shared<'a, Channel<T, N>> }
 
-/// The array and both event descriptors stay in storage until reuse or drop.
+/// The array and three event descriptors stay in storage until reuse or drop.
 /// The endpoint lifetimes prevent reinitialization while either is live.
 pub fn channel<'a, T: Copy + Drop, const N: usize>(storage: &'a mut Storage<T, N>)
     -> Result<(Sender<'a, T, N>, Receiver<'a, T, N>), isize> {
@@ -62,8 +64,9 @@ fn create<T: Copy + Drop, const N: usize>() -> Result<Channel<T, N>, isize> {
     if N == 0 { return Err(-22); }
     let spaces = match Semaphore::new(N) { Ok(s) => s, Err(e) => return Err(e) };
     let items = match Semaphore::new(0) { Ok(s) => s, Err(e) => return Err(e) };
-    let ring = Ring { entries: [Entry::Empty; N], head: 0, len: 0, senders: 1, reserved: 0, closed: false };
-    Ok(Channel { ring: UnsafeCell::new(ring), spaces, items })
+    let shutdown = match Notify::new() { Ok(n) => n, Err(e) => return Err(e) };
+    let ring = Ring { entries: [Entry::Empty; N], head: 0, len: 0, senders: 1, weak: 0, reserved: 0, closed: false };
+    Ok(Channel { ring: UnsafeCell::new(ring), spaces, items, shutdown })
 }
 
 /// A shared allocation keeps the channel alive across spawned tasks.
@@ -80,6 +83,7 @@ impl<T, const N: usize> Channel<T, N> {
     fn close(&self) {
         let ring = unsafe { &mut *self.ring.get() };
         ring.closed = true;
+        self.shutdown.notify_waiters();
         self.spaces.close();
         if ring.len == 0 && ring.reserved == 0 { self.items.close(); }
     }
@@ -395,5 +399,54 @@ impl<'a, T: Copy + Drop, const N: usize> Receiver<'a, T, N> {
             }
         }
         Ok(count)
+    }
+}
+
+/// Keeps storage valid without keeping the receive side open.
+pub struct WeakSender<'a, T, const N: usize> { channel: Shared<'a, Channel<T, N>> }
+
+impl<'a, T, const N: usize> Sender<'a, T, N> {
+    pub async fn closed(&self) -> Result<(), isize> {
+        // The driver cannot interleave a close between the check and registration.
+        if self.is_closed() { return Ok(()); }
+        self.channel.shutdown.notified().await
+    }
+
+    pub fn downgrade(&self) -> WeakSender<'a, T, N> {
+        // All handle counts are updated synchronously on the driver thread.
+        unsafe { (*self.channel.ring.get()).weak += 1; }
+        WeakSender { channel: self.channel.clone() }
+    }
+
+    pub fn weak_count(&self) -> usize { unsafe { (*self.channel.ring.get()).weak } }
+}
+
+impl<'a, T, const N: usize> Receiver<'a, T, N> {
+    pub fn sender_weak_count(&self) -> usize { unsafe { (*self.channel.ring.get()).weak } }
+}
+
+impl<'a, T, const N: usize> WeakSender<'a, T, N> {
+    pub fn clone(&self) -> Self {
+        unsafe { (*self.channel.ring.get()).weak += 1; }
+        WeakSender { channel: self.channel.clone() }
+    }
+
+    pub fn strong_count(&self) -> usize { unsafe { (*self.channel.ring.get()).senders } }
+    pub fn weak_count(&self) -> usize { unsafe { (*self.channel.ring.get()).weak } }
+
+    pub fn upgrade(&self) -> core::Option<Sender<'a, T, N>> {
+        // A receiver close rejects sends but only the last sender drop
+        // makes the count permanently zero. No callback between check and add.
+        let ring = unsafe { &mut *self.channel.ring.get() };
+        if ring.senders == 0 { return core::Option::None; }
+        ring.senders += 1;
+        core::Option::Some(Sender { channel: self.channel.clone() })
+    }
+}
+
+impl<'a, T, const N: usize> Drop for WeakSender<'a, T, N> {
+    fn drop(&mut self) {
+        // The shared handle keeps the allocation valid through this decrement.
+        unsafe { (*self.channel.ring.get()).weak -= 1; }
     }
 }

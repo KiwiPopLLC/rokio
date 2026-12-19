@@ -110,6 +110,8 @@ async fn nested() -> u8 {
 }
 
 async fn run() -> u8 {
+    let weak_rc = weak_senders().await;
+    if weak_rc != 0 { return weak_rc; }
     let rc = permits().await;
     if rc != 0 { return rc; }
     if let Ok(_) = mpsc::owned_channel::<u32, 0>() { return 33; }
@@ -156,4 +158,45 @@ async fn permits() -> u8 {
     match task.await { Ok(true) => {}, _ => return 194 }
     if rx.sender_strong_count() != 1 { return 195; }
     match tx.try_reserve_owned() { Err(mpsc::error::TrySendError::Closed(_)) => 0, _ => 196 }
+}
+
+async fn wait_closed(tx: mpsc::Sender<'static, u32, 1>) -> bool {
+    match tx.closed().await { Ok(()) => tx.is_closed(), Err(_) => false }
+}
+
+fn release<T: Drop>(_value: T) {}
+
+async fn weak_senders() -> u8 {
+    let (tx, mut rx) = match mpsc::owned_channel::<u32, 1>() { Ok(p) => p, _ => return 201 };
+    let weak = tx.downgrade();
+    {
+        let other = weak.clone();
+        if other.strong_count() != 1 || rx.sender_weak_count() != 2 || tx.weak_count() != 2 { return 202; }
+    }
+    if weak.weak_count() != 1 { return 203; }
+    if let Ok(_) = timeout(1, tx.closed()).await { return 204; }
+    let first = rokio::spawn(wait_closed(tx.clone()));
+    let second = rokio::spawn(wait_closed(tx.clone()));
+    let slot = match tx.clone().reserve_owned().await { Ok(p) => p, _ => return 205 };
+    yield_now().await;
+    rx.close();
+    if let Err(_) = tx.closed().await { return 206; }
+    match first.await { Ok(true) => {}, _ => return 207 }
+    match second.await { Ok(true) => {}, _ => return 208 }
+    match weak.upgrade() {
+        Option::Some(sender) => if !sender.is_closed() || !sender.same_channel(&tx) { return 209; },
+        _ => return 210,
+    }
+    release(tx);
+    if weak.strong_count() != 1 { return 211; }
+    match rx.try_recv() { Err(mpsc::error::TryRecvError::Empty) => {}, _ => return 212 }
+    release(slot.send(7));
+    if let Option::Some(_) = weak.upgrade() { return 213; }
+    match rx.recv().await { Ok(7) => {}, _ => return 214 }
+    match rx.recv().await { Err(mpsc::error::RecvError::Disconnected) => {}, _ => return 215 }
+    let (sender, receiver) = match mpsc::owned_channel::<u32, 1>() { Ok(p) => p, _ => return 216 };
+    let task = rokio::spawn(wait_closed(sender));
+    yield_now().await;
+    release(receiver);
+    match task.await { Ok(true) => 0, _ => 217 }
 }

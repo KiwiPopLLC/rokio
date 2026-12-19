@@ -516,3 +516,15 @@ A zero limit or a drained closed channel returns zero. A positive limit
 is capped at remaining array space. A full array returns `-28` before
 reading and an invalid starting length returns `-22`. Cancellation while
 waiting leaves both the queue and the caller's buffer unchanged.
+
+`mpsc::Sender::closed().await` returns `Result<(), isize>` and wakes all
+registered listeners on receiver close or drop. Canceling a listener has
+no effect on send capacity. Each channel uses three event descriptors
+for items, spaces and shutdown.
+
+`Sender::downgrade()` returns a cloneable `WeakSender`. It retains storage
+but does not keep the receive stream open. `upgrade()` returns a
+`core::Option<Sender>` while at least one strong handle remains, including
+a sender held by an owned permit. An upgraded sender still observes any
+receiver closure. Both handle types expose `strong_count` and `weak_count`.
+Receivers expose `sender_strong_count` and `sender_weak_count`.
