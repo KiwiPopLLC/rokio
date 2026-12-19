@@ -79,11 +79,12 @@ pub trait AsyncWriteExt: AsyncWrite {
 
 impl<W: AsyncWrite> AsyncWriteExt for W {}
 
-#[derive(Drop)]
 pub struct Read<'a, R, const N: usize> {
     reader: &'a mut R,
     buf: &'a mut [u8; N],
 }
+
+impl<'a, R, const N: usize> Drop for Read<'a, R, N> { fn drop(&mut self) {} }
 
 impl<'a, R: AsyncRead, const N: usize> Future for Read<'a, R, N> {
     type Output = Result<usize, isize>;
@@ -95,13 +96,14 @@ impl<'a, R: AsyncRead, const N: usize> Future for Read<'a, R, N> {
     fn finish(pin self) {}
 }
 
-#[derive(Drop)]
 pub struct WriteAll<'a, W, const N: usize> {
     writer: &'a mut W,
     buf: &'a [u8; N],
     len: usize,
     sent: usize,
 }
+
+impl<'a, W, const N: usize> Drop for WriteAll<'a, W, N> { fn drop(&mut self) {} }
 
 impl<'a, W: AsyncWrite, const N: usize> Future for WriteAll<'a, W, N> {
     type Output = Result<(), isize>;

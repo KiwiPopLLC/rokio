@@ -30,6 +30,7 @@ impl<G: Tasks + Drop, F: Future<Output = ()> + Drop> Tasks for Group<G, F> {
     }
 }
 
+#[derive(Drop)]
 pub struct Runtime<G> { tasks: G }
 
 async fn finished() {}
