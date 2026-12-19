@@ -645,6 +645,28 @@ IPv4 multicast TTL separately with `set_multicast_ttl_v4` (0 through
 the host. The [membership tests](tests/sockets/main.rt) use Linux
 loopback with IPv6 interface index 1.
 
+## Unix signals
+
+On Linux, await `rokio::signal::ctrl_c()` for one interrupt. For repeated
+events, call `rokio::signal::unix::signal(SignalKind::terminate())` and
+await `listener.recv()`. Both registration and delivery report signed
+OS errors. A notification returns `Ok(Some(()))`. Dropping the receive
+future leaves the listener registered. Each listener gets a notification
+when a peer reads its signal. Repeated notifications can coalesce.
+
+Register all signal kinds on the driver before starting native workers.
+Keep the listeners on that thread. New workers inherit the blocked mask.
+Registration of a new kind returns `-16` while this driver's blocking pool
+has workers. Foreign or detached threads with unblocked signals can still
+receive the default action. Dropping a listener closes its descriptors
+but leaves the signal blocked. A later registration may read a signal
+that arrived while there were no listeners.
+
+The bootstrap supports HUP, INT, QUIT, USR1, USR2, TERM and WINCH.
+Invalid numbers return `-22`, unsupported kinds return `-95` and the
+33rd live listener returns `-28`. Each pending receive uses two of the
+16 descriptors available to a combined wait.
+
 ## Child processes
 
 The [optional process manifest](process/README.md) provides
@@ -958,6 +980,7 @@ Set `manifest` to the desired filename and repeat the commands above.
 | [crates-stdio](crates-stdio) | Standard descriptors and empty I/O. Pass `c` to copy stdin, `l` for UTF-8 lines up to 64 bytes, or `t` to test delayed input. See [pipe fixtures](tests/stdio/main.rt) |
 | [crates-io](crates-io) | Partial reads and writes, EOF, flush, shutdown, adapters and copy |
 | [crates-net](crates-net) | Generic I/O, TCP acceptance and refusal |
+| [crates-signal](crates-signal) | Signal registration, capacity, worker masks and opt-in live delivery |
 | [crates-sockets](crates-sockets) | TCP, UDP and Unix-domain sockets, readiness, socket options and half-close |
 | [crates-pipe](crates-pipe) | Linux anonymous pipes, readiness, backpressure, descriptor ownership and optional FIFO tests |
 | [crates-echo-test](crates-echo-test) | The real echo workers, an idle client, backpressure and 100 reconnects |

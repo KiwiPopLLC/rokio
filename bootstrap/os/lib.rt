@@ -177,3 +177,8 @@ pub unsafe fn writev(fd: u32, buffers: *const u8, count: usize) -> isize;
 pub unsafe fn getpid() -> isize;
 #[system_call = "gettid"]
 pub unsafe fn gettid() -> isize;
+
+#[system_call = "rt_sigprocmask_block"]
+pub unsafe fn rt_sigprocmask_block(how: u32, mask: *const u8, old: usize, size: usize) -> isize;
+#[system_call = "signalfd4"]
+pub unsafe fn signalfd4(fd: u32, mask: *const u8, size: usize, flags: u32) -> isize;

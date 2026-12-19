@@ -160,6 +160,14 @@ async fn paths() -> u8 {
     match missing.status().await { Ok(s) => if !s.success() { return 59; }, _ => return 60 }
     missing.current_dir("/bin").env("PATH", "");
     match missing.status().await { Ok(s) => if !s.success() { return 61; }, _ => return 62 }
+    let _listener = match rokio::signal::unix::signal(rokio::signal::unix::SignalKind::terminate()) {
+        Ok(s) => s, Err(_) => return 100,
+    };
+    let mut term = Command::new("sh");
+    term.args(&["-c", "kill -TERM $$; exit 1"]).process_group(0);
+    match term.status().await {
+        Ok(s) => match s.signal() { Some(15) => {}, _ => return 101 }, _ => return 102,
+    }
     let mut signal = Command::new("sh");
     signal.args(&["-c", "kill -PIPE $$; exit 1"]);
     match signal.status().await {

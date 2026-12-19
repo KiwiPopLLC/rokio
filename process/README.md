@@ -22,6 +22,11 @@ fn main() -> u8 {
 }
 ```
 
+The glibc spawn adapter clears signal bits registered through Rokio on
+the calling thread so children can receive SIGTERM and Ctrl+C normally.
+Other mask bits are inherited. A subscribed bit is cleared even if the
+caller had already blocked it before registration.
+
 ## Building with the self-hosted compiler
 
 Run this in Bash from the Rokio root with `rattle` and a C linker on

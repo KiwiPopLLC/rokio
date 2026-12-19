@@ -5,6 +5,8 @@ unsafe extern "C" {
     pub fn posix_spawnattr_destroy(attrs: *mut u8) -> i32;
     pub fn posix_spawnattr_setflags(attrs: *mut u8, flags: i16) -> i32;
     pub fn posix_spawnattr_setpgroup(attrs: *mut u8, group: i32) -> i32;
+    pub fn pthread_sigmask(how: i32, set: *const u8, old: *mut u8) -> i32;
+    pub fn posix_spawnattr_setsigmask(attrs: *mut u8, signals: *const u8) -> i32;
     pub fn posix_spawnattr_setsigdefault(attrs: *mut u8, signals: *const u8) -> i32;
     pub fn posix_spawn(pid: *mut i32, program: *const u8, actions: *const u8, attrs: *const u8,
         argv: *const *const u8, envp: *const *const u8) -> i32;

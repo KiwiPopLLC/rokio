@@ -2,6 +2,20 @@
 
 [Reference source](https://github.com/tokio-rs/tokio/tree/acee7320aab8c8c1a359dd3eb1b87d17b0e8d03a/tokio/src) · [Upstream tests](https://github.com/tokio-rs/tokio/tree/acee7320aab8c8c1a359dd3eb1b87d17b0e8d03a/tokio/tests) · [Build and test](README.md#build-and-test)
 
+## Unix signals
+
+Compared with [Tokio's multiple listener test](https://github.com/tokio-rs/tokio/blob/acee7320aab8c8c1a359dd3eb1b87d17b0e8d03a/tokio/tests/signal_notify_both.rs)
+and six other upstream signal tests. Five runs of the [signal fixture](tests/signal/main.rt)
+covered 275 deliveries. With `--live`, a parent reads each one-byte
+signal number from stdout and sends that signal to the fixture PID.
+Checks include Ctrl+C, two listeners, independent tasks, cancellation
+and unrelated kinds. The default run needs no external sender.
+
+Rokio uses thread-local subscriptions and Linux signalfd. It lacks
+process-wide dispatch across drivers, SIGCHLD and Windows handlers.
+`poll_recv` and `recv` wrap the optional event in a Result.
+See [mask lifetime and capacity](README.md#unix-signals).
+
 ## Async workflows
 
 | Workflow | Rokio checks |

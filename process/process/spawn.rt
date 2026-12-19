@@ -161,10 +161,23 @@ impl Attrs {
         let rc = unsafe { ffi::posix_spawnattr_setsigdefault(self.ptr(), &raw const signals[0] as *const u8) };
         if rc != 0 { return Err(-(rc as isize)); }
         let mut flags = 4i16;
+        let blocked = rokio_base::signal::unix::blocked_mask();
+        if blocked != 0 {
+            // Query the parent mask without changing it. glibc copies the
+            // live 128-byte sigset_t into the spawn attributes. Preserve
+            // all unrelated bits and clear Rokio's signalfd subscriptions.
+            let mut mask = [0u64; 16];
+            let rc = unsafe { ffi::pthread_sigmask(0, 0 as *const u8, &raw mut mask[0] as *mut u8) };
+            if rc != 0 { return Err(-(rc as isize)); }
+            mask[0] = mask[0] & !blocked;
+            let rc = unsafe { ffi::posix_spawnattr_setsigmask(self.ptr(), &raw const mask[0] as *const u8) };
+            if rc != 0 { return Err(-(rc as isize)); }
+            flags = 12;
+        }
         if group >= 0 {
             let rc = unsafe { ffi::posix_spawnattr_setpgroup(self.ptr(), group) };
             if rc != 0 { return Err(-(rc as isize)); }
-            flags = 6;
+            flags += 2;
         }
         let rc = unsafe { ffi::posix_spawnattr_setflags(self.ptr(), flags) };
         if rc != 0 { return Err(-(rc as isize)); }
