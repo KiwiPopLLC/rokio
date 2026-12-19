@@ -252,3 +252,41 @@ impl<'a, W: AsyncWrite, const N: usize> Future for WriteAll<'a, W, N> {
 
     fn finish(pin self) {}
 }
+
+#[derive(Copy, Drop)]
+pub enum SeekFrom { Start(u64), Current(i64), End(i64) }
+
+/// The bootstrap API combines starting a seek and waiting for completion.
+pub trait AsyncSeek {
+    fn poll_seek(&mut self, cx: &mut Context<'_>, pos: SeekFrom) -> Poll<Result<u64, isize>>;
+}
+
+pub struct Seek<'a, T> { inner: &'a mut T, pos: SeekFrom }
+
+impl<'a, T> Drop for Seek<'a, T> {
+    fn drop(&mut self) {}
+}
+
+impl<'a, T: AsyncSeek> Future for Seek<'a, T> {
+    type Output = Result<u64, isize>;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.inner.poll_seek(cx, self.pos)
+    }
+    fn finish(pin self) {}
+}
+
+pub trait AsyncSeekExt: AsyncSeek {
+    fn seek(&mut self, pos: SeekFrom) -> Seek<'_, Self> {
+        Seek { inner: self, pos }
+    }
+
+    async fn rewind(&mut self) -> Result<(), isize> {
+        match self.seek(SeekFrom::Start(0)).await { Ok(_) => Ok(()), Err(e) => Err(e) }
+    }
+
+    async fn stream_position(&mut self) -> Result<u64, isize> {
+        self.seek(SeekFrom::Current(0)).await
+    }
+}
+
+impl<T: AsyncSeek> AsyncSeekExt for T {}

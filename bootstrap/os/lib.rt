@@ -74,3 +74,37 @@ pub unsafe fn eventfd2(initial: u32, flags: u32) -> isize;
 
 #[system_call = "fcntl_dupfd_cloexec"]
 pub unsafe fn fcntl_dupfd_cloexec(fd: u32, command: u32, minimum: u32) -> isize;
+
+// File paths include the final NUL in their storage lengths.
+#[system_call = "openat"]
+pub unsafe fn openat(dir: u32, path: *const u8, flags: u32, mode: u32, size: usize) -> isize;
+#[system_call = "newfstatat"]
+pub unsafe fn newfstatat(dir: u32, path: *const u8, stat: *mut u8, flags: u32, size: usize) -> isize;
+#[system_call = "fstat"]
+pub unsafe fn fstat(fd: u32, stat: *mut u8) -> isize;
+#[system_call = "lseek"]
+pub unsafe fn lseek(fd: u32, offset: usize, whence: u32) -> isize;
+#[system_call = "ftruncate"]
+pub unsafe fn ftruncate(fd: u32, len: usize) -> isize;
+#[system_call = "fsync"]
+pub unsafe fn fsync(fd: u32) -> isize;
+#[system_call = "fdatasync"]
+pub unsafe fn fdatasync(fd: u32) -> isize;
+#[system_call = "rename"]
+pub unsafe fn rename(from: *const u8, to: *const u8, a: usize, b: usize) -> isize;
+#[system_call = "mkdir"]
+pub unsafe fn mkdir(path: *const u8, mode: u32, size: usize) -> isize;
+#[system_call = "unlink"]
+pub unsafe fn unlink(path: *const u8, size: usize) -> isize;
+#[system_call = "rmdir"]
+pub unsafe fn rmdir(path: *const u8, size: usize) -> isize;
+#[system_call = "link"]
+pub unsafe fn link(from: *const u8, to: *const u8, a: usize, b: usize) -> isize;
+#[system_call = "symlink"]
+pub unsafe fn symlink(from: *const u8, to: *const u8, a: usize, b: usize) -> isize;
+#[system_call = "readlink"]
+pub unsafe fn readlink(path: *const u8, out: *mut u8, len: u32, size: usize) -> isize;
+#[system_call = "fchmod"]
+pub unsafe fn fchmod(fd: u32, mode: u32) -> isize;
+#[system_call = "chmod"]
+pub unsafe fn chmod(path: *const u8, mode: u32, size: usize) -> isize;

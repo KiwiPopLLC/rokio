@@ -1,0 +1,393 @@
+//! Linux x86-64 regular files. Operations yield before synchronous syscalls.
+//! Use local files only. There is no background blocking pool.
+use crate::io::{AsyncRead, AsyncWrite, AsyncReadExt, AsyncWriteExt, SeekFrom};
+use crate::task::yield_now;
+
+const CWD: u32 = 4294967196; // AT_FDCWD (-100)
+
+fn path<const N: usize>(bytes: &[u8; N]) -> Result<[u8; 4096], isize> {
+    if N >= 4096 { return Err(-36); }
+    let mut p = [0u8; 4096];
+    let mut i = 0usize;
+    while i < N {
+        if bytes[i] == 0 { return Err(-22); }
+        p[i] = bytes[i];
+        i += 1;
+    }
+    Ok(p)
+}
+
+fn done(result: isize) -> Result<(), isize> {
+    if result < 0 { Err(result) } else { Ok(()) }
+}
+
+#[derive(Copy, Drop)]
+pub struct Metadata { size: u64, mode: u32, dev: u64, ino: u64 }
+
+impl Metadata {
+    pub fn is_dir(&self) -> bool { self.mode & 61440 == 16384 }
+    pub fn is_file(&self) -> bool { self.mode & 61440 == 32768 }
+    pub fn is_symlink(&self) -> bool { self.mode & 61440 == 40960 }
+    pub fn len(&self) -> u64 { self.size }
+    pub fn is_empty(&self) -> bool { self.size == 0 }
+}
+
+fn decode(stat: &[u8; 144], rc: isize) -> Result<Metadata, isize> {
+    if rc < 0 { return Err(rc); }
+    // Linux x86-64 stat has st_mode at offset 24 and st_size at 48.
+    let mode = stat[24] as u32 + 256 * stat[25] as u32;
+    Ok(Metadata { size: word(stat, 48), mode, dev: word(stat, 0), ino: word(stat, 8) })
+}
+
+fn word(stat: &[u8; 144], at: usize) -> u64 {
+    let mut size = 0u64;
+    let mut i = at + 8;
+    while i > at { i -= 1; size = (size << 8) | stat[i] as u64; }
+    size
+}
+
+async fn stat_at<const N: usize>(name: &[u8; N], flags: u32) -> Result<Metadata, isize> {
+    yield_now().await;
+    let p = match path(name) { Ok(v) => v, Err(e) => return Err(e) };
+    let mut stat = [0u8; 144];
+    // The NUL-terminated path and complete stat output stay live through the call.
+    let rc = unsafe { os::newfstatat(CWD, &raw const p[0], &raw mut stat[0], flags, N + 1) };
+    decode(&stat, rc)
+}
+
+pub async fn metadata<const N: usize>(name: &[u8; N]) -> Result<Metadata, isize> {
+    stat_at(name, 0).await
+}
+
+pub async fn symlink_metadata<const N: usize>(name: &[u8; N]) -> Result<Metadata, isize> {
+    stat_at(name, 256).await
+}
+
+pub async fn try_exists<const N: usize>(name: &[u8; N]) -> Result<bool, isize> {
+    match metadata(name).await { Ok(_) => Ok(true), Err(-2) => Ok(false), Err(e) => Err(e) }
+}
+
+pub async fn create_dir<const N: usize>(name: &[u8; N]) -> Result<(), isize> {
+    yield_now().await;
+    let p = match path(name) { Ok(v) => v, Err(e) => return Err(e) };
+    // path() checked N and appended a terminating zero.
+    done(unsafe { os::mkdir(&raw const p[0], 511, N + 1) })
+}
+
+pub async fn remove_dir<const N: usize>(name: &[u8; N]) -> Result<(), isize> {
+    yield_now().await;
+    let p = match path(name) { Ok(v) => v, Err(e) => return Err(e) };
+    // A live NUL-terminated path. rmdir only removes empty directories.
+    done(unsafe { os::rmdir(&raw const p[0], N + 1) })
+}
+
+pub async fn remove_file<const N: usize>(name: &[u8; N]) -> Result<(), isize> {
+    yield_now().await;
+    let p = match path(name) { Ok(v) => v, Err(e) => return Err(e) };
+    // The validated path stays live for unlink.
+    done(unsafe { os::unlink(&raw const p[0], N + 1) })
+}
+
+pub async fn rename<const N: usize, const M: usize>(from: &[u8; N], to: &[u8; M]) -> Result<(), isize> {
+    yield_now().await;
+    let a = match path(from) { Ok(v) => v, Err(e) => return Err(e) };
+    let b = match path(to) { Ok(v) => v, Err(e) => return Err(e) };
+    // Both paths have independent storage with their own terminators.
+    done(unsafe { os::rename(&raw const a[0], &raw const b[0], N + 1, M + 1) })
+}
+
+#[derive(Copy, Drop)]
+pub struct OpenOptions {
+    reading: bool, writing: bool, appending: bool, truncating: bool,
+    creating: bool, exclusive: bool, permissions: u32,
+}
+
+impl OpenOptions {
+    pub fn new() -> Self {
+        OpenOptions { reading: false, writing: false, appending: false, truncating: false,
+            creating: false, exclusive: false, permissions: 438 }
+    }
+
+    pub fn read(&mut self, yes: bool) -> &mut Self { self.reading = yes; self }
+    pub fn write(&mut self, yes: bool) -> &mut Self { self.writing = yes; self }
+    pub fn append(&mut self, yes: bool) -> &mut Self { self.appending = yes; self }
+    pub fn truncate(&mut self, yes: bool) -> &mut Self { self.truncating = yes; self }
+    pub fn create(&mut self, yes: bool) -> &mut Self { self.creating = yes; self }
+    pub fn create_new(&mut self, yes: bool) -> &mut Self { self.exclusive = yes; self }
+    pub fn mode(&mut self, mode: u32) -> &mut Self { self.permissions = mode; self }
+
+    fn flags(&self) -> Result<u32, isize> {
+        let write = self.writing || self.appending;
+        if !write && (!self.reading || self.creating || self.truncating || self.exclusive) {
+            return Err(-22);
+        }
+        if self.appending && self.truncating && !self.exclusive { return Err(-22); }
+        // O_CLOEXEC and O_NONBLOCK. Reject non-regular descriptors after open.
+        let mut flags = 524288u32 | 2048;
+        if write { flags |= if self.reading { 2 } else { 1 }; }
+        if self.appending { flags |= 1024; }
+        if self.exclusive { flags |= 64 | 128; }
+        else {
+            if self.creating { flags |= 64; }
+            if self.truncating { flags |= 512; }
+        }
+        Ok(flags)
+    }
+
+    pub async fn open<const N: usize>(&self, name: &[u8; N]) -> Result<File, isize> {
+        let flags = match self.flags() { Ok(v) => v, Err(e) => return Err(e) };
+        yield_now().await;
+        let p = match path(name) { Ok(v) => v, Err(e) => return Err(e) };
+        // The path includes a final zero and the returned descriptor is uniquely owned.
+        let fd = unsafe { os::openat(CWD, &raw const p[0], flags, self.permissions, N + 1) };
+        if fd < 0 { return Err(fd); }
+        let file = File { fd: fd as u32, ready: false };
+        let info = match file.stat() { Ok(v) => v, Err(e) => return Err(e) };
+        if info.is_dir() { return Err(-21); }
+        if !info.is_file() { return Err(-22); }
+        Ok(file)
+    }
+}
+
+pub struct File { fd: u32, ready: bool }
+
+impl Drop for File {
+    fn drop(&mut self) {
+        // Each File owns one descriptor. Never retry close after EINTR.
+        unsafe { os::close(self.fd); }
+    }
+}
+
+impl File {
+    pub fn options() -> OpenOptions { OpenOptions::new() }
+
+    pub async fn open<const N: usize>(name: &[u8; N]) -> Result<File, isize> {
+        let mut opts = File::options();
+        opts.read(true).open(name).await
+    }
+
+    pub async fn create<const N: usize>(name: &[u8; N]) -> Result<File, isize> {
+        let mut opts = File::options();
+        opts.write(true).create(true).truncate(true).open(name).await
+    }
+
+    pub async fn create_new<const N: usize>(name: &[u8; N]) -> Result<File, isize> {
+        let mut opts = File::options();
+        opts.read(true).write(true).create_new(true).open(name).await
+    }
+
+    fn stat(&self) -> Result<Metadata, isize> {
+        let mut data = [0u8; 144];
+        // The kernel writes one x86-64 stat into this complete buffer.
+        let rc = unsafe { os::fstat(self.fd, &raw mut data[0]) };
+        decode(&data, rc)
+    }
+
+    pub async fn metadata(&self) -> Result<Metadata, isize> { yield_now().await; self.stat() }
+
+    pub async fn try_clone(&self) -> Result<File, isize> {
+        yield_now().await;
+        // F_DUPFD_CLOEXEC creates a new owner sharing the open file offset.
+        let fd = unsafe { os::fcntl_dupfd_cloexec(self.fd, 1030, 0) };
+        if fd < 0 { return Err(fd); }
+        Ok(File { fd: fd as u32, ready: false })
+    }
+
+    pub async fn set_len(&self, len: u64) -> Result<(), isize> {
+        if len > 9223372036854775807 { return Err(-22); }
+        yield_now().await;
+        // This borrow holds the descriptor open and len fits off_t.
+        done(unsafe { os::ftruncate(self.fd, len as usize) })
+    }
+
+    pub async fn sync_all(&self) -> Result<(), isize> {
+        yield_now().await;
+        // The descriptor remains owned for the duration of fsync.
+        done(unsafe { os::fsync(self.fd) })
+    }
+
+    pub async fn sync_data(&self) -> Result<(), isize> {
+        yield_now().await;
+        // The descriptor remains owned for the duration of fdatasync.
+        done(unsafe { os::fdatasync(self.fd) })
+    }
+
+    fn turn(&mut self, cx: &mut Context<'_>) -> bool {
+        if self.ready { self.ready = false; return true; }
+        self.ready = true;
+        cx.wake_by_ref();
+        false
+    }
+}
+
+impl AsyncRead for File {
+    fn poll_read<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; N])
+        -> Poll<Result<usize, isize>> {
+        self.poll_read_range(cx, buf, 0, N)
+    }
+
+    fn poll_read_range<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; N],
+        offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+        if offset > N || len > N - offset { return Poll::Ready(Err(-22)); }
+        if len == 0 { return Poll::Ready(Ok(0)); }
+        if !self.turn(cx) { return Poll::Pending; }
+        // The nonempty range fits in the exclusively borrowed output.
+        let rc = unsafe { os::read(self.fd, &raw mut buf[offset], len) };
+        if rc == -4 { cx.wake_by_ref(); return Poll::Pending; }
+        if rc < 0 { Poll::Ready(Err(rc)) } else { Poll::Ready(Ok(rc as usize)) }
+    }
+}
+
+impl AsyncWrite for File {
+    fn poll_write<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &[u8; N],
+        offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+        if offset > N || len > N - offset { return Poll::Ready(Err(-22)); }
+        if len == 0 { return Poll::Ready(Ok(0)); }
+        if !self.turn(cx) { return Poll::Pending; }
+        // The write borrows a checked nonempty prefix only during this call.
+        let rc = unsafe { os::write(self.fd, &raw const buf[offset], len) };
+        if rc == -4 { cx.wake_by_ref(); return Poll::Pending; }
+        if rc < 0 { Poll::Ready(Err(rc)) } else { Poll::Ready(Ok(rc as usize)) }
+    }
+}
+
+pub async fn write<const N: usize, const M: usize>(name: &[u8; N], bytes: &[u8; M], len: usize)
+    -> Result<(), isize> {
+    if len > M { return Err(-22); }
+    let mut file = match File::create(name).await { Ok(f) => f, Err(e) => return Err(e) };
+    file.write_all(bytes, len).await
+}
+
+pub async fn read<const N: usize, const M: usize>(name: &[u8; N], out: &mut [u8; M])
+    -> Result<usize, isize> {
+    let mut file = match File::open(name).await { Ok(f) => f, Err(e) => return Err(e) };
+    let mut used = 0usize;
+    let mut chunk = [0u8; 4096];
+    loop {
+        let n = match file.read(&mut chunk).await { Ok(n) => n, Err(e) => return Err(e) };
+        if n == 0 { return Ok(used); }
+        if n > M - used { return Err(-105); }
+        let mut i = 0usize;
+        while i < n { out[used + i] = chunk[i]; i += 1; }
+        used += n;
+    }
+}
+
+#[derive(Copy, Drop)]
+pub struct Permissions { mode: u32 }
+
+impl Permissions {
+    pub fn readonly(&self) -> bool { self.mode & 146 == 0 }
+    pub fn set_readonly(&mut self, yes: bool) {
+        if yes { self.mode &= !146u32; } else { self.mode |= 146; }
+    }
+    pub fn mode(&self) -> u32 { self.mode }
+    pub fn set_mode(&mut self, mode: u32) { self.mode = mode & 511; }
+}
+
+impl Metadata {
+    pub fn permissions(&self) -> Permissions { Permissions { mode: self.mode & 511 } }
+}
+
+impl File {
+    pub async fn set_permissions(&self, permissions: Permissions) -> Result<(), isize> {
+        yield_now().await;
+        // This descriptor remains open until the borrow ends.
+        done(unsafe { os::fchmod(self.fd, permissions.mode) })
+    }
+}
+
+pub async fn set_permissions<const N: usize>(name: &[u8; N], permissions: Permissions)
+    -> Result<(), isize> {
+    yield_now().await;
+    let p = match path(name) { Ok(v) => v, Err(e) => return Err(e) };
+    // The path is NUL terminated and remains live during chmod.
+    done(unsafe { os::chmod(&raw const p[0], permissions.mode, N + 1) })
+}
+
+pub async fn copy<const N: usize, const M: usize>(from: &[u8; N], to: &[u8; M]) -> Result<u64, isize> {
+    let mut input = match File::open(from).await { Ok(f) => f, Err(e) => return Err(e) };
+    let src = match input.stat() { Ok(m) => m, Err(e) => return Err(e) };
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).mode(src.permissions().mode());
+    let mut output = match options.open(to).await { Ok(f) => f, Err(e) => return Err(e) };
+    let dst = match output.stat() { Ok(m) => m, Err(e) => return Err(e) };
+    if src.dev == dst.dev && src.ino == dst.ino { return Err(-22); }
+    if let Err(e) = output.set_len(0).await { return Err(e); }
+    let n = match crate::io::copy(&mut input, &mut output).await {
+        Ok(n) => n, Err(e) => return Err(e),
+    };
+    match output.set_permissions(src.permissions()).await { Ok(()) => Ok(n), Err(e) => Err(e) }
+}
+
+pub async fn hard_link<const N: usize, const M: usize>(from: &[u8; N], to: &[u8; M])
+    -> Result<(), isize> {
+    yield_now().await;
+    let a = match path(from) { Ok(v) => v, Err(e) => return Err(e) };
+    let b = match path(to) { Ok(v) => v, Err(e) => return Err(e) };
+    // Both path buffers include their terminating zero.
+    done(unsafe { os::link(&raw const a[0], &raw const b[0], N + 1, M + 1) })
+}
+
+pub async fn symlink<const N: usize, const M: usize>(target: &[u8; N], link: &[u8; M])
+    -> Result<(), isize> {
+    yield_now().await;
+    let a = match path(target) { Ok(v) => v, Err(e) => return Err(e) };
+    let b = match path(link) { Ok(v) => v, Err(e) => return Err(e) };
+    // Both path buffers include their terminating zero.
+    done(unsafe { os::symlink(&raw const a[0], &raw const b[0], N + 1, M + 1) })
+}
+
+pub async fn read_link<const N: usize, const M: usize>(name: &[u8; N], out: &mut [u8; M])
+    -> Result<usize, isize> {
+    yield_now().await;
+    let p = match path(name) { Ok(v) => v, Err(e) => return Err(e) };
+    let mut data = [0u8; 4096];
+    // The kernel writes at most 4096 bytes and does not append a NUL.
+    let n = unsafe { os::readlink(&raw const p[0], &raw mut data[0], 4096, N + 1) };
+    if n < 0 { return Err(n); }
+    if n == 4096 { return Err(-36); }
+    if n as usize > M { return Err(-105); }
+    let mut i = 0usize;
+    while i < n as usize { out[i] = data[i]; i += 1; }
+    Ok(i)
+}
+
+pub async fn create_dir_all<const N: usize>(name: &[u8; N]) -> Result<(), isize> {
+    let mut p = match path(name) { Ok(v) => v, Err(e) => return Err(e) };
+    let mut i = 0usize;
+    while i < N {
+        if p[i] == 47 { i += 1; continue; }
+        while i < N && p[i] != 47 { i += 1; }
+        yield_now().await;
+        // N < 4096. Temporarily terminate the current prefix for both calls.
+        let saved = p[i];
+        p[i] = 0;
+        let rc = unsafe { os::mkdir(&raw const p[0], 511, i + 1) };
+        if rc < 0 {
+            let mut stat = [0u8; 144];
+            // A concurrent creator is fine if the prefix now names a directory.
+            let info = unsafe { os::newfstatat(CWD, &raw const p[0], &raw mut stat[0], 0, i + 1) };
+            match decode(&stat, info) { Ok(m) => if !m.is_dir() { return Err(rc); }, _ => return Err(rc) }
+        }
+        p[i] = saved;
+    }
+    Ok(())
+}
+
+impl crate::io::AsyncSeek for File {
+    fn poll_seek(&mut self, cx: &mut Context<'_>, pos: SeekFrom) -> Poll<Result<u64, isize>> {
+        let (offset, whence) = match pos {
+            SeekFrom::Start(n) => {
+                if n > 9223372036854775807 { return Poll::Ready(Err(-22)); }
+                (n as usize, 0u32)
+            }
+            SeekFrom::Current(n) => (n as usize, 1u32),
+            SeekFrom::End(n) => (n as usize, 2u32),
+        };
+        if !self.turn(cx) { return Poll::Pending; }
+        // The kernel interprets the offset bits as signed off_t.
+        let rc = unsafe { os::lseek(self.fd, offset, whence) };
+        Poll::Ready(if rc < 0 { Err(rc) } else { Ok(rc as u64) })
+    }
+}

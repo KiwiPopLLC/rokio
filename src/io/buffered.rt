@@ -215,3 +215,37 @@ impl<'a, R> Drop for FillBuf<'a, R> {
 impl<'a, R, const N: usize> Drop for ReadUntil<'a, R, N> {
     fn drop(&mut self) {}
 }
+
+use super::{AsyncSeek, SeekFrom};
+
+impl<R: AsyncSeek, const B: usize> AsyncSeek for BufReader<R, B> {
+    fn poll_seek(&mut self, cx: &mut Context<'_>, pos: SeekFrom) -> Poll<Result<u64, isize>> {
+        let target = match pos {
+            SeekFrom::Current(delta) => {
+                // The underlying cursor is ahead of the logical position.
+                let unread = (self.end - self.start) as i64;
+                if delta < (-9223372036854775807i64 - 1) + unread { return Poll::Ready(Err(-22)); }
+                SeekFrom::Current(delta - unread)
+            }
+            other => other,
+        };
+        match self.inner.poll_seek(cx, target) {
+            Poll::Ready(Ok(at)) => {
+                self.start = 0;
+                self.end = 0;
+                Poll::Ready(Ok(at))
+            }
+            other => other,
+        }
+    }
+}
+
+impl<W: AsyncWrite + AsyncSeek, const B: usize> AsyncSeek for BufWriter<W, B> {
+    fn poll_seek(&mut self, cx: &mut Context<'_>, pos: SeekFrom) -> Poll<Result<u64, isize>> {
+        match self.drain(cx) {
+            Poll::Ready(Ok(())) => self.inner.poll_seek(cx, pos),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}

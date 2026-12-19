@@ -1,0 +1,137 @@
+use rokio::fs::{self, File};
+use rokio::io::{AsyncReadExt, AsyncWriteExt, AsyncSeekExt, SeekFrom, BufReader, BufWriter};
+
+async fn files() -> u8 {
+    let p = b".rokio-fs-test/file";
+    let q = b".rokio-fs-test/renamed";
+    match fs::try_exists(p).await { Ok(false) => {}, _ => return 2 }
+    match File::options().open(p).await { Err(-22) => {}, _ => return 3 }
+    let mut f = match File::create_new(p).await { Ok(f) => f, _ => return 4 };
+    match File::create_new(p).await { Err(-17) => {}, _ => return 5 }
+    if let Err(_) = f.write_all(b"abcde", 5).await { return 6; }
+    if let Err(_) = f.flush().await { return 7; }
+    match f.stream_position().await { Ok(5) => {}, _ => return 8 }
+    if let Err(_) = f.rewind().await { return 9; }
+    let mut bytes = [0u8; 2];
+    if let Err(_) = f.read_exact(&mut bytes).await { return 10; }
+    if bytes[0] != 97 || bytes[1] != 98 { return 11; }
+    match f.seek(SeekFrom::End(-1)).await { Ok(4) => {}, _ => return 12 }
+    let mut g = match f.try_clone().await { Ok(g) => g, _ => return 13 };
+    if let Err(_) = g.write_all(b"!", 1).await { return 14; }
+    if let Err(_) = g.sync_data().await { return 15; }
+    match f.stream_position().await { Ok(5) => {}, _ => return 16 }
+    if let Err(_) = f.set_len(4).await { return 17; }
+    if let Err(_) = f.sync_all().await { return 18; }
+    match fs::metadata(p).await {
+        Ok(m) => if m.len() != 4 || !m.is_file() { return 19; }, _ => return 20,
+    }
+    let mut options = File::options();
+    let mut a = match options.append(true).open(p).await { Ok(f) => f, _ => return 21 };
+    if let Err(_) = a.write_all(b"z", 1).await { return 22; }
+    if let Err(_) = fs::rename(p, q).await { return 23; }
+    let mut data = [0u8; 5];
+    match fs::read(q, &mut data).await { Ok(5) => {}, _ => return 24 }
+    let mut i = 0usize;
+    while i < 5 { if data[i] != b"abcdz"[i] { return 25; } i += 1; }
+    match fs::read(q, &mut bytes).await { Err(-105) => {}, _ => return 26 }
+    match fs::write(q, b"x", 2).await { Err(-22) => {}, _ => return 27 }
+    match f.metadata().await { Ok(m) => if m.len() != 5 { return 28; }, _ => return 29 }
+    if let Err(_) = fs::write(q, b"hi", 2).await { return 30; }
+    match fs::read(q, &mut bytes).await { Ok(2) => {}, _ => return 31 }
+    if bytes[0] != 104 || bytes[1] != 105 { return 32; }
+    match options.truncate(true).open(q).await { Err(-22) => {}, _ => return 33 }
+    match File::open(b".rokio-fs-test/renamed\0bad").await { Err(-22) => {}, _ => return 34 }
+    let rc = buffered().await;
+    if rc != 0 { return rc; }
+    if let Err(_) = fs::remove_file(q).await { return 35; }
+    match fs::remove_file(q).await { Err(-2) => 0, _ => 36 }
+}
+
+async fn run() -> u8 {
+    let dir = b".rokio-fs-test";
+    // Never open, modify or clean up a fixture directory we did not create.
+    if let Err(_) = fs::create_dir(dir).await { return 1; }
+    let code = files().await;
+    if code != 0 {
+        fs::remove_file(b".rokio-fs-test/file").await;
+        fs::remove_file(b".rokio-fs-test/renamed").await;
+    }
+    let link_rc = links().await;
+    fs::remove_file(b".rokio-fs-test/a/b/src").await;
+    fs::remove_file(b".rokio-fs-test/a/b/hard").await;
+    fs::remove_file(b".rokio-fs-test/a/b/soft").await;
+    fs::remove_file(b".rokio-fs-test/a/b/dst").await;
+    fs::remove_dir(b".rokio-fs-test/a/b").await;
+    fs::remove_dir(b".rokio-fs-test/a").await;
+    if let Err(_) = fs::remove_dir(dir).await { return 37; }
+    if link_rc != 0 { return link_rc; }
+    code
+}
+
+fn main() -> u8 {
+    match rokio::block_on(run()) { Ok(n) => n, _ => 99 }
+}
+
+async fn links() -> u8 {
+    let dir = b".rokio-fs-test/a/b";
+    let src = b".rokio-fs-test/a/b/src";
+    let dst = b".rokio-fs-test/a/b/dst";
+    let hard = b".rokio-fs-test/a/b/hard";
+    let soft = b".rokio-fs-test/a/b/soft";
+    if let Err(_) = fs::create_dir_all(dir).await { return 40; }
+    if let Err(_) = fs::create_dir_all(dir).await { return 41; }
+    match fs::metadata(dir).await { Ok(m) => if !m.is_dir() { return 42; }, _ => return 43 }
+    let mut data = [0u8; 8201];
+    data[8199] = 88;
+    if let Err(_) = fs::write(src, &data, 8201).await { return 44; }
+    if let Err(_) = fs::hard_link(src, hard).await { return 45; }
+    match fs::copy(src, hard).await { Err(-22) => {}, _ => return 46 }
+    if let Err(_) = fs::symlink(b"src", soft).await { return 47; }
+    match fs::symlink_metadata(soft).await {
+        Ok(m) => if !m.is_symlink() { return 48; }, _ => return 49,
+    }
+    let mut target = [0u8; 3];
+    match fs::read_link(soft, &mut target).await { Ok(3) => {}, _ => return 50 }
+    if target[0] != 115 || target[1] != 114 || target[2] != 99 { return 51; }
+    let info = match fs::metadata(soft).await { Ok(m) => m, _ => return 52 };
+    if !info.is_file() || info.len() != 8201 { return 53; }
+    let mut perm = info.permissions();
+    perm.set_readonly(true);
+    if let Err(_) = fs::set_permissions(src, perm).await { return 54; }
+    match fs::copy(soft, dst).await { Ok(8201) => {}, _ => return 55 }
+    match fs::metadata(dst).await {
+        Ok(m) => if !m.permissions().readonly() { return 56; }, _ => return 57,
+    }
+    data[8199] = 0;
+    match fs::read(dst, &mut data).await { Ok(8201) => {}, _ => return 58 }
+    if data[8199] != 88 { return 59; }
+    if let Err(_) = fs::remove_file(src).await { return 60; }
+    match fs::try_exists(soft).await { Ok(false) => {}, _ => return 61 }
+    match fs::try_exists(hard).await { Ok(true) => {}, _ => return 62 }
+    0
+}
+
+async fn buffered() -> u8 {
+    let path = b".rokio-fs-test/renamed";
+    let mut opts = File::options();
+    let file = match opts.read(true).write(true).open(path).await { Ok(f) => f, _ => return 70 };
+    let mut writer = BufWriter::<File, 16>::new(file);
+    if let Err(_) = writer.write_all(b"abcdef", 6).await { return 71; }
+    match writer.seek(SeekFrom::End(-2)).await { Ok(4) => {}, _ => return 72 }
+    if let Err(_) = writer.write_all(b"XY", 2).await { return 73; }
+    if let Err(_) = writer.rewind().await { return 74; }
+    let mut reader = BufReader::<File, 8>::new(writer.into_inner());
+    let mut pair = [0u8; 2];
+    if let Err(_) = reader.read_exact(&mut pair).await { return 75; }
+    if pair[0] != 97 || pair[1] != 98 { return 76; }
+    match reader.seek(SeekFrom::Current(-3)).await { Err(-22) => {}, _ => return 77 }
+    match reader.stream_position().await { Ok(2) => {}, _ => return 78 }
+    if let Err(_) = reader.read_exact(&mut pair).await { return 79; }
+    if pair[0] != 99 || pair[1] != 100 { return 80; }
+    match reader.seek(SeekFrom::Current(-1)).await { Ok(3) => {}, _ => return 81 }
+    if let Err(_) = reader.read_exact(&mut pair).await { return 82; }
+    if pair[0] != 100 || pair[1] != 88 { return 83; }
+    match reader.read(&mut pair).await { Ok(1) => {}, _ => return 84 }
+    if pair[0] != 89 { return 85; }
+    match reader.read(&mut pair).await { Ok(0) => 0, _ => 86 }
+}

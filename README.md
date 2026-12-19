@@ -130,6 +130,8 @@ The [TCP test](tests/net/main.rt) uses these paths together.
 | `net::TcpStream` | `connect(port).await`, `local_addr()` | A `u16` port selects the loopback endpoint |
 | `net::TcpSocket` | `new_v4`, `bind`, `listen`, `connect` | Configure options before connecting or listening |
 | `net::UdpSocket` | `bind`, `connect`, `recv_from`, `send_to`, `recv`, `send`, `peek` | Each operation handles one datagram |
+| `fs::File`, `fs::OpenOptions` | `open`, `create`, `create_new`, `try_clone`, `set_len`, `sync_all`, `sync_data` | Regular files on local Linux x86-64 filesystems |
+| `io::AsyncSeekExt` | `seek`, `rewind`, `stream_position` | Works with files and buffered readers and writers |
 | `io::AsyncReadExt` | `read`, `read_exact`, `take`, `chain` | Borrow a fixed array or compose owned readers |
 | `io::AsyncWriteExt` | `write`, `write_all`, `flush`, `shutdown` | Use an explicit length for the borrowed array prefix |
 
@@ -387,6 +389,55 @@ Use `peek_from` to inspect the sender before consuming a message.
 See the [socket tests](tests/sockets/main.rt) for examples of changing
 TTL, TCP_NODELAY, reuse and buffer settings before or after binding.
 
+## Local files
+
+```rattle
+use rokio::fs::File;
+use rokio::io::{AsyncReadExt, AsyncSeekExt, SeekFrom};
+
+async fn first_two() -> Result<[u8; 2], isize> {
+    let mut file = match File::open(b"input.bin").await {
+        Ok(f) => f, Err(e) => return Err(e),
+    };
+    if let Err(e) = file.seek(SeekFrom::Start(0)).await { return Err(e); }
+    let mut bytes = [0u8; 2];
+    match file.read_exact(&mut bytes).await {
+        Ok(_) => Ok(bytes), Err(e) => Err(e),
+    }
+}
+```
+
+Paths are fixed byte arrays of up to 4095 bytes without a trailing NUL.
+An embedded NUL returns `-22`. Use `fs::read(path, &mut out)` for a whole
+file, or `fs::write(path, bytes, len)` to create or truncate one. A short
+read buffer returns `-105` and can contain a partial prefix. Invalid write
+lengths fail before opening the file.
+
+`File::options()` returns a mutable `OpenOptions` builder. Configure
+`read`, `write`, `append`, `create`, `create_new`, `truncate` and `mode`
+before calling `open`. `File::create_new` requests exclusive creation with
+read and write access. Cloned handles share a file position and close
+independently. Writes go directly to the kernel. Use `sync_data` or
+`sync_all` for durability. A buffered writer drains before seeking.
+A buffered reader accounts for unread bytes on relative seeks and clears
+its buffer on success. The low-level `AsyncSeek` trait combines starting
+and completing a seek in `poll_seek`.
+
+The module also provides `metadata`, `symlink_metadata`, `try_exists`,
+`set_permissions`, `create_dir`, `create_dir_all`, `remove_dir`, `rename`,
+`remove_file`, `hard_link`, `symlink` and `read_link`. `fs::copy` uses
+`io::copy`, preserves the nine ordinary permission bits and rejects a
+destination referring to the same inode with `-22`.
+
+Use trusted local paths. Rokio yields between file operations but calls
+the kernel on the driver thread. Slow disk I/O can delay other tasks and
+timeouts. There is no blocking pool. Cancellation releases owned descriptors
+and can leave completed writes, truncations or created directories in place.
+Directory enumeration and recursive removal remain unsupported.
+The [filesystem test](tests/fs/main.rt) requires a writable current directory
+and creates its own temporary `.rokio-fs-test` directory. It fails if the
+directory already exists.
+
 ## Clocks and deadlines
 
 ```rattle
@@ -471,6 +522,7 @@ Set `manifest` to the desired filename and repeat the commands above.
 | [crates-sync](crates-sync) | Semaphore queues and scoped lock guards |
 | [crates-join](crates-join) | Inline joins, error propagation, polling order and owned result cleanup |
 | [crates-select](crates-select) | Simultaneous socket waits, deadlines and reuse of canceled acceptors |
+| [crates-fs](crates-fs) | Regular file I/O, open flags, cloning, buffered seeks, metadata, directory creation, links and copy |
 | [crates-io](crates-io) | Partial reads and writes, EOF, flush, shutdown, adapters and copy |
 | [crates-net](crates-net) | Generic I/O, TCP acceptance and refusal |
 | [crates-sockets](crates-sockets) | TCP and UDP readiness, socket options, half-close and datagrams |

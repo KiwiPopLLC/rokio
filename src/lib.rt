@@ -9,3 +9,4 @@ pub mod io;
 pub mod net;
 pub mod future;
 pub mod sync;
+pub mod fs;
