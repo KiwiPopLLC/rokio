@@ -1,5 +1,5 @@
 //! All options here are four-byte Linux integers. The OS wrappers retain
-//! the individual names and level/option pairs required by Stage 0.
+//! the individual names and level/option pairs used by the syscall table.
 use super::{unit, TcpSocket, TcpStream, TcpListener, UdpSocket};
 
 macro_rules! socket_option {

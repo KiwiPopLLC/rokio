@@ -2,6 +2,7 @@
 use core::Wait;
 
 #[repr(C)]
+#[derive(Drop)]
 struct Timespec { seconds: u64, nanos: u64 }
 
 pub(crate) fn now() -> Result<u64, isize> {

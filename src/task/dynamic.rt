@@ -135,9 +135,9 @@ fn poll_job<F, T>(p: *mut Header, turn: &mut Turn, closing: bool) -> bool
     let job = p as *mut Job<F, T>;
     unsafe {
         if closing || (*p).abort {
-            (*job).frame.cancel(turn);
+            Task::cancel(core::pin_place(&mut (*job).frame), turn);
         } else {
-            match (*job).frame.step(turn) {
+            match Task::step(core::pin_place(&mut (*job).frame), turn) {
                 Poll::Pending => return false,
                 Poll::Ready(value) => {
                     if (*p).attached { (*job).shared.output = Ok(value); }

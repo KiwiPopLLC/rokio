@@ -8,7 +8,7 @@ use super::{Semaphore, SemaphorePermit, AcquireError, TryAcquireError};
 pub struct Mutex<T> { data: UnsafeCell<T>, permits: Semaphore }
 
 impl<T> Mutex<T> {
-    pub fn new(value: T) -> Result<Self, isize> {
+    pub fn new(value: T) -> Result<Self, isize> where T: Drop {
         let permits = match Semaphore::new(1) { Ok(s) => s, Err(e) => return Err(e) };
         Ok(Mutex { data: UnsafeCell::new(value), permits })
     }
@@ -53,11 +53,11 @@ impl<'a, T> DerefMut for MutexGuard<'a, T> {
 pub struct RwLock<T> { data: UnsafeCell<T>, permits: Semaphore, max: usize }
 
 impl<T> RwLock<T> {
-    pub fn new(value: T) -> Result<Self, isize> {
+    pub fn new(value: T) -> Result<Self, isize> where T: Drop {
         RwLock::with_max_readers(value, Semaphore::MAX_PERMITS)
     }
 
-    pub fn with_max_readers(value: T, max: usize) -> Result<Self, isize> {
+    pub fn with_max_readers(value: T, max: usize) -> Result<Self, isize> where T: Drop {
         if max == 0 { return Err(-22); }
         let permits = match Semaphore::new(max) { Ok(s) => s, Err(e) => return Err(e) };
         Ok(RwLock { data: UnsafeCell::new(value), permits, max })

@@ -170,7 +170,7 @@ impl<'a, T> Drop for Receiver<'a, T> {
 #[derive(Drop)]
 pub struct Changed<'b, 'a, T> { receiver: &'b mut Receiver<'a, T> }
 
-impl<'b, 'a, T> Future for Changed<'b, 'a, T> {
+impl<'b, 'a, T: Drop> Future for Changed<'b, 'a, T> {
     type Output = Result<(), RecvError>;
     fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let group = &self.receiver.channel.subscribers;

@@ -412,53 +412,30 @@ cancellation and stream reuse.
 
 ## Build and test
 
-All executable source, including the tests, is Rattle. The [crates](crates)
-file lists crate roots and their dependencies in the format read by the
-[pinned Rattle Stage 0 compiler](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/reference/stage0).
-
 ### Compiler setup
 
-The pinned compiler only exposes a subset of the Linux syscall table. In
-a separate compiler checkout, extend the system call name list in
-`rattle/reference/src/Encoding/Lang.antt` (the list that contains `getdents64`)
-with the additional names declared in [bootstrap/os/lib.rt](bootstrap/os/lib.rt).
-Each name is the quoted value of a `system_call` attribute. Keep the existing
-entries, including `read`, `write` and `close`. The required additions are
+Use the [self-hosted Rattle compiler at 3237c1496](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle#building-from-source) on `PATH`. The [crates](crates) manifest uses the minimal core and Linux syscall declarations in `bootstrap/`. The self-hosted compiler already recognizes those syscall names.
 
-`eventfd2`, `epoll_create1`, `epoll_ctl_add`, `epoll_ctl_del`,
-`epoll_wait`, `clock_gettime`, `socket`,
-`bind`, `listen`, `getsockname`,
-`accept4_no_address`, `sendto`, `connect`,
-`getsockopt_error`, `poll`, `shutdown`,
-`getpeername`, `recvfrom`, `recvfrom_no_address`,
-`getsockopt_nodelay`, `setsockopt_nodelay`, `getsockopt_reuseaddr`,
-`setsockopt_reuseaddr`, `getsockopt_broadcast`, `setsockopt_broadcast`,
-`getsockopt_keepalive`, `setsockopt_keepalive`, `getsockopt_ip_ttl`,
-`setsockopt_ip_ttl`, `getsockopt_rcvbuf`, `setsockopt_rcvbuf`,
-`getsockopt_sndbuf`, `setsockopt_sndbuf`.
+Run from the repository root in Bash. The executable targets x86-64 Linux.
 
-Build AnTT for that revision. Set `ANTT` to its absolute executable path
-and `X86_MODEL` to the checkout’s `x86-model` directory. Use paths without
-spaces and a fresh `WORK` directory for each build. Point `SKIPPED` and
-`UNCOMPILED` at an empty file so unsupported items fail the build.
+```bash
+manifest=crates
+mapfile -t inputs < <(sed 's/ /=/; s/ /,/g' "$manifest")
+rattle build --unproved --library-crates core,os --crate-name app --output ./test-app "${inputs[@]}"
+```
 
-From the repository root, invoke the compiler as
-`stage0.sh --unproved crates ./test-app`. Check that the compiler reports
-`skipped`, `uncompiled` and `stubs` are empty. Run `./test-app` on x86-64
-Linux or `qemu-x86_64 -cpu max ./test-app` on ARM Linux. A zero exit
-status means the tests passed. Stage 0 does not verify source contracts
-or borrowing. Use trusted local fixtures only.
+Run `./test-app` on x86-64 Linux or `qemu-x86_64-static -cpu max ./test-app` on ARM64 Linux. A successful test exits with zero. This build skips proofs. Use trusted local inputs only.
 
 The bootstrap core also exposes the loader's immutable NUL-separated
 argument and environment bytes as `core::process::arguments()` and
 `core::process::variables()`. These are the initial process strings.
-The accessors use the Stage 0 inputs intrinsic. `len()` counts all bytes
+The accessors use the `inputs` intrinsic. `len()` counts all bytes
 including terminators and `byte(index)` returns zero outside the region.
 No additional system calls are needed.
 
 ### Test programs
 
-Use each manifest in place of `crates` with a fresh work directory.
+Set `manifest` to the desired test file before building.
 
 | Manifest | Program |
 | --- | --- |

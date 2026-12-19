@@ -11,6 +11,7 @@ struct Block<T> {
 }
 
 enum Location<'a, T> { Borrowed(&'a T), Owned(*mut Block<T>) }
+impl<'a, T> Drop for Location<'a, T> { fn drop(&mut self) {} }
 
 pub(super) struct Shared<'a, T> { location: Location<'a, T> }
 

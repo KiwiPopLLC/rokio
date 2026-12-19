@@ -94,7 +94,7 @@ impl<T, const N: usize> Channel<T, N> {
         Ok(value)
     }
 
-    fn push(&self, value: T, permit: SemaphorePermit<'_>) {
+    fn push(&self, value: T, permit: SemaphorePermit<'_>) where T: Drop {
         let ring = unsafe { &mut *self.ring.get() };
         let index = (ring.head + ring.len) % N;
         ring.entries[index] = Entry::Value(value);
@@ -115,7 +115,7 @@ impl<'a, T, const N: usize> Sender<'a, T, N> {
     pub fn capacity(&self) -> usize { self.channel.spaces.available_permits() }
     pub fn max_capacity(&self) -> usize { N }
 
-    pub fn try_send(&self, value: T) -> Result<(), TrySendError<T>> {
+    pub fn try_send(&self, value: T) -> Result<(), TrySendError<T>> where T: Drop {
         match self.channel.spaces.try_acquire() {
             Ok(p) => { self.channel.push(value, p); Ok(()) }
             Err(TryAcquireError::NoPermits) => Err(TrySendError::Full(value)),
@@ -124,7 +124,7 @@ impl<'a, T, const N: usize> Sender<'a, T, N> {
         }
     }
 
-    pub async fn send(&self, value: T) -> Result<(), SendError<T>> {
+    pub async fn send(&self, value: T) -> Result<(), SendError<T>> where T: Drop {
         match self.channel.spaces.acquire().await {
             Ok(p) => { self.channel.push(value, p); Ok(()) }
             Err(AcquireError::Closed) => Err(SendError::Closed(value)),
