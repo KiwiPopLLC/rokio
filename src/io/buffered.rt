@@ -1,0 +1,121 @@
+//! Inline buffers. The live range is [start, end) and remains valid across Pending.
+use super::{AsyncRead, AsyncWrite};
+
+macro_rules! buffered {
+    ($name:ident) => {
+        #[derive(Drop)]
+        pub struct $name<T, const B: usize> {
+            inner: T,
+            bytes: [u8; B],
+            start: usize,
+            end: usize,
+        }
+
+        impl<T, const B: usize> $name<T, B> {
+            pub fn new(inner: T) -> Self {
+                $name { inner, bytes: [0u8; B], start: 0, end: 0 }
+            }
+            pub fn get_ref(&self) -> &T { &self.inner }
+            pub fn get_mut(&mut self) -> &mut T { &mut self.inner }
+            pub fn into_inner(self) -> T { self.inner }
+            /// Backing array, offset and number of live bytes.
+            pub fn buffer(&self) -> (&[u8; B], usize, usize) {
+                (&self.bytes, self.start, self.end - self.start)
+            }
+        }
+    };
+}
+buffered!(BufReader);
+buffered!(BufWriter);
+
+impl<R: AsyncRead, const B: usize> AsyncRead for BufReader<R, B> {
+    fn poll_read<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; N])
+        -> Poll<Result<usize, isize>> {
+        self.poll_read_range(cx, buf, 0, N)
+    }
+
+    fn poll_read_range<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; N],
+                                       offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+        if offset > N || len > N - offset { return Poll::Ready(Err(-22)); }
+        if len == 0 { return Poll::Ready(Ok(0)); }
+        if self.start == self.end {
+            if len >= B { return self.inner.poll_read_range(cx, buf, offset, len); }
+            match self.inner.poll_read(cx, &mut self.bytes) {
+                Poll::Ready(Ok(n)) => {
+                    if n > B { return Poll::Ready(Err(-22)); }
+                    self.start = 0;
+                    self.end = n;
+                }
+                other => return other,
+            }
+        }
+        let mut i = 0usize;
+        while i < len && self.start < self.end {
+            buf[offset + i] = self.bytes[self.start];
+            self.start += 1;
+            i += 1;
+        }
+        Poll::Ready(Ok(i))
+    }
+}
+
+impl<W: AsyncWrite, const B: usize> BufWriter<W, B> {
+    fn drain(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        if self.start < self.end {
+            let left = self.end - self.start;
+            match self.inner.poll_write(cx, &self.bytes, self.start, left) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(0)) => return Poll::Ready(Err(-32)),
+                Poll::Ready(Ok(n)) => {
+                    if n > left { return Poll::Ready(Err(-22)); }
+                    self.start += n;
+                }
+            }
+            if self.start < self.end {
+                cx.wake_by_ref();
+                return Poll::Pending;
+            }
+        }
+        self.start = 0;
+        self.end = 0;
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl<W: AsyncWrite, const B: usize> AsyncWrite for BufWriter<W, B> {
+    fn poll_write<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &[u8; N],
+                                  offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+        if offset > N || len > N - offset { return Poll::Ready(Err(-22)); }
+        if len == 0 { return Poll::Ready(Ok(0)); }
+        if len > B - self.end {
+            match self.drain(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(())) => {},
+            }
+        }
+        if len >= B { return self.inner.poll_write(cx, buf, offset, len); }
+        let mut i = 0usize;
+        while i < len {
+            self.bytes[self.end] = buf[offset + i];
+            self.end += 1;
+            i += 1;
+        }
+        Poll::Ready(Ok(len))
+    }
+
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        match self.drain(cx) {
+            Poll::Ready(Ok(())) => self.inner.poll_flush(cx),
+            other => other,
+        }
+    }
+
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        match self.drain(cx) {
+            Poll::Ready(Ok(())) => self.inner.poll_shutdown(cx),
+            other => other,
+        }
+    }
+}

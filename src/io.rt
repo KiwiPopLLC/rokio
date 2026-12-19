@@ -1,6 +1,8 @@
 //! Async byte I/O on borrowed arrays. The driver supports one wait per task.
 //! A pending poll must either register its wait or request another turn.
 
+mod buffered;
+pub use buffered::{BufReader, BufWriter};
 mod ext;
 pub use ext::{ReadExact, Write, Flush, Shutdown, copy};
 mod util;

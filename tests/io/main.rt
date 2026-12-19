@@ -1,4 +1,4 @@
-use rokio::io::{AsyncRead, AsyncWrite, AsyncReadExt, AsyncWriteExt, copy, empty, repeat, sink};
+use rokio::io::{BufReader, BufWriter, AsyncRead, AsyncWrite, AsyncReadExt, AsyncWriteExt, copy, empty, repeat, sink};
 
 #[derive(Drop)]
 struct ShortReader { next: u8, pause: bool }
@@ -43,6 +43,8 @@ impl AsyncWrite for Writer {
 }
 
 async fn exercise() -> u8 {
+    let code = buffered().await;
+    if code != 0 { return code; }
     let result = numbers().await;
     if result != 0 { return result; }
     let mut reader = ShortReader { next: 0, pause: true };
@@ -114,5 +116,31 @@ async fn numbers() -> u8 {
     if let Err(_) = capture.write_f32(f32::from_bits(0x80000000)).await { return 58; }
     if capture.len != 10 || capture.data[0] != 255 || capture.data[1] != 254 { return 59; }
     if capture.data[2] != 4 || capture.data[5] != 1 || capture.data[6] != 128 { return 60; }
+    0
+}
+
+async fn buffered() -> u8 {
+    let mut reader = BufReader::<_, 4>::new(repeat(7).take(5));
+    let mut data = [0u8; 2];
+    match reader.read(&mut data).await { Ok(2) => {}, _ => return 220 }
+    if reader.buffer().2 != 2 || reader.get_ref().limit() != 1 { return 221; }
+    match reader.read(&mut data).await { Ok(2) => {}, _ => return 222 }
+    match reader.read(&mut data).await { Ok(1) => {}, _ => return 223 }
+    match reader.read(&mut data).await { Ok(0) => {}, _ => return 224 }
+    if data[0] != 7 { return 225; }
+    let mut writer = BufWriter::<_, 4>::new(Writer {
+        n: 0, flushed: false, closed: false, block: true, zero: false,
+    });
+    if let Err(_) = writer.write_all(&[42u8; 3], 3).await { return 226; }
+    if writer.buffer().2 != 3 || writer.get_ref().n != 0 { return 227; }
+    if let Err(_) = writer.write_all(&[42u8; 2], 2).await { return 228; }
+    if writer.get_ref().n != 3 || writer.buffer().2 != 2 { return 229; }
+    writer.get_mut().zero = true;
+    match writer.flush().await { Err(-32) => {}, _ => return 230 }
+    if writer.buffer().2 != 2 { return 231; }
+    writer.get_mut().zero = false;
+    if let Err(_) = writer.shutdown().await { return 232; }
+    let inner = writer.into_inner();
+    if !inner.closed || inner.n != 5 { return 233; }
     0
 }
