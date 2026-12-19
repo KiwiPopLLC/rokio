@@ -24,6 +24,7 @@ impl JoinError {
 // The queue owns a reference until the frame has been destroyed. Each
 // handle owns another. Only JoinHandle<T> can move the output out.
 struct Header {
+    id: Id,
     next: *mut Header,
     step: fn(*mut Header, &mut Turn, bool) -> bool,
     rearm: fn(*mut Header, &mut Turn),
@@ -55,14 +56,30 @@ struct Queue {
     running: bool,
     closing: bool,
     changed: bool,
+    current: Id,
     last: u64,
     completed: u64,
 }
 
 static CURRENT: UnsafeCell<Queue> = UnsafeCell::new(Queue {
     head: 0 as *mut Header, tail: 0 as *mut Header, len: 0,
-    running: false, closing: false, changed: false, last: 0, completed: 0,
+    running: false, closing: false, changed: false, current: Id { value: 0 }, last: 0, completed: 0,
 });
+
+// Only the single active driver sets the current ID. Copy it without
+// keeping a queue borrow across a poll or a user destructor.
+fn switch_id(next: Id) -> Id {
+    unsafe { mem::replace(&mut (*CURRENT.get()).current, next) }
+}
+
+pub fn try_id() -> core::Option<Id> {
+    let current = unsafe { (*CURRENT.get()).current };
+    if current.value == 0 { core::Option::None } else { core::Option::Some(current) }
+}
+
+pub fn id() -> Result<Id, isize> {
+    match try_id() { core::Option::Some(value) => Ok(value), _ => Err(-6) }
+}
 
 pub(crate) fn enter() -> bool {
     let q = unsafe { &mut *CURRENT.get() };
@@ -129,6 +146,15 @@ fn register<F, T>(p: *mut Header, turn: &mut Turn)
 }
 
 fn poll_job<F, T>(p: *mut Header, turn: &mut Turn, closing: bool) -> bool
+    where F: Future<Output = T> + Drop, T: Drop {
+    // The scheduler owns p through the entire step, including cancellation.
+    let previous = switch_id(unsafe { (*p).id });
+    let done = poll_frame::<F, T>(p, turn, closing);
+    switch_id(previous);
+    done
+}
+
+fn poll_frame<F, T>(p: *mut Header, turn: &mut Turn, closing: bool) -> bool
     where F: Future<Output = T> + Drop, T: Drop {
     // Only this callback accesses frame, at its original address. Handles
     // can access disjoint header fields during poll or frame destruction.
@@ -222,7 +248,7 @@ pub fn spawn<F: Future + Drop + 'static>(future: F) -> JoinHandle<F::Output>
     let p = unsafe { mem::map_pages(n) };
     if mem::addr(p) == 0 { return failed(id, -12); }
     let header = Header {
-        next: 0 as *mut Header, step: poll_job::<F, F::Output>,
+        id, next: 0 as *mut Header, step: poll_job::<F, F::Output>,
         rearm: register::<F, F::Output>, destroy: destroy::<F, F::Output>,
         refs: 2, completion: 0, abort: false, finished: false, attached: true,
     };
@@ -309,7 +335,9 @@ impl<T: Drop> Drop for JoinHandle<T> {
         // ignored output. Move it out before calling a user destructor.
         unsafe {
             (*self.ptr).header.attached = false;
-            let unread = mem::replace(&mut (*self.ptr).output, Err(()));
+            let previous = switch_id(self.id());
+            { let unread = mem::replace(&mut (*self.ptr).output, Err(())); }
+            switch_id(previous);
             release(self.ptr as *mut Header);
         }
     }

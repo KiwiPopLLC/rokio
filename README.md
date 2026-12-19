@@ -124,6 +124,7 @@ The [TCP test](tests/net/main.rt) uses these paths together.
 | --- | --- | --- |
 | `runtime::Runtime` | `new`, `spawn`, `block_on` | Scoped groups with a single driver thread |
 | `task::spawn` | `spawn(future)`, `JoinHandle`, `AbortHandle`, `JoinError` | Runtime-owned tasks on the current thread |
+| `task::try_id`, `task::id` | Current spawned task during poll, cancellation and unread output destruction | Outside a spawned task (including the root of `block_on`), returns `None` or `Err(-6)` respectively. The bootstrap has no panic unwinding. |
 | `task::yield_now` | `yield_now().await` | Yield for one turn |
 | `time::sleep` | `sleep(ms).await` | A `Duration` or a `u32` count of milliseconds |
 | `net::TcpListener` | `bind(port).await`, `local_addr()`, `accept().await` | Numeric IPv4 and IPv6. Accept returns the stream alone |

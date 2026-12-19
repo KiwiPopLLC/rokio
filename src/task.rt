@@ -4,7 +4,7 @@ use crate::driver::Turn;
 pub(crate) mod dynamic;
 mod join_set;
 pub use join_set::{JoinSet, JoinNext, JoinNextWithId};
-pub use dynamic::{spawn, JoinHandle, JoinError, AbortHandle, Id};
+pub use dynamic::{spawn, id, try_id, JoinHandle, JoinError, AbortHandle, Id};
 
 #[derive(Drop)]
 pub struct Yield { yielded: bool }
