@@ -1,3 +1,4 @@
+mod memory;
 use rokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader, BufWriter, AsyncRead, AsyncWrite, AsyncReadExt, AsyncWriteExt, copy, empty, repeat, sink};
 
 #[derive(Drop)]
@@ -43,6 +44,7 @@ impl AsyncWrite for Writer {
 }
 
 async fn exercise() -> u8 {
+    match rokio::time::timeout(1000, memory::run()).await { Ok(0) => {}, Ok(n) => return n, _ => return 190 }
     let code = buffered().await;
     if code != 0 { return code; }
     let result = numbers().await;

@@ -1,0 +1,49 @@
+use rokio::io::{duplex, simplex, AsyncReadExt, AsyncWriteExt, DuplexStream};
+use rokio::time::timeout;
+use rokio::future::join;
+
+async fn ping(mut a: DuplexStream) -> u8 {
+    if let Err(_) = a.write_all(b"ping", 4).await { return 151; }
+    let mut out = [0u8; 4];
+    match a.read_exact(&mut out).await { Ok(4) => {}, _ => return 152 }
+    if out[1] != b'o' || out[3] != b'g' { return 153; }
+    match a.read(&mut out).await { Ok(0) => 0, _ => 154 }
+}
+
+async fn pong(mut b: DuplexStream) -> u8 {
+    let mut out = [0u8; 4];
+    match b.read_exact(&mut out).await { Ok(4) => {}, _ => return 155 }
+    if out[1] != b'i' || out[3] != b'g' { return 156; }
+    match b.write_all(b"pong", 4).await { Ok(()) => 0, _ => 157 }
+}
+
+async fn disconnect(_b: DuplexStream) { rokio::task::yield_now().await; }
+
+pub async fn run() -> u8 {
+    if let Ok(_) = simplex(8193) { return 158; }
+    let (a, b) = match duplex(1) { Ok(v) => v, _ => return 159 };
+    match join(ping(a), pong(b)).await { (0, 0) => {}, _ => return 160 }
+    let (mut a, b) = match duplex(2) { Ok(v) => v, _ => return 161 };
+    match join(a.write_all(b"ping", 4), disconnect(b)).await {
+        (Err(-32), ()) => {}, _ => return 162,
+    }
+    match a.write(b"", 0).await { Err(-32) => {}, _ => return 163 }
+    let (mut a, mut b) = match duplex(3) { Ok(v) => v, _ => return 164 };
+    let mut out = [0u8; 3];
+    if let Ok(_) = timeout(2, b.read(&mut out)).await { return 165; }
+    match a.write(b"abcd", 4).await { Ok(3) => {}, _ => return 166 }
+    if let Ok(_) = timeout(2, a.write(b"d", 1)).await { return 167; }
+    match a.write(b"", 0).await { Ok(0) => {}, _ => return 168 }
+    match b.read_u8().await { Ok(97) => {}, _ => return 169 }
+    if let Err(_) = a.write_u8(100).await { return 170; }
+    if let Err(_) = a.shutdown().await { return 171; }
+    match b.read_exact(&mut out).await { Ok(3) => {}, _ => return 172 }
+    if out[0] != 98 || out[1] != 99 || out[2] != 100 { return 173; }
+    match b.read(&mut out).await { Ok(0) => {}, _ => return 174 }
+    if let Err(_) = b.write_all(b"ok", 2).await { return 175; }
+    match a.read_u16().await { Ok(28523) => {}, _ => return 176 }
+    let (mut rx, mut tx) = match simplex(0) { Ok(v) => v, _ => return 177 };
+    if let Ok(_) = timeout(2, tx.write(b"x", 1)).await { return 178; }
+    if let Err(_) = tx.shutdown().await { return 179; }
+    match rx.read(&mut out).await { Ok(0) => 0, _ => 180 }
+}

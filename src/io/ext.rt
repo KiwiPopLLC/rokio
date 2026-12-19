@@ -46,7 +46,6 @@ impl<'a, W: AsyncWrite, const N: usize> Future for Write<'a, W, N> {
     type Output = Result<usize, isize>;
     fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
         if self.len > N { return Poll::Ready(Err(-22)); }
-        if self.len == 0 { return Poll::Ready(Ok(0)); }
         match self.writer.poll_write(cx, self.buf, 0, self.len) {
             Poll::Ready(Ok(n)) => {
                 if n > self.len { return Poll::Ready(Err(-22)); }

@@ -608,3 +608,18 @@ one driver and accepts function pointers. Capturing closures are
 unsupported. Contention uses one lazily allocated event descriptor,
 with cooperative polling if allocation fails. See
 [compiled examples](tests/sync/once_cell.rt).
+
+### In-memory byte streams
+
+`io::duplex(capacity)` returns two connected `DuplexStream` endpoints.
+`io::simplex(capacity)` returns a `SimplexReader` and `SimplexWriter`.
+Both constructors return Result. Each direction holds up to the requested
+capacity in an 8,192-byte ring with two event descriptors. Larger requests
+return -22. At zero capacity a nonempty write waits until closure.
+
+A full buffer applies backpressure. Shutdown closes only the outgoing
+direction. Readers drain queued bytes before EOF. Dropping a reader wakes
+a blocked writer with -32, including for subsequent empty writes.
+Canceling a pending read or write leaves queued data unchanged. Canceling
+`write_all` can leave a prefix delivered. The endpoints run on one driver
+and yield after 64 nonempty poll attempts. See [stream tests](tests/io/memory.rt).

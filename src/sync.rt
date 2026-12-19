@@ -58,3 +58,4 @@ mod barrier;
 pub use barrier::{Barrier, BarrierWaitResult};
 mod once_cell;
 pub use once_cell::{OnceCell, SetError};
+pub(crate) mod memory;

@@ -1,0 +1,161 @@
+//! Bounded byte queues. One writer and one reader share each direction.
+use super::{Signal, shared::Shared};
+use crate::io::{AsyncRead, AsyncWrite};
+use core::UnsafeCell;
+
+#[derive(Drop)]
+struct Ring {
+    bytes: [u8; 8192],
+    capacity: usize,
+    head: usize,
+    used: usize,
+    closed: bool,
+}
+
+#[derive(Drop)]
+struct Pipe {
+    ring: UnsafeCell<Ring>,
+    readable: Signal,
+    writable: Signal,
+}
+
+pub struct SimplexReader { pipe: Shared<'static, Pipe>, turns: usize }
+pub struct SimplexWriter { pipe: Shared<'static, Pipe>, turns: usize }
+
+#[derive(Drop)]
+pub struct DuplexStream { reader: SimplexReader, writer: SimplexWriter }
+
+pub fn simplex(max_buf_size: usize) -> Result<(SimplexReader, SimplexWriter), isize> {
+    if max_buf_size > 8192 { return Err(-22); }
+    let readable = match Signal::new() { Ok(s) => s, Err(e) => return Err(e) };
+    let writable = match Signal::new() { Ok(s) => s, Err(e) => return Err(e) };
+    let ring = UnsafeCell::new(Ring {
+        bytes: [0u8; 8192], capacity: max_buf_size, head: 0, used: 0, closed: false,
+    });
+    let pipe = match Shared::owned(Pipe { ring, readable, writable }) {
+        Ok(p) => p, Err(e) => return Err(e),
+    };
+    Ok((SimplexReader { pipe: pipe.clone(), turns: 0 }, SimplexWriter { pipe, turns: 0 }))
+}
+
+pub fn duplex(max_buf_size: usize) -> Result<(DuplexStream, DuplexStream), isize> {
+    let (a, b) = match simplex(max_buf_size) { Ok(p) => p, Err(e) => return Err(e) };
+    let (c, d) = match simplex(max_buf_size) { Ok(p) => p, Err(e) => return Err(e) };
+    Ok((DuplexStream { reader: a, writer: d }, DuplexStream { reader: c, writer: b }))
+}
+
+impl Pipe {
+    fn close(&self) {
+        // Synchronous driver step. No ring borrow crosses a poll or wake.
+        unsafe { (*self.ring.get()).closed = true; }
+        self.readable.set(true);
+        self.writable.set(true);
+    }
+}
+
+impl Drop for SimplexReader {
+    fn drop(&mut self) { self.pipe.close(); }
+}
+impl Drop for SimplexWriter {
+    fn drop(&mut self) { self.pipe.close(); }
+}
+
+fn park(signal: &Signal, cx: &mut Context<'_>) -> Poll<Result<usize, isize>> {
+    // Clear a stale wake only after checking the queue. Neither endpoint
+    // can be polled between this check and registering on the driver.
+    if let Err(e) = signal.set(false) { return Poll::Ready(Err(e)); }
+    signal.wait(cx);
+    Poll::Pending
+}
+
+fn yield_due(turns: &mut usize, cx: &mut Context<'_>) -> bool {
+    if *turns == 64 {
+        *turns = 0;
+        cx.wake_by_ref();
+        return true;
+    }
+    *turns += 1;
+    false
+}
+
+impl AsyncRead for SimplexReader {
+    fn poll_read<const N: usize>(&mut self, cx: &mut Context<'_>, out: &mut [u8; N])
+        -> Poll<Result<usize, isize>> {
+        self.poll_read_range(cx, out, 0, N)
+    }
+
+    fn poll_read_range<const N: usize>(&mut self, cx: &mut Context<'_>, out: &mut [u8; N],
+        offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+        if offset > N || len > N - offset { return Poll::Ready(Err(-22)); }
+        if len == 0 { return Poll::Ready(Ok(0)); }
+        if yield_due(&mut self.turns, cx) { return Poll::Pending; }
+        // Both endpoints run on one driver. No user callback runs here.
+        let ring = unsafe { &mut *self.pipe.ring.get() };
+        if ring.used == 0 {
+            if ring.closed { return Poll::Ready(Ok(0)); }
+            return park(&self.pipe.readable, cx);
+        }
+        let full = ring.used == ring.capacity;
+        let n = if len < ring.used { len } else { ring.used };
+        let mut i = 0usize;
+        while i < n {
+            out[offset + i] = ring.bytes[ring.head];
+            ring.head += 1;
+            if ring.head == ring.capacity { ring.head = 0; }
+            i += 1;
+        }
+        ring.used -= n;
+        if full { self.pipe.writable.set(true); }
+        Poll::Ready(Ok(n))
+    }
+}
+
+impl AsyncWrite for SimplexWriter {
+    fn poll_write<const N: usize>(&mut self, cx: &mut Context<'_>, input: &[u8; N],
+        offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+        if offset > N || len > N - offset { return Poll::Ready(Err(-22)); }
+        if len > 0 && yield_due(&mut self.turns, cx) { return Poll::Pending; }
+        // Only this synchronous poll can mutate the queue on this driver.
+        let ring = unsafe { &mut *self.pipe.ring.get() };
+        if ring.closed { return Poll::Ready(Err(-32)); }
+        if len == 0 { return Poll::Ready(Ok(0)); }
+        let space = ring.capacity - ring.used;
+        if space == 0 { return park(&self.pipe.writable, cx); }
+        let n = if len < space { len } else { space };
+        let empty = ring.used == 0;
+        let mut tail = (ring.head + ring.used) % ring.capacity;
+        let mut i = 0usize;
+        while i < n {
+            ring.bytes[tail] = input[offset + i];
+            tail += 1;
+            if tail == ring.capacity { tail = 0; }
+            i += 1;
+        }
+        ring.used += n;
+        if empty { self.pipe.readable.set(true); }
+        Poll::Ready(Ok(n))
+    }
+    fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        self.pipe.close();
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncRead for DuplexStream {
+    fn poll_read<const N: usize>(&mut self, cx: &mut Context<'_>, out: &mut [u8; N])
+        -> Poll<Result<usize, isize>> { self.reader.poll_read(cx, out) }
+    fn poll_read_range<const N: usize>(&mut self, cx: &mut Context<'_>, out: &mut [u8; N],
+        offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+        self.reader.poll_read_range(cx, out, offset, len)
+    }
+}
+
+impl AsyncWrite for DuplexStream {
+    fn poll_write<const N: usize>(&mut self, cx: &mut Context<'_>, input: &[u8; N],
+        offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+        self.writer.poll_write(cx, input, offset, len)
+    }
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        self.writer.poll_shutdown(cx)
+    }
+}
