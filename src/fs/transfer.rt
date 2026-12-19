@@ -1,0 +1,220 @@
+//! One outstanding transfer per open handle. A worker never borrows the
+//! caller's buffer. Read results remain in the job until consumed.
+use super::{Descriptor, File, AsyncRead, AsyncWrite};
+use crate::task::{BlockingJoinHandle, spawn_blocking};
+use core::Option::{Some, None};
+
+#[derive(Drop)]
+struct Data { bytes: [u8; 8192], len: usize }
+
+#[derive(Drop)]
+struct Request { descriptor: Descriptor, data: Data, write: bool }
+
+type Handle = BlockingJoinHandle<Request, Result<Data, isize>>;
+
+fn transfer(request: Request) -> Result<Data, isize> {
+    let Request { descriptor, data, write } = request;
+    let mut data = data;
+    let mut at = 0usize;
+    while at < data.len {
+        // Only the worker holds these bytes. The submitted range is
+        // nonempty, checked against 8192 and the duplicate is still live.
+        let rc = if write {
+            unsafe { os::write(descriptor.fd, &raw const data.bytes[at], data.len - at) }
+        } else {
+            unsafe { os::read(descriptor.fd, &raw mut data.bytes[at], data.len - at) }
+        };
+        if rc == -4 { continue; }
+        if rc < 0 { return Err(rc); }
+        if !write { data.len = rc as usize; return Ok(data); }
+        if rc == 0 { return Err(-5); }
+        at += rc as usize;
+    }
+    data.len = 0;
+    Ok(data)
+}
+
+#[derive(Drop)]
+pub(super) struct State {
+    job: core::Option<Handle>,
+    write: bool,
+    consumed: usize,
+    discarded: core::UnsafeCell<bool>,
+}
+
+impl State {
+    pub(super) fn new() -> Self { State { job: None, write: false, consumed: 0, discarded: core::UnsafeCell::new(false) } }
+    pub(super) fn wait(&self) -> Wait<'_> { Wait { state: self } }
+
+    // Only the driver touches discarded. set_len takes &self, so it
+    // invalidates a canceled read without replacing a shared handle.
+    fn discarded(&self) -> bool { unsafe { *self.discarded.get() } }
+
+    pub(super) fn rewind_unread(&self, fd: u32, remaining: usize) -> Result<(), isize> {
+        if remaining == 0 || self.discarded() { return Ok(()); }
+        let offset = -(remaining as i64);
+        // Transfer sizes are at most 8192. No await or callback separates
+        // moving the descriptor offset and marking the bytes discarded.
+        let rc = unsafe { os::lseek(fd, offset as usize, 1) };
+        if rc < 0 { return Err(rc); }
+        unsafe { *self.discarded.get() = true; }
+        Ok(())
+    }
+
+    fn poll(&self, cx: &mut Context<'_>) -> Poll<Result<usize, isize>> {
+        if self.discarded() { return Poll::Ready(Ok(0)); }
+        let job = match &self.job { None => return Poll::Ready(Ok(0)), Some(job) => job };
+        match job.poll_ref(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e.raw_os_error())),
+            Poll::Ready(Ok(Err(e))) => Poll::Ready(Err(*e)),
+            Poll::Ready(Ok(Ok(data))) => Poll::Ready(Ok(data.len - self.consumed)),
+        }
+    }
+}
+
+#[derive(Drop)]
+pub(super) struct Wait<'a> { state: &'a State }
+impl<'a> Future for Wait<'a> {
+    type Output = Result<usize, isize>;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.state.poll(cx)
+    }
+    fn finish(pin self) {}
+}
+
+impl File {
+    pub fn max_buf_size(&self) -> usize { self.limit }
+    pub fn set_max_buf_size(&mut self, size: usize) -> Result<(), isize> {
+        if size == 0 || size > 8192 { return Err(-22); }
+        self.limit = size;
+        Ok(())
+    }
+
+    fn submit(&mut self, data: Data, write: bool) -> Result<(), isize> {
+        // F_DUPFD_CLOEXEC retains the shared file offset even if the
+        // caller drops File before the system call completes.
+        let fd = unsafe { os::fcntl_dupfd_cloexec(self.descriptor.fd, 1030, 0) };
+        if fd < 0 { return Err(fd); }
+        let request = Request { descriptor: Descriptor { fd: fd as u32, owned: true }, data, write };
+        // Owned byte arrays and a unique descriptor are thread-independent.
+        let job = if write {
+            unsafe { crate::task::blocking::mandatory(transfer, request) }
+        } else {
+            unsafe { spawn_blocking(transfer, request) }
+        };
+        if let Err(e) = job.started() { return Err(e); }
+        self.transfer = State { job: Some(job), write, consumed: 0, discarded: core::UnsafeCell::new(false) };
+        Ok(())
+    }
+
+    pub(super) fn prepare_cursor(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        let remaining = match self.transfer.poll(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => {
+                let writing = self.transfer.write;
+                self.transfer = State::new();
+                if writing { return Poll::Ready(Err(e)); }
+                return Poll::Ready(Ok(()));
+            },
+            Poll::Ready(Ok(n)) => n,
+        };
+        if let Err(e) = self.transfer.rewind_unread(self.descriptor.fd, remaining) {
+            return Poll::Ready(Err(e));
+        }
+        self.transfer = State::new();
+        Poll::Ready(Ok(()))
+    }
+}
+
+impl AsyncRead for File {
+    fn poll_read<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; N])
+        -> Poll<Result<usize, isize>> {
+        self.poll_read_range(cx, buf, 0, N)
+    }
+
+    fn poll_read_range<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; N],
+        offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+        if offset > N || len > N - offset { return Poll::Ready(Err(-22)); }
+        if len == 0 { return Poll::Ready(Ok(0)); }
+        if self.transfer.discarded() { self.transfer = State::new(); }
+        if self.transfer.write {
+            match self.poll_flush(cx) {
+                Poll::Ready(Ok(())) => {},
+                // Reads proceed after a failed write. Keep the failure
+                // for the next write or flush, as Tokio does.
+                Poll::Ready(Err(e)) => self.last_write_error = e,
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+        let limit = if len < self.limit { len } else { self.limit };
+        if let None = &self.transfer.job {
+            let data = Data { bytes: [0u8; 8192], len: limit };
+            if let Err(e) = self.submit(data, false) { return Poll::Ready(Err(e)); }
+            cx.wake_by_ref();
+            return Poll::Pending;
+        }
+        let job = match &self.transfer.job { Some(j) => j, None => return Poll::Ready(Err(-5)) };
+        let data = match job.poll_ref(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Ok(Ok(v))) => v,
+            Poll::Ready(Ok(Err(e))) => {
+                let code = *e;
+                self.transfer = State::new();
+                return Poll::Ready(Err(code));
+            },
+            Poll::Ready(Err(e)) => {
+                self.transfer = State::new();
+                return Poll::Ready(Err(e.raw_os_error()));
+            },
+        };
+        let mut n = 0usize;
+        let start = self.transfer.consumed;
+        while n < limit && start + n < data.len {
+            buf[offset + n] = data.bytes[start + n];
+            n += 1;
+        }
+        if start + n == data.len { self.transfer = State::new(); }
+        else { self.transfer.consumed += n; }
+        Poll::Ready(Ok(n))
+    }
+}
+
+impl AsyncWrite for File {
+    fn poll_write<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &[u8; N],
+        offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+        if offset > N || len > N - offset { return Poll::Ready(Err(-22)); }
+        if len == 0 { return Poll::Ready(Ok(0)); }
+        if self.last_write_error != 0 {
+            return Poll::Ready(Err(core::mem::replace(&mut self.last_write_error, 0)));
+        }
+        match self.prepare_cursor(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(())) => {},
+        }
+        let n = if len < self.limit { len } else { self.limit };
+        let mut data = Data { bytes: [0u8; 8192], len: n };
+        let mut i = 0usize;
+        while i < n { data.bytes[i] = buf[offset + i]; i += 1; }
+        match self.submit(data, true) {
+            Ok(()) => Poll::Ready(Ok(n)), Err(e) => Poll::Ready(Err(e)),
+        }
+    }
+
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        if self.last_write_error != 0 {
+            return Poll::Ready(Err(core::mem::replace(&mut self.last_write_error, 0)));
+        }
+        if !self.transfer.write {
+            // Wait for a canceled read but leave successful data available.
+            match self.transfer.poll(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(_)) => self.transfer = State::new(),
+                Poll::Ready(Ok(_)) => {},
+            }
+            return Poll::Ready(Ok(()));
+        }
+        self.prepare_cursor(cx)
+    }
+}

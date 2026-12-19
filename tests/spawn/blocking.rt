@@ -1,0 +1,297 @@
+use rokio::runtime::{Builder, Handle, RuntimeFlavor};
+use core::{worker, UnsafeCell};
+use rokio::task::{spawn_blocking, yield_now};
+use rokio::time::timeout;
+
+// All cross-thread test state is atomic. The worker cannot return until
+// the driver has polled a timer and explicitly opened the gate.
+static GATE: UnsafeCell<u32> = UnsafeCell::new(0);
+static DROPPED: UnsafeCell<u32> = UnsafeCell::new(0);
+
+fn gated(n: u32) -> u32 {
+    unsafe {
+        worker::store(GATE.get(), 1);
+        while worker::load(GATE.get()) == 1 { worker::wait(GATE.get(), 1); }
+    }
+    n + 1
+}
+fn increment(n: u32) -> u32 { n + 1 }
+
+struct Mark {}
+impl Drop for Mark {
+    fn drop(&mut self) {
+        loop {
+            let n = unsafe { worker::load(DROPPED.get()) };
+            if unsafe { worker::compare_exchange(DROPPED.get(), n, n + 1) } == n { return; }
+        }
+    }
+}
+fn echo(value: Mark) -> Mark { value }
+
+async fn exercise() -> u8 {
+    let mut task = unsafe { spawn_blocking(gated, 41) };
+    while unsafe { worker::load(GATE.get()) } == 0 {
+        if task.is_finished() { return 70; }
+        yield_now().await;
+    }
+    task.abort();
+    let other = unsafe { spawn_blocking(increment, 5) };
+    let distinct = task.id().as_u64() != other.id().as_u64();
+    let concurrent = match other.await { Ok(6) => true, _ => false };
+    let pending = match timeout(3, &mut task).await { Err(_) => true, _ => false };
+    unsafe { worker::store(GATE.get(), 2); }
+    worker::wake_all(GATE.get());
+    if !distinct || !concurrent || !pending { return 71; }
+    match task.await { Ok(42) => {}, _ => return 72 }
+    let mut i = 0usize;
+    while i < 48 {
+        let handle = unsafe { spawn_blocking(echo, Mark {}) };
+        if i % 2 == 0 { handle.abort(); }
+        if i % 3 != 0 {
+            match handle.await {
+                Ok(_) => {},
+                Err(e) => if !e.is_cancelled() || i % 2 != 0 { return 73; },
+            }
+        }
+        i += 1;
+    }
+    0
+}
+
+pub fn run() -> u8 {
+    match rokio::block_on(independent()) { Ok(0) => {}, Ok(n) => return n, _ => return 145 }
+    let idle = retirement(); if idle != 0 { return idle; }
+    let rc = handles(); if rc != 0 { return rc; }
+    let mut builder = rokio::runtime::Builder::new_current_thread();
+    match builder.max_blocking_threads(0).build() { Err(-22) => {}, _ => return 82 }
+    match builder.max_blocking_threads(65).build() { Err(-22) => {}, _ => return 83 }
+    let rt = match builder.enable_all().max_blocking_threads(1).build() { Ok(rt) => rt, _ => return 84 };
+    match rt.spawn(yield_now()).block_on(saturation()) { Ok(0) => {}, Ok(n) => return n, _ => return 81 }
+    if unsafe { worker::load(ORDER.get()) } != 126 { return 85; }
+    let outside = unsafe { spawn_blocking(increment, 7) };
+    match rokio::block_on(outside) {
+        Ok(Err(e)) => if e.raw_os_error() != -6 { return 74; }, _ => return 75,
+    }
+    match rokio::block_on(exercise()) { Ok(0) => {}, Ok(n) => return n, _ => return 76 }
+    if unsafe { worker::load(DROPPED.get()) } != 48 { return 77; }
+    0
+}
+
+// Detaching a handle must not release its worker slot until work finishes.
+static HOLD: UnsafeCell<u32> = UnsafeCell::new(0);
+fn hold(n: u32) -> u32 {
+    unsafe {
+        while worker::load(HOLD.get()) == 0 { worker::wait(HOLD.get(), 0); }
+    }
+    n
+}
+
+static ORDER: UnsafeCell<u32> = UnsafeCell::new(0);
+fn ordered(expected: u32) -> u32 {
+    let p = ORDER.get();
+    if unsafe { worker::compare_exchange(p, expected, expected + 1) } != expected {
+        unsafe { worker::store(p, 999); }
+    }
+    expected
+}
+
+async fn saturation() -> u8 {
+    // With a one-thread builder the first job gates every later job.
+    let first = unsafe { spawn_blocking(hold, 42) };
+    let canceled = unsafe { spawn_blocking(ordered, 500) };
+    canceled.abort();
+    let mut i = 0u32;
+    while i < 126 {
+        let handle = unsafe { spawn_blocking(ordered, i) };
+        if handle.is_finished() { break; }
+        i += 1;
+    }
+    let extra = unsafe { spawn_blocking(increment, 0) };
+    let mut set = rokio::task::JoinSet::new();
+    let refused = match unsafe { set.spawn_blocking(ordered, 999u32) } {
+        Err(-11) => set.is_empty(), _ => false,
+    };
+    let rejected = extra.is_finished() && refused;
+    let no_progress = unsafe { worker::load(ORDER.get()) } == 0;
+    // Release the worker on every exit, including resource failures.
+    unsafe { worker::store(HOLD.get(), 1); }
+    worker::wake_all(HOLD.get());
+    if i != 126 || !rejected || !no_progress { return 78; }
+    match first.await { Ok(42) => {}, _ => return 86 }
+    match canceled.await { Err(e) => if !e.is_cancelled() { return 87; }, _ => return 88 }
+    match extra.await { Err(e) => if e.raw_os_error() == -11 { 0 } else { 79 }, _ => 80 }
+}
+
+static BLOCKED: UnsafeCell<u32> = UnsafeCell::new(0);
+
+fn barrier(n: u32) -> u32 {
+    unsafe {
+        worker::store(BLOCKED.get(), 1);
+        while worker::load(BLOCKED.get()) == 1 { worker::wait(BLOCKED.get(), 1); }
+    }
+    n
+}
+
+async fn count() -> usize {
+    match Handle::current() { Ok(h) => h.metrics().num_alive_tasks(), _ => 999 }
+}
+
+async fn inspect(h: Handle) -> u8 {
+    let current = match Handle::try_current() { Ok(h) => h, _ => return 101 };
+    if h.id().as_u64() != current.id().as_u64() { return 102; }
+    match h.runtime_flavor() { RuntimeFlavor::CurrentThread => {} }
+    let m = h.metrics();
+    if m.num_workers() != 1 || m.num_blocking_threads() != 0 { return 103; }
+    let child = h.spawn(count());
+    if m.num_alive_tasks() != 1 { return 104; }
+    match child.await { Ok(1) => {}, _ => return 105 }
+    if m.num_alive_tasks() != 0 { return 106; }
+    let first = unsafe { h.spawn_blocking(barrier, 4) };
+    while unsafe { worker::load(BLOCKED.get()) } == 0 {
+        if first.is_finished() { return 107; }
+        yield_now().await;
+    }
+    let canceled = unsafe { h.spawn_blocking(increment, 4) };
+    canceled.abort();
+    let next = unsafe { h.spawn_blocking(increment, 5) };
+    let queued = m.num_blocking_threads() == 1 && m.num_idle_blocking_threads() == 0
+        && m.blocking_queue_depth() == 2;
+    unsafe { worker::store(BLOCKED.get(), 2); }
+    worker::wake_all(BLOCKED.get());
+    if !queued { return 108; }
+    match first.await { Ok(4) => {}, _ => return 109 }
+    match canceled.await { Err(e) => if !e.is_cancelled() { return 110; }, _ => return 111 }
+    match next.await { Ok(6) => {}, _ => return 112 }
+    if exchange(20) != 73 { return 136; }
+    // A one-worker pool must see the same slot across both callbacks.
+    match unsafe { h.spawn_blocking(exchange, 45) }.await { Ok(73) => {}, _ => return 137 }
+    match unsafe { h.spawn_blocking(exchange, 46) }.await { Ok(45) => {}, _ => return 138 }
+    if exchange(21) != 20 { return 139; }
+    let mut n = 0u32;
+    while n < 200 {
+        let work = unsafe { h.spawn_blocking(increment, n) };
+        match work.await { Ok(v) => if v != n + 1 { return 113; }, _ => return 114 }
+        n += 1;
+    }
+    if m.blocking_queue_depth() != 0 || m.num_blocking_threads() != 1 || m.num_idle_blocking_threads() != 1 {
+        return 115;
+    }
+    0
+}
+
+async fn stale(h: Handle) -> u8 {
+    let current = match Handle::current() { Ok(h) => h, _ => return 116 };
+    if current.id().as_u64() == h.id().as_u64() { return 117; }
+    match h.spawn(count()).await { Err(e) => if !e.is_cancelled() { return 118; }, _ => return 119 }
+    let worker = unsafe { h.spawn_blocking(increment, 41) };
+    match worker.await { Err(e) => if !e.is_cancelled() { return 120; }, _ => return 121 }
+    0
+}
+
+fn handles() -> u8 {
+    match Handle::try_current() {
+        Err(e) => if !e.is_missing_context() || e.is_thread_local_destroyed() { return 122; },
+        _ => return 123,
+    }
+    let mut builder = Builder::new_current_thread();
+    let rt = match builder.max_blocking_threads(1).build() { Ok(rt) => rt, _ => return 124 };
+    let h = rt.handle().clone();
+    match rt.block_on(inspect(h)) { Ok(0) => {}, Ok(e) => return e, _ => return 125 }
+    if h.metrics().num_blocking_threads() != 0 { return 126; }
+    match rokio::block_on(stale(h)) { Ok(rc) => rc, _ => 127 }
+}
+
+#[thread_local]
+static SEQUENCE: core::ThreadLocal<u32>;
+
+// Only the current thread touches its counter. Return the previous value
+// by copy so no pointer to the worker stack or local storage escapes.
+fn exchange(value: u32) -> u32 {
+    unsafe {
+        let ptr = SEQUENCE.get_or_init(73);
+        let old = *ptr;
+        *ptr = value;
+        old
+    }
+}
+
+async fn reuse() -> u8 {
+    let h = match Handle::current() { Ok(h) => h, _ => return 130 };
+    let mut i = 0u32;
+    while i < 4 {
+        // Retiring the previous worker must also retire its slot.
+        let job = unsafe { h.spawn_blocking(exchange, i) };
+        match job.await { Ok(73) => {}, _ => return 132 }
+        let mut retry = 0usize;
+        while h.metrics().num_blocking_threads() != 0 {
+            if retry == 100 { return 133; }
+            rokio::time::sleep(1).await;
+            retry += 1;
+        }
+        i += 1;
+    }
+    0
+}
+
+fn retirement() -> u8 {
+    let mut builder = Builder::new_current_thread();
+    let rt = match builder.thread_keep_alive(rokio::time::Duration::from_millis(2)).build() {
+        Ok(rt) => rt, _ => return 134,
+    };
+    match rt.block_on(reuse()) { Ok(n) => n, _ => 135 }
+}
+
+// Only integer values cross native threads. All handles, futures, and
+// runtime state are created and destroyed by their own driver.
+fn current_id(_: u32) -> u64 {
+    match rokio::task::id() { Ok(id) => id.as_u64(), _ => 0 }
+}
+
+async fn identify() -> u64 {
+    yield_now().await;
+    current_id(0)
+}
+
+async fn inner(delay: u64) -> u64 {
+    let h = match Handle::current() { Ok(h) => h, _ => return 0 };
+    let start = rokio::time::Instant::now();
+    let job = unsafe { spawn_blocking(current_id, 0) };
+    let id = job.id().as_u64();
+    match job.await { Ok(n) => if n != id || n == 0 { return 0; }, _ => return 0 }
+    let task = h.spawn(identify());
+    let other = task.id().as_u64();
+    match task.await { Ok(n) => if n != other || n == id { return 0; }, _ => return 0 }
+    rokio::time::sleep(rokio::time::Duration::from_millis(delay)).await;
+    if start.elapsed().as_millis() != delay { return 0; }
+    if h.metrics().num_blocking_threads() != 1 { return 0; }
+    h.id().as_u64()
+}
+
+fn drive(delay: u64) -> (u64, u64) {
+    let id = current_id(0);
+    if let Ok(_) = Handle::try_current() { return (0, 0); }
+    let rt = match Builder::new_current_thread().start_paused(true).build() {
+        Ok(rt) => rt, _ => return (0, 0),
+    };
+    let runtime = match rt.block_on(inner(delay)) { Ok(n) => n, _ => return (0, 0) };
+    if current_id(0) != id { return (0, 0); }
+    (id, runtime)
+}
+
+async fn independent() -> u8 {
+    let h = match Handle::current() { Ok(h) => h, _ => return 136 };
+    if let Err(_) = rokio::time::pause() { return 137; }
+    let start = rokio::time::Instant::now();
+    let a = unsafe { spawn_blocking(drive, 60000) };
+    let b = unsafe { spawn_blocking(drive, 90000) };
+    let x = a.id().as_u64();
+    let y = b.id().as_u64();
+    let (i, first) = match a.await { Ok(pair) => pair, _ => return 138 };
+    let (j, second) = match b.await { Ok(pair) => pair, _ => return 139 };
+    if i != x || j != y || i == j || first == 0 || second == 0 { return 140; }
+    if first == second || first == h.id().as_u64() || second == h.id().as_u64() { return 141; }
+    if !start.elapsed().is_zero() || current_id(0) != 0 { return 142; }
+    rokio::time::sleep(123).await;
+    if start.elapsed().as_millis() != 123 { return 143; }
+    0
+}

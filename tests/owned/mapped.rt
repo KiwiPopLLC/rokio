@@ -1,0 +1,143 @@
+//! Projection, fallible projection and downgrade must preserve the queue.
+use core::Option::{None, Some};
+use rokio::sync::{Mutex, MutexGuard, MappedMutexGuard, RwLock, RwLockWriteGuard,
+    RwLockMappedWriteGuard, RwLockReadGuard, OwnedMutex, OwnedMutexGuard,
+    OwnedMappedMutexGuard, OwnedRwLock, OwnedRwLockWriteGuard, OwnedRwLockReadGuard,
+    OwnedRwLockMappedWriteGuard};
+use rokio::task::yield_now;
+
+#[derive(Drop)]
+struct State { pair: [u32; 2] }
+
+fn state() -> State { State { pair: [2u32, 4] } }
+fn pair(s: &State) -> &[u32; 2] { &s.pair }
+fn second(p: &[u32; 2]) -> &u32 { &p[1] }
+fn absent(_s: &State) -> core::Option<&u32> { None }
+fn present(s: &State) -> core::Option<&[u32; 2]> { Some(&s.pair) }
+fn pair_mut(s: &mut State) -> &mut [u32; 2] { &mut s.pair }
+fn second_mut(p: &mut [u32; 2]) -> &mut u32 { &mut p[1] }
+fn present_mut(p: &mut [u32; 2]) -> core::Option<&mut u32> { Some(&mut p[1]) }
+fn reject(p: &mut [u32; 2]) -> core::Option<&mut u32> { p[1] += 1; None }
+fn reject_state(s: &mut State) -> core::Option<&mut u32> { reject(&mut s.pair) }
+
+fn release<T: Drop>(_g: T) {}
+
+fn borrowed() -> u8 {
+    let m = match Mutex::new(state()) { Ok(m) => m, _ => return 1 };
+    let g = match m.try_lock() { Ok(g) => g, _ => return 2 };
+    let g = match MutexGuard::try_map(g, reject_state) { Err(g) => g, _ => return 3 };
+    let p = MutexGuard::map(g, pair_mut);
+    let p = match MappedMutexGuard::try_map(p, reject) { Err(g) => g, _ => return 4 };
+    if let Ok(_) = m.try_lock() { return 5; }
+    let mut value = MappedMutexGuard::map(p, second_mut);
+    if *value != 6 { return 6; }
+    *value = 9;
+    release(value);
+    if m.into_inner().pair[1] != 9 { return 7; }
+
+    let l = match RwLock::with_max_readers(state(), 2) { Ok(l) => l, _ => return 8 };
+    let w = match l.try_write() { Ok(w) => w, _ => return 9 };
+    let p = RwLockWriteGuard::map(w, pair_mut);
+    let mut value = match RwLockMappedWriteGuard::try_map(p, present_mut) { Ok(g) => g, _ => return 10 };
+    *value = 12;
+    if let Ok(_) = l.try_read() { return 11; }
+    release(value);
+    let w = match l.try_write() { Ok(w) => w, _ => return 12 };
+    let w = match RwLockWriteGuard::try_downgrade_map(w, absent) { Err(g) => g, _ => return 13 };
+    if let Ok(_) = l.try_read() { return 14; }
+    let p = RwLockWriteGuard::downgrade_map(w, pair);
+    let a = RwLockReadGuard::map(p, second);
+    let b = match l.try_read() { Ok(b) => b, _ => return 15 };
+    let b = match RwLockReadGuard::try_map(b, absent) { Err(g) => g, _ => return 16 };
+    let b = match RwLockReadGuard::try_map(b, present) { Ok(g) => g, _ => return 17 };
+    if *a != 12 || b[1] != 12 { return 18; }
+    if let Ok(_) = l.try_read() { return 19; }
+    release(b);
+    if let Ok(_) = l.try_write() { return 20; }
+    release(a);
+    let w = match l.try_write() { Ok(w) => w, _ => return 21 };
+    let r = w.downgrade();
+    if let Ok(_) = l.try_write() { return 22; }
+    release(r);
+    if l.into_inner().pair[1] != 12 { return 23; }
+    0
+}
+
+async fn hold(mut g: OwnedMappedMutexGuard<State, u32>) {
+    *g = 99;
+    rokio::time::sleep(10000).await;
+}
+
+// Keep each successful reader live while checking the remaining slots.
+fn readers(l: &RwLock<State>, remaining: usize) -> bool {
+    if remaining == 0 {
+        return match l.try_read() { Ok(_) => false, Err(_) => true };
+    }
+    let r = match l.try_read() { Ok(r) => r, _ => return false };
+    readers(l, remaining - 1) && r.pair[0] == 2
+}
+
+fn limits(n: usize) -> bool {
+    let l = match OwnedRwLock::with_max_readers(state(), n) { Ok(l) => l, _ => return false };
+    let w = match l.try_write() { Ok(w) => w, _ => return false };
+    let p = match RwLockWriteGuard::try_downgrade_map(w, present) { Ok(p) => p, _ => return false };
+    if !readers(&*l, n - 1) || p[0] != 2 { return false; }
+    release(p);
+    let w = match l.clone().try_write_owned() { Ok(w) => w, _ => return false };
+    let p = OwnedRwLockWriteGuard::downgrade_map(w, pair);
+    if !readers(&*l, n - 1) || p[0] != 2 { return false; }
+    release(p);
+    match l.try_write() { Ok(_) => true, _ => false }
+}
+
+pub async fn run() -> u8 {
+    if !limits(1) || !limits(2) || !limits(3) || !limits(4) || !limits(128) { return 50; }
+    let rc = borrowed();
+    if rc != 0 { return rc; }
+    let m = match OwnedMutex::new(state()) { Ok(m) => m, _ => return 24 };
+    let g = match m.clone().lock_owned().await { Ok(g) => g, _ => return 25 };
+    let g = match OwnedMutexGuard::try_map(g, reject_state) { Err(g) => g, _ => return 26 };
+    let p = OwnedMutexGuard::map(g, pair_mut);
+    let p = match OwnedMappedMutexGuard::try_map(p, reject) { Err(g) => g, _ => return 27 };
+    let v = OwnedMappedMutexGuard::map(p, second_mut);
+    if *v != 6 { return 28; }
+    let task = rokio::spawn(hold(v));
+    yield_now().await;
+    if let Ok(_) = m.try_lock() { return 29; }
+    task.abort();
+    match task.await { Err(e) => if !e.is_cancelled() { return 30; }, _ => return 31 }
+    match m.try_lock() { Ok(g) => if g.pair[1] != 99 { return 32; }, _ => return 33 }
+
+    let l = match OwnedRwLock::with_max_readers(state(), 2) { Ok(l) => l, _ => return 34 };
+    let w = match l.clone().write_owned().await { Ok(g) => g, _ => return 35 };
+    let p = OwnedRwLockWriteGuard::map(w, pair_mut);
+    let mut v = match OwnedRwLockMappedWriteGuard::try_map(p, present_mut) {
+        Ok(g) => g, _ => return 36,
+    };
+    *v = 15;
+    if let Ok(_) = l.try_read() { return 37; }
+    release(v);
+
+    let w = match l.clone().try_write_owned() { Ok(w) => w, _ => return 38 };
+    let next = rokio::spawn(l.clone().read_owned());
+    yield_now().await;
+    let w = match OwnedRwLockWriteGuard::try_downgrade_map(w, absent) { Err(g) => g, _ => return 39 };
+    if next.is_finished() { return 40; }
+    let p = match OwnedRwLockWriteGuard::try_downgrade_map(w, present) { Ok(p) => p, _ => return 41 };
+    let a = OwnedRwLockReadGuard::map(p, second);
+    let b = match next.await { Ok(Ok(b)) => b, _ => return 42 };
+    let b = match OwnedRwLockReadGuard::try_map(b, absent) { Err(g) => g, _ => return 43 };
+    let b = match OwnedRwLockReadGuard::try_map(b, present) { Ok(g) => g, _ => return 44 };
+    if *a != 15 || b[1] != 15 { return 45; }
+    if let Ok(_) = OwnedRwLockReadGuard::rwlock(&a).try_read() { return 46; }
+    release(b);
+    let writer = rokio::spawn(l.clone().write_owned());
+    yield_now().await;
+    if let Ok(_) = l.try_read() { return 47; }
+    release(a);
+    let w = match writer.await { Ok(Ok(w)) => w, _ => return 48 };
+    let p = OwnedRwLockWriteGuard::downgrade_map(w, pair);
+    release(l);
+    yield_now().await;
+    if p[1] == 15 { 0 } else { 49 }
+}

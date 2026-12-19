@@ -1,0 +1,315 @@
+//! Linux Unix-domain sockets. A pathname is never unlinked automatically.
+pub mod pipe;
+use super::{Socket, TcpListener, TcpStream, NONBLOCK_CLOEXEC};
+use crate::io::{AsyncRead, AsyncWrite};
+
+#[derive(Copy, Drop)]
+pub struct SocketAddr {
+    raw: [u8; 110],
+    len: usize,
+}
+
+impl SocketAddr {
+    pub fn from_pathname<const N: usize>(path: &[u8; N]) -> Result<Self, isize> {
+        Self::from_pathname_prefix(path, N)
+    }
+
+    pub fn from_pathname_prefix<const N: usize>(path: &[u8; N], len: usize) -> Result<Self, isize> {
+        if len == 0 || len > N { return Err(-22); }
+        if len > 107 { return Err(-36); }
+        let mut raw = [0u8; 110];
+        raw[0] = 1;
+        let mut i = 0usize;
+        while i < len {
+            if path[i] == 0 { return Err(-22); }
+            raw[2 + i] = path[i];
+            i += 1;
+        }
+        Ok(SocketAddr { raw, len: len + 3 })
+    }
+
+    pub fn from_abstract_name<const N: usize>(name: &[u8; N]) -> Result<Self, isize> {
+        if N > 107 { return Err(-36); }
+        let mut raw = [0u8; 110];
+        raw[0] = 1;
+        let mut i = 0usize;
+        while i < N { raw[3 + i] = name[i]; i += 1; }
+        Ok(SocketAddr { raw, len: N + 3 })
+    }
+
+    pub fn is_unnamed(&self) -> bool { self.len == 2 }
+
+    pub fn as_pathname<const N: usize>(&self, out: &mut [u8; N]) -> Result<usize, isize> {
+        if self.is_unnamed() || self.raw[2] == 0 { return Err(-22); }
+        let mut len = self.len - 2;
+        if self.raw[self.len - 1] == 0 { len -= 1; }
+        if len > N { return Err(-28); }
+        let mut i = 0usize;
+        while i < len { out[i] = self.raw[2 + i]; i += 1; }
+        Ok(len)
+    }
+
+    pub fn as_abstract_name<const N: usize>(&self, out: &mut [u8; N]) -> Result<usize, isize> {
+        if self.is_unnamed() || self.raw[2] != 0 { return Err(-22); }
+        let len = self.len - 3;
+        if len > N { return Err(-28); }
+        let mut i = 0usize;
+        while i < len { out[i] = self.raw[3 + i]; i += 1; }
+        Ok(len)
+    }
+}
+
+fn address(fd: u32, peer: bool) -> Result<SocketAddr, isize> {
+    let mut raw = [0u8; 110];
+    let mut len = 110u32;
+    // The initialized length bounds the kernel write to this sockaddr_un.
+    let rc = unsafe {
+        if peer { os::getpeername(fd, &raw mut raw as *mut u8, &raw mut len as *mut u8) }
+        else { os::getsockname(fd, &raw mut raw as *mut u8, &raw mut len as *mut u8) }
+    };
+    if rc < 0 { return Err(rc); }
+    if len < 2 || len > 110 || raw[0] != 1 || raw[1] != 0 { return Err(-97); }
+    Ok(SocketAddr { raw, len: len as usize })
+}
+
+#[derive(Drop)]
+pub struct UnixListener { inner: TcpListener }
+
+impl UnixListener {
+    pub fn bind<const N: usize>(path: &[u8; N]) -> Result<Self, isize> {
+        match SocketAddr::from_pathname(path) { Ok(addr) => Self::bind_addr(&addr), Err(e) => Err(e) }
+    }
+
+    pub fn bind_addr(addr: &SocketAddr) -> Result<Self, isize> {
+        let socket = match bind_socket(1, addr) { Ok(s) => s, Err(e) => return Err(e) };
+        let rc = unsafe { os::listen(socket.fd, 128) };
+        if rc < 0 { return Err(rc); }
+        Ok(UnixListener { inner: TcpListener { socket } })
+    }
+
+    pub fn local_addr(&self) -> Result<SocketAddr, isize> { address(self.inner.socket.fd, false) }
+
+    pub async fn accept(&self) -> Result<(UnixStream, SocketAddr), isize> {
+        let inner = match self.inner.accept().await { Ok(s) => s, Err(e) => return Err(e) };
+        let peer = match address(inner.socket.fd, true) { Ok(a) => a, Err(e) => return Err(e) };
+        Ok((UnixStream { inner }, peer))
+    }
+}
+
+// Reuse the nonblocking stream operations, without exposing IP-specific options.
+#[derive(Drop)]
+pub struct UnixStream { inner: TcpStream }
+
+impl UnixStream {
+    pub fn pair() -> Result<(UnixStream, UnixStream), isize> {
+        let (a, b) = match pair(1) { Ok(v) => v, Err(e) => return Err(e) };
+        Ok((UnixStream { inner: TcpStream { socket: a } },
+            UnixStream { inner: TcpStream { socket: b } }))
+    }
+
+    pub async fn connect<const N: usize>(path: &[u8; N]) -> Result<Self, isize> {
+        let addr = match SocketAddr::from_pathname(path) { Ok(a) => a, Err(e) => return Err(e) };
+        Self::connect_addr(&addr).await
+    }
+
+    pub async fn connect_addr(addr: &SocketAddr) -> Result<Self, isize> {
+        let socket = match Socket::new(1, 1) { Ok(s) => s, Err(e) => return Err(e) };
+        // Linux AF_UNIX completes locally or reports an error such as a full backlog.
+        // Only the validated prefix of the borrowed address is passed to connect.
+        let rc = unsafe { os::connect(socket.fd, &raw const addr.raw as *const u8, addr.len as u32) };
+        if rc < 0 { return Err(rc); }
+        Ok(UnixStream { inner: TcpStream { socket } })
+    }
+
+    pub fn local_addr(&self) -> Result<SocketAddr, isize> { address(self.inner.socket.fd, false) }
+    pub fn peer_addr(&self) -> Result<SocketAddr, isize> { address(self.inner.socket.fd, true) }
+    pub async fn readable(&mut self) -> Result<(), isize> { self.inner.readable().await }
+    pub async fn writable(&mut self) -> Result<(), isize> { self.inner.writable().await }
+    pub fn try_read<const N: usize>(&self, buf: &mut [u8; N]) -> Result<usize, isize> {
+        self.inner.try_read(buf)
+    }
+    pub fn try_write<const N: usize>(&self, buf: &[u8; N], len: usize) -> Result<usize, isize> {
+        self.inner.try_write(buf, len)
+    }
+}
+
+impl AsyncRead for UnixStream {
+    fn poll_read<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; N])
+        -> Poll<Result<usize, isize>> { self.inner.poll_read(cx, buf) }
+
+    fn poll_read_range<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; N],
+                                       offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+        self.inner.poll_read_range(cx, buf, offset, len)
+    }
+}
+
+impl AsyncWrite for UnixStream {
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        self.inner.poll_shutdown(cx)
+    }
+
+    fn poll_write<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &[u8; N],
+                                  offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+        self.inner.poll_write(cx, buf, offset, len)
+    }
+}
+
+fn pair(kind: u32) -> Result<(Socket, Socket), isize> {
+    let mut fds = [0u32; 2];
+    // socketpair writes two native ints, each transferred to one Socket.
+    let rc = unsafe { os::socketpair(1, NONBLOCK_CLOEXEC | kind, 0, &raw mut fds as *mut u8) };
+    if rc < 0 { return Err(rc); }
+    Ok((Socket { fd: fds[0] }, Socket { fd: fds[1] }))
+}
+
+fn bind_socket(kind: u32, addr: &SocketAddr) -> Result<Socket, isize> {
+    let socket = match Socket::new(kind, 1) { Ok(s) => s, Err(e) => return Err(e) };
+    // The address owns the entire initialized pathname, including its terminator.
+    let rc = unsafe { os::bind(socket.fd, &raw const addr.raw as *const u8, addr.len as u32) };
+    if rc < 0 { return Err(rc); }
+    Ok(socket)
+}
+
+pub trait Destination: Drop {
+    fn destination(self) -> Result<SocketAddr, isize>;
+}
+
+impl<'a, const N: usize> Destination for &'a [u8; N] {
+    fn destination(self) -> Result<SocketAddr, isize> { SocketAddr::from_pathname(self) }
+}
+
+impl<'a> Destination for &'a SocketAddr {
+    fn destination(self) -> Result<SocketAddr, isize> {
+        if self.is_unnamed() { Err(-22) } else { Ok(*self) }
+    }
+}
+
+#[derive(Drop)]
+pub struct UnixDatagram { inner: super::UdpSocket }
+
+impl UnixDatagram {
+    fn wrap(socket: Socket) -> Self { UnixDatagram { inner: super::UdpSocket { socket } } }
+
+    pub fn unbound() -> Result<Self, isize> {
+        match Socket::new(2, 1) { Ok(s) => Ok(Self::wrap(s)), Err(e) => Err(e) }
+    }
+
+    pub fn pair() -> Result<(UnixDatagram, UnixDatagram), isize> {
+        match pair(2) { Ok((a, b)) => Ok((Self::wrap(a), Self::wrap(b))), Err(e) => Err(e) }
+    }
+
+    pub fn bind<P: Destination>(target: P) -> Result<Self, isize> {
+        let addr = match target.destination() { Ok(a) => a, Err(e) => return Err(e) };
+        match bind_socket(2, &addr) { Ok(s) => Ok(Self::wrap(s)), Err(e) => Err(e) }
+    }
+
+    pub fn connect<P: Destination>(&self, target: P) -> Result<(), isize> {
+        let addr = match target.destination() { Ok(a) => a, Err(e) => return Err(e) };
+        // The destination owns a complete sockaddr_un for this call.
+        super::unit(unsafe { os::connect(self.inner.socket.fd, &raw const addr.raw as *const u8, addr.len as u32) })
+    }
+
+    pub fn local_addr(&self) -> Result<SocketAddr, isize> { address(self.inner.socket.fd, false) }
+    pub fn peer_addr(&self) -> Result<SocketAddr, isize> { address(self.inner.socket.fd, true) }
+    pub async fn readable(&mut self) -> Result<(), isize> { self.inner.readable().await }
+    pub async fn writable(&mut self) -> Result<(), isize> { self.inner.writable().await }
+
+    pub fn try_recv<const N: usize>(&self, buf: &mut [u8; N]) -> Result<usize, isize> {
+        self.inner.try_recv(buf)
+    }
+
+    pub async fn recv<const N: usize>(&mut self, buf: &mut [u8; N]) -> Result<usize, isize> {
+        match self.recv_from(buf).await { Ok((n, _)) => Ok(n), Err(e) => Err(e) }
+    }
+
+    pub fn try_send<const N: usize>(&self, buf: &[u8; N], len: usize) -> Result<usize, isize> {
+        self.inner.try_send(buf, len)
+    }
+
+    pub async fn send<const N: usize>(&mut self, buf: &[u8; N], len: usize) -> Result<usize, isize> {
+        self.inner.send(buf, len).await
+    }
+
+    pub fn try_send_to<const N: usize, P: Destination>(&self, buf: &[u8; N], len: usize, target: P)
+        -> Result<usize, isize> {
+        if len > N { return Err(-22); }
+        let addr = match target.destination() { Ok(a) => a, Err(e) => return Err(e) };
+        // Both the payload prefix and the destination are valid until send returns.
+        super::size(unsafe { os::send(self.inner.socket.fd, &raw const *buf as *const u8, len,
+            super::MSG_NOSIGNAL, &raw const addr.raw as *const u8, addr.len as u32) })
+    }
+
+    pub async fn send_to<const N: usize, P: Destination + Drop>(&mut self, buf: &[u8; N], len: usize, target: P)
+        -> Result<usize, isize> {
+        let addr = match target.destination() { Ok(a) => a, Err(e) => return Err(e) };
+        loop {
+            match self.try_send_to(buf, len, &addr) {
+                Err(-11) => if let Err(e) = self.writable().await { return Err(e); },
+                Err(-4) => crate::task::yield_now().await,
+                result => return result,
+            }
+        }
+    }
+
+    pub fn try_recv_from<const N: usize>(&self, buf: &mut [u8; N]) -> Result<(usize, SocketAddr), isize> {
+        let mut raw = [0u8; 110];
+        let mut len = 110u32;
+        // Supply both writable arrays with their exact lengths. Linux can
+        // return zero address bytes when the sender has no bound name.
+        let n = unsafe { os::recvfrom(self.inner.socket.fd, &raw mut *buf as *mut u8, N, 0,
+            &raw mut raw as *mut u8, &raw mut len as *mut u8) };
+        if n < 0 { return Err(n); }
+        if len == 0 { raw[0] = 1; len = 2; }
+        if len < 2 || len > 110 || raw[0] != 1 || raw[1] != 0 { return Err(-97); }
+        Ok((n as usize, SocketAddr { raw, len: len as usize }))
+    }
+
+    pub async fn recv_from<const N: usize>(&mut self, buf: &mut [u8; N]) -> Result<(usize, SocketAddr), isize> {
+        loop {
+            match self.try_recv_from(buf) {
+                Err(-11) => if let Err(e) = self.readable().await { return Err(e); },
+                Err(-4) => crate::task::yield_now().await,
+                result => return result,
+            }
+        }
+    }
+}
+
+impl UnixStream {
+    pub async fn ready(&mut self, interest: crate::io::Interest) -> Result<crate::io::Ready, isize> {
+        self.inner.ready(interest).await
+    }
+    pub fn poll_read_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        self.inner.poll_read_ready(cx)
+    }
+    pub fn poll_write_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        self.inner.poll_write_ready(cx)
+    }
+    pub fn try_io<T>(&self, interest: crate::io::Interest, f: fn(u32) -> Result<T, isize>) -> Result<T, isize> {
+        self.inner.try_io(interest, f)
+    }
+}
+
+impl UnixDatagram {
+    pub async fn ready(&mut self, interest: crate::io::Interest) -> Result<crate::io::Ready, isize> {
+        self.inner.ready(interest).await
+    }
+    pub fn poll_recv_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        self.inner.poll_recv_ready(cx)
+    }
+    pub fn poll_send_ready(&self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        self.inner.poll_send_ready(cx)
+    }
+    pub fn try_io<T>(&self, interest: crate::io::Interest, f: fn(u32) -> Result<T, isize>) -> Result<T, isize> {
+        self.inner.try_io(interest, f)
+    }
+}
+
+impl UnixStream {
+    pub fn try_write_vectored<const N: usize>(&self, bufs: &[crate::io::IoSlice<'_>; N]) -> Result<usize, isize> {
+        self.inner.try_write_vectored(bufs)
+    }
+    pub fn try_read_vectored<const N: usize>(&self, bufs: &mut [crate::io::IoSliceMut<'_>; N]) -> Result<usize, isize> {
+        self.inner.try_read_vectored(bufs)
+    }
+}

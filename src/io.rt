@@ -1,8 +1,16 @@
 //! Async byte I/O on borrowed arrays. The driver supports one wait per task.
 //! A pending poll must either register its wait or request another turn.
 
+mod stdio;
+pub use stdio::{stdin, stdout, stderr, Stdin, Stdout, Stderr};
+mod copy_buf;
+pub use copy_buf::{copy_buf, CopyBuf};
+mod buffered;
+mod lines;
+pub use lines::{Lines, Split, Segment, NextSegment};
+pub use buffered::{BufStream, BufReader, BufWriter, AsyncBufRead, AsyncBufReadExt, FillBuf, ReadUntil};
 mod ext;
-pub use ext::{ReadExact, Write, Flush, Shutdown, copy};
+pub use ext::{ReadToEnd, ReadExact, Write, Flush, Shutdown, copy};
 mod util;
 pub use util::{empty, sink, repeat, Empty, Sink, Repeat, Take, Chain};
 
@@ -42,9 +50,111 @@ pub trait AsyncWrite {
     }
 }
 
+// Build the result in an unsigned accumulator so signed values retain their
+// two's-complement representation, including the minimum of each width.
+macro_rules! read_integer {
+    ($name:ident, $ty:ty, $width:literal, $little:literal) => {
+        async fn $name(&mut self) -> Result<$ty, isize> {
+            let mut buf = [0u8; $width];
+            if let Err(e) = self.read_exact(&mut buf).await { return Err(e); }
+            let mut value = 0u128;
+            let mut i = 0usize;
+            while i < $width {
+                let index = if $little { $width - 1 - i } else { i };
+                value = (value << 8) | buf[index] as u128;
+                i += 1;
+            }
+            Ok(value as $ty)
+        }
+    };
+}
+
+macro_rules! write_integer {
+    ($name:ident, $ty:ty, $width:literal, $little:literal) => {
+        async fn $name(&mut self, value: $ty) -> Result<(), isize> {
+            let mut buf = [0u8; $width];
+            let mut bits = value as u128;
+            let mut i = 0usize;
+            while i < $width {
+                let index = if $little { i } else { $width - 1 - i };
+                buf[index] = (bits & 255) as u8;
+                bits = bits >> 8;
+                i += 1;
+            }
+            self.write_all(&buf, $width).await
+        }
+    };
+}
+
 pub trait AsyncReadExt: AsyncRead {
+    read_integer!(read_u8, u8, 1, false);
+    read_integer!(read_i8, i8, 1, false);
+    read_integer!(read_u16, u16, 2, false);
+    read_integer!(read_u16_le, u16, 2, true);
+    read_integer!(read_i16, i16, 2, false);
+    read_integer!(read_i16_le, i16, 2, true);
+    read_integer!(read_u32, u32, 4, false);
+    read_integer!(read_u32_le, u32, 4, true);
+    read_integer!(read_i32, i32, 4, false);
+    read_integer!(read_i32_le, i32, 4, true);
+    read_integer!(read_u64, u64, 8, false);
+    read_integer!(read_u64_le, u64, 8, true);
+    read_integer!(read_i64, i64, 8, false);
+    read_integer!(read_i64_le, i64, 8, true);
+    read_integer!(read_u128, u128, 16, false);
+    read_integer!(read_u128_le, u128, 16, true);
+    read_integer!(read_i128, i128, 16, false);
+    read_integer!(read_i128_le, i128, 16, true);
+
+    async fn read_f32(&mut self) -> Result<f32, isize> {
+        match self.read_u32().await {
+            Ok(bits) => Ok(f32::from_bits(bits)),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn read_f32_le(&mut self) -> Result<f32, isize> {
+        match self.read_u32_le().await {
+            Ok(bits) => Ok(f32::from_bits(bits)),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn read_f64(&mut self) -> Result<f64, isize> {
+        match self.read_u64().await {
+            Ok(bits) => Ok(f64::from_bits(bits)),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn read_f64_le(&mut self) -> Result<f64, isize> {
+        match self.read_u64_le().await {
+            Ok(bits) => Ok(f64::from_bits(bits)),
+            Err(e) => Err(e),
+        }
+    }
+
     fn read<'a, const N: usize>(&'a mut self, buf: &'a mut [u8; N]) -> Read<'a, Self, N> {
         Read { reader: self, buf }
+    }
+
+    fn read_to_end<'a, const N: usize>(&'a mut self, buf: &'a mut [u8; N], len: &'a mut usize)
+        -> ReadToEnd<'a, Self, N> {
+        let start = *len;
+        ReadToEnd { reader: self, buf, len, start }
+    }
+
+    async fn read_to_string<const N: usize>(&mut self, buf: &mut [u8; N], len: &mut usize)
+        -> Result<usize, isize> {
+        if *len > N { return Err(-22); }
+        if !lines::valid(buf, 0, *len) { return Err(-84); }
+        let mut end = *len;
+        let n = match self.read_to_end(buf, &mut end).await {
+            Ok(n) => n, Err(e) => return Err(e),
+        };
+        if !lines::valid(buf, *len, end) { return Err(-84); }
+        *len = end;
+        Ok(n)
     }
 
     /// Fill the whole array. A canceled or failed read can leave a partial prefix.
@@ -62,6 +172,41 @@ pub trait AsyncReadExt: AsyncRead {
 impl<R: AsyncRead> AsyncReadExt for R {}
 
 pub trait AsyncWriteExt: AsyncWrite {
+    write_integer!(write_u8, u8, 1, false);
+    write_integer!(write_i8, i8, 1, false);
+    write_integer!(write_u16, u16, 2, false);
+    write_integer!(write_u16_le, u16, 2, true);
+    write_integer!(write_i16, i16, 2, false);
+    write_integer!(write_i16_le, i16, 2, true);
+    write_integer!(write_u32, u32, 4, false);
+    write_integer!(write_u32_le, u32, 4, true);
+    write_integer!(write_i32, i32, 4, false);
+    write_integer!(write_i32_le, i32, 4, true);
+    write_integer!(write_u64, u64, 8, false);
+    write_integer!(write_u64_le, u64, 8, true);
+    write_integer!(write_i64, i64, 8, false);
+    write_integer!(write_i64_le, i64, 8, true);
+    write_integer!(write_u128, u128, 16, false);
+    write_integer!(write_u128_le, u128, 16, true);
+    write_integer!(write_i128, i128, 16, false);
+    write_integer!(write_i128_le, i128, 16, true);
+
+    async fn write_f32(&mut self, value: f32) -> Result<(), isize> {
+        self.write_u32(value.to_bits()).await
+    }
+
+    async fn write_f32_le(&mut self, value: f32) -> Result<(), isize> {
+        self.write_u32_le(value.to_bits()).await
+    }
+
+    async fn write_f64(&mut self, value: f64) -> Result<(), isize> {
+        self.write_u64(value.to_bits()).await
+    }
+
+    async fn write_f64_le(&mut self, value: f64) -> Result<(), isize> {
+        self.write_u64_le(value.to_bits()).await
+    }
+
     fn write<'a, const N: usize>(&'a mut self, buf: &'a [u8; N], len: usize) -> Write<'a, Self, N> {
         Write { writer: self, buf, len }
     }
@@ -79,10 +224,13 @@ pub trait AsyncWriteExt: AsyncWrite {
 
 impl<W: AsyncWrite> AsyncWriteExt for W {}
 
-#[derive(Drop)]
 pub struct Read<'a, R, const N: usize> {
     reader: &'a mut R,
     buf: &'a mut [u8; N],
+}
+
+impl<'a, R, const N: usize> Drop for Read<'a, R, N> {
+    fn drop(&mut self) {}
 }
 
 impl<'a, R: AsyncRead, const N: usize> Future for Read<'a, R, N> {
@@ -95,12 +243,15 @@ impl<'a, R: AsyncRead, const N: usize> Future for Read<'a, R, N> {
     fn finish(pin self) {}
 }
 
-#[derive(Drop)]
 pub struct WriteAll<'a, W, const N: usize> {
     writer: &'a mut W,
     buf: &'a [u8; N],
     len: usize,
     sent: usize,
+}
+
+impl<'a, W, const N: usize> Drop for WriteAll<'a, W, N> {
+    fn drop(&mut self) {}
 }
 
 impl<'a, W: AsyncWrite, const N: usize> Future for WriteAll<'a, W, N> {
@@ -125,4 +276,110 @@ impl<'a, W: AsyncWrite, const N: usize> Future for WriteAll<'a, W, N> {
     }
 
     fn finish(pin self) {}
+}
+
+#[derive(Copy, Drop)]
+pub enum SeekFrom { Start(u64), Current(i64), End(i64) }
+
+/// The bootstrap API combines starting a seek and waiting for completion.
+pub trait AsyncSeek {
+    fn poll_seek(&mut self, cx: &mut Context<'_>, pos: SeekFrom) -> Poll<Result<u64, isize>>;
+}
+
+pub struct Seek<'a, T> { inner: &'a mut T, pos: SeekFrom }
+
+impl<'a, T> Drop for Seek<'a, T> {
+    fn drop(&mut self) {}
+}
+
+impl<'a, T: AsyncSeek> Future for Seek<'a, T> {
+    type Output = Result<u64, isize>;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.inner.poll_seek(cx, self.pos)
+    }
+    fn finish(pin self) {}
+}
+
+pub trait AsyncSeekExt: AsyncSeek {
+    fn seek(&mut self, pos: SeekFrom) -> Seek<'_, Self> {
+        Seek { inner: self, pos }
+    }
+
+    async fn rewind(&mut self) -> Result<(), isize> {
+        match self.seek(SeekFrom::Start(0)).await { Ok(_) => Ok(()), Err(e) => Err(e) }
+    }
+
+    async fn stream_position(&mut self) -> Result<u64, isize> {
+        self.seek(SeekFrom::Current(0)).await
+    }
+}
+
+impl<T: AsyncSeek> AsyncSeekExt for T {}
+
+pub use crate::sync::memory::{duplex, simplex, DuplexStream, SimplexReader, SimplexWriter};
+mod relay;
+pub use relay::{copy_bidirectional, copy_bidirectional_with_sizes, CopyBidirectional};
+
+/// Linux poll interests for nonblocking descriptors.
+#[derive(Copy, Drop)]
+pub struct Interest(pub(crate) u32);
+impl Interest {
+    pub const READABLE: Self = Interest(1);
+    pub const WRITABLE: Self = Interest(4);
+    pub fn add(self, other: Self) -> Self { Interest(self.0 | other.0) }
+    pub fn remove(self, other: Self) -> core::Option<Self> {
+        let remaining = self.0 & !other.0;
+        if remaining == 0 { core::Option::None } else { core::Option::Some(Interest(remaining)) }
+    }
+    pub fn is_readable(&self) -> bool { self.0 & 1 != 0 }
+    pub fn is_writable(&self) -> bool { self.0 & 4 != 0 }
+}
+
+#[derive(Copy, Drop)]
+pub struct Ready(pub(crate) u16);
+impl Ready {
+    pub const EMPTY: Self = Ready(0);
+    pub const READABLE: Self = Ready(1);
+    pub const WRITABLE: Self = Ready(4);
+    pub const READ_CLOSED: Self = Ready(16);
+    pub const WRITE_CLOSED: Self = Ready(32);
+    pub const ERROR: Self = Ready(8);
+    pub fn is_empty(&self) -> bool { self.0 == 0 }
+    pub fn is_readable(&self) -> bool { self.0 & 17 != 0 }
+    pub fn is_writable(&self) -> bool { self.0 & 36 != 0 }
+    pub fn is_read_closed(&self) -> bool { self.0 & 16 != 0 }
+    pub fn is_write_closed(&self) -> bool { self.0 & 32 != 0 }
+    pub fn is_error(&self) -> bool { self.0 & 8 != 0 }
+
+    // Normalize Linux poll bits to mio close events, then restrict the
+    // result to the requested interests. POLLERR alone closes a pipe writer.
+    pub(crate) fn from_poll(bits: u16, flags: u32) -> Self {
+        let mut result = bits & flags as u16 & 5;
+        if flags & 1 != 0 && bits & 8208 != 0 { result |= 16; }
+        if flags & 4 != 0 && (bits & 16 != 0 || bits & 12 == 12 || bits == 8) { result |= 32; }
+        Ready(result)
+    }
+}
+
+// Linux iovec layout. The pointer's type carries the borrow of the
+// entire source array. It is passed to the kernel, never dereferenced
+// as a pointer to a Rattle reference.
+#[repr(C)]
+#[derive(Copy, Drop)]
+pub struct IoSlice<'a> { data: *const &'a u8, len: usize }
+#[repr(C)]
+#[derive(Drop)]
+pub struct IoSliceMut<'a> { data: *mut &'a mut u8, len: usize }
+
+impl<'a> IoSlice<'a> {
+    pub fn new<const N: usize>(data: &'a [u8; N]) -> Self {
+        IoSlice { data: &raw const *data as *const &'a u8, len: N }
+    }
+    pub fn len(&self) -> usize { self.len }
+}
+impl<'a> IoSliceMut<'a> {
+    pub fn new<const N: usize>(data: &'a mut [u8; N]) -> Self {
+        IoSliceMut { data: &raw mut *data as *mut &'a mut u8, len: N }
+    }
+    pub fn len(&self) -> usize { self.len }
 }

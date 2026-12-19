@@ -1,3 +1,4 @@
+mod paused;
 use rokio::runtime::Runtime;
 use rokio::net::{TcpListener, TcpStream};
 use rokio::time::{Duration, Instant, sleep, sleep_until, timeout, timeout_at, interval,
@@ -78,6 +79,7 @@ async fn reuse() -> u8 {
 }
 
 fn main() -> u8 {
+    let rc = paused::run(); if rc != 0 { return rc; }
     match Runtime::new().block_on(clocks()) {
         Ok(0) => {}, Ok(n) => return n, Err(_) => return 13,
     }

@@ -1,0 +1,319 @@
+//! Adapted from Tokio's process_smoke, process_kill_after_wait,
+//! process_arg0, process_stdin_shutdown and process_issue_8042 tests.
+use core::Option::{Some, None};
+use core::mem::replace;
+use rokio::process::{Child, Command, Stdio};
+use rokio::io::{AsyncWriteExt, AsyncReadExt};
+use rokio::time::{sleep, timeout};
+
+fn same<const N: usize>(buf: &[u8; 16384], len: usize, expected: &[u8; N]) -> bool {
+    if len != N { return false; }
+    let mut i = 0usize;
+    while i < N {
+        if buf[i] != expected[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+async fn smoke() -> u8 {
+    let mut cmd = Command::new("sh");
+    cmd.args(&["-c", "exit 2"]);
+    let mut c = match cmd.spawn() { Ok(v) => v, Err(_) => return 1 };
+    match c.id() { Some(id) => if id == 0 { return 2; }, _ => return 3 }
+    let mut i = 0usize;
+    while i < 2 {
+        let s = match c.wait().await { Ok(s) => s, _ => return 4 };
+        if s.success() || s.core_dumped() { return 5; }
+        match s.code() { Some(2) => {}, _ => return 6 }
+        if let Some(_) = s.signal() { return 7; }
+        i += 1;
+    }
+    if let Some(_) = c.id() { return 8; }
+    match c.try_wait() { Ok(Some(s)) => if s.into_raw() != 512 { return 9; }, _ => return 10 }
+    if let Err(_) = c.start_kill() { return 11; }
+    if let Err(_) = c.kill().await { return 12; }
+    let mut again = Command::new("true");
+    match again.status().await { Ok(s) => if !s.success() { return 13; }, _ => return 14 }
+    0
+}
+
+async fn arguments() -> u8 {
+    let mut cmd = Command::new("sh");
+    cmd.arg0("myname").args(&["-c", "printf '%s:%s:%s' \"$0\" \"$TEST\" \"$PWD\"; printf err >&2; exit 7"])
+        .current_dir("/tmp").env("TEST", "before").env("TEST", "x=y");
+    let out = match cmd.output().await { Ok(v) => v, Err(_) => return 15 };
+    match out.status.code() { Some(7) => {}, _ => return 16 }
+    if !same(&out.stdout, out.stdout_len, b"myname:x=y:/tmp") { return 17; }
+    if !same(&out.stderr, out.stderr_len, b"err") { return 18; }
+    let mut env = Command::new("/usr/bin/env");
+    env.env("DROP", "a").env_clear().envs(&[("B", "2"), ("A", "1")]).env_remove("B");
+    let out = match env.output().await { Ok(v) => v, _ => return 19 };
+    if !same(&out.stdout, out.stdout_len, b"A=1\n") { return 20; }
+    let mut raw = Command::new("printf");
+    raw.args(&["%s|%s|%s", "", "$HOME", "*"]);
+    let out = match raw.output().await { Ok(v) => v, _ => return 21 };
+    if !same(&out.stdout, out.stdout_len, b"|$HOME|*") { return 22; }
+    0
+}
+
+async fn cancellation() -> u8 {
+    let mut cmd = Command::new("sleep");
+    cmd.arg("10").kill_on_drop(true);
+    if !cmd.get_kill_on_drop() { return 23; }
+    let mut c = match cmd.spawn() { Ok(v) => v, _ => return 24 };
+    match c.try_wait() { Ok(None) => {}, _ => return 25 }
+    if let Ok(_) = timeout(10, c.wait()).await { return 26; }
+    match c.try_wait() { Ok(None) => {}, _ => return 27 }
+    if let Err(_) = c.start_kill() { return 28; }
+    let s = match c.wait().await { Ok(v) => v, _ => return 29 };
+    match s.signal() { Some(9) => {}, _ => return 30 }
+    if let Some(_) = s.code() { return 31; }
+    match c.kill().await { Ok(()) => 0, _ => 32 }
+}
+
+async fn stdin() -> u8 {
+    let mut cmd = Command::new("cat");
+    cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true);
+    let mut c = match cmd.spawn() { Ok(v) => v, _ => return 33 };
+    let mut tx = match replace(&mut c.stdin, None) { Some(v) => v, _ => return 34 };
+    if let Err(_) = tx.write_all(b"xxxx", 4).await { return 35; }
+    if let Err(_) = tx.shutdown().await { return 36; }
+    if let Err(_) = tx.shutdown().await { return 37; }
+    match tx.write_all(b"x", 1).await { Err(-32) => {}, _ => return 38 }
+    let out = match c.wait_with_output().await { Ok(v) => v, _ => return 39 };
+    if !same(&out.stdout, out.stdout_len, b"xxxx") || !out.status.success() { return 40; }
+    // wait and output both release a still-owned stdin to send EOF.
+    let mut other = match cmd.spawn() { Ok(v) => v, _ => return 41 };
+    match other.wait().await { Ok(s) => if !s.success() { return 42; }, _ => return 43 }
+    match cmd.output().await { Ok(v) => if v.stdout_len != 0 { return 44; }, _ => return 45 }
+    0
+}
+
+async fn limits() -> u8 {
+    let mut cmd = Command::new("sh");
+    cmd.args(&["-c", "head -c 16384 /dev/zero >&2; head -c 16384 /dev/zero"]);
+    let out = match cmd.output().await { Ok(v) => v, _ => return 46 };
+    if out.stdout_len != 16384 || out.stderr_len != 16384 || !out.status.success() { return 47; }
+    let mut big = Command::new("sh");
+    big.args(&["-c", "head -c 262144 /dev/zero; head -c 262144 /dev/zero >&2"]);
+    match big.output().await { Err(-75) => {}, _ => return 48 }
+    let mut null = Command::new("cat");
+    null.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    match null.status().await { Ok(s) => if !s.success() { return 49; }, _ => return 50 }
+    0
+}
+
+fn failures() -> u8 {
+    let mut missing = Command::new("/no/rokio-command");
+    match missing.spawn() { Err(-2) => {}, _ => return 51 }
+    let mut bad = Command::new("true");
+    bad.arg("x\0y");
+    match bad.spawn() { Err(-22) => {}, _ => return 52 }
+    let mut dir = Command::new("true");
+    dir.current_dir("/no/rokio-directory");
+    match dir.spawn() { Err(-2) => {}, _ => return 53 }
+    let mut many = Command::new("true");
+    many.args(&["x"; 32]);
+    match many.spawn() { Err(-7) => {}, _ => return 54 }
+    let mut key = Command::new("true");
+    key.env("key=value", "x");
+    match key.spawn() { Err(-22) => {}, _ => return 55 }
+    0
+}
+
+async fn suite() -> u8 {
+    let rc = failures(); if rc != 0 { return rc; }
+    let rc = smoke().await; if rc != 0 { return rc; }
+    let rc = arguments().await; if rc != 0 { return rc; }
+    let rc = cancellation().await; if rc != 0 { return rc; }
+    let rc = stdin().await; if rc != 0 { return rc; }
+    let rc = paths().await; if rc != 0 { return rc; }
+    let rc = chunks(false).await; if rc != 0 { return rc; }
+    let rc = chunks(true).await; if rc != 0 { return rc; }
+    let rc = pressure().await; if rc != 0 { return rc; }
+    let rc = dropped(false).await; if rc != 0 { return rc; }
+    let rc = dropped(true).await; if rc != 0 { return rc; }
+    let rc = packet_mode().await; if rc != 0 { return rc; }
+    let rc = disconnect().await; if rc != 0 { return rc; }
+    let rc = simultaneous().await; if rc != 0 { return rc; }
+    limits().await
+}
+
+fn main() -> u8 {
+    let mut cmd = Command::new("true");
+    match cmd.spawn() { Err(-6) => {}, _ => return 90 }
+    let mut child = match rokio::block_on(start()) { Ok(Ok(v)) => v, _ => return 91 };
+    match rokio::block_on(child.wait()) { Ok(Ok(s)) => if !s.success() { return 92; }, _ => return 93 }
+    match rokio::block_on(timeout(5000, suite())) {
+        Ok(Ok(rc)) => rc, Ok(Err(_)) => 98, Err(_) => 99,
+    }
+}
+
+async fn paths() -> u8 {
+    let mut missing = Command::new("true");
+    missing.env("PATH", "/no/rokio-path");
+    match missing.spawn() { Err(-2) => {}, _ => return 56 }
+    missing.env("PATH", "/no/rokio-path:/bin").process_group(0);
+    match missing.status().await { Ok(s) => if !s.success() { return 57; }, _ => return 58 }
+    missing.env_clear();
+    match missing.status().await { Ok(s) => if !s.success() { return 59; }, _ => return 60 }
+    missing.current_dir("/bin").env("PATH", "");
+    match missing.status().await { Ok(s) => if !s.success() { return 61; }, _ => return 62 }
+    let _listener = match rokio::signal::unix::signal(rokio::signal::unix::SignalKind::terminate()) {
+        Ok(s) => s, Err(_) => return 100,
+    };
+    let mut term = Command::new("sh");
+    term.args(&["-c", "kill -TERM $$; exit 1"]).process_group(0);
+    match term.status().await {
+        Ok(s) => match s.signal() { Some(15) => {}, _ => return 101 }, _ => return 102,
+    }
+    let mut signal = Command::new("sh");
+    signal.args(&["-c", "kill -PIPE $$; exit 1"]);
+    match signal.status().await {
+        Ok(s) => match s.signal() { Some(13) => {}, _ => return 63 }, _ => return 64,
+    }
+    0
+}
+
+async fn chunks(err: bool) -> u8 {
+    let mut cmd = Command::new("sh");
+    let script = if err { "printf a >&2; read ack; printf b >&2; read end" }
+        else { "printf a; read ack; printf b; read end" };
+    cmd.arg("-c").arg(script).kill_on_drop(true).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut c = match cmd.spawn() { Ok(v) => v, _ => return 65 };
+    let stream = if err { replace(&mut c.stderr, None) } else { replace(&mut c.stdout, None) };
+    let mut rx = match stream { Some(v) => v, _ => return 66 };
+    let mut byte = [0u8; 1];
+    if let Err(_) = rx.read_exact(&mut byte).await { return 67; }
+    if byte[0] != b'a' { return 68; }
+    if let Ok(_) = timeout(5, rx.read(&mut byte)).await { return 94; }
+    if let Some(tx) = &mut c.stdin {
+        if let Err(_) = tx.write_all(b"ack\n", 4).await { return 95; }
+    } else { return 96; }
+    match timeout(750, rx.read_exact(&mut byte)).await { Ok(Ok(_)) => {}, _ => return 67 }
+    if byte[0] != b'b' { return 68; }
+    match c.try_wait() { Ok(None) => {}, _ => return 69 }
+    match c.kill().await { Ok(()) => 0, _ => 70 }
+}
+
+fn detach(mut c: Child) -> Result<rokio::process::ChildStdout, ()> {
+    match replace(&mut c.stdout, None) { Some(v) => Ok(v), _ => Err(()) }
+}
+
+async fn dropped(kill: bool) -> u8 {
+    let mut cmd = Command::new("sleep");
+    if cmd.get_kill_on_drop() { return 71; }
+    cmd.arg(if kill { "5" } else { "0.08" }).kill_on_drop(kill).stdout(Stdio::piped());
+    let c = match cmd.spawn() { Ok(v) => v, _ => return 72 };
+    let mut rx = match detach(c) { Ok(v) => v, _ => return 73 };
+    let mut data = [0u8; 1];
+    if !kill {
+        if let Ok(_) = timeout(5, rx.read(&mut data)).await { return 74; }
+    }
+    match timeout(1000, rx.read(&mut data)).await { Ok(Ok(0)) => {}, _ => return 75 }
+    sleep(5).await;
+    0
+}
+
+async fn pressure() -> u8 {
+    let mut cmd = Command::new("sh");
+    cmd.args(&["-c", "sleep 0.025; wc -c"]).stdin(Stdio::piped()).stdout(Stdio::piped()).kill_on_drop(true);
+    let mut c = match cmd.spawn() { Ok(v) => v, _ => return 76 };
+    let block = [42u8; 8192];
+    if let Some(tx) = &mut c.stdin {
+        let mut i = 0usize;
+        while i < 64 {
+            if let Err(_) = tx.write_all(&block, 8192).await { return 77; }
+            i += 1;
+        }
+    } else { return 78; }
+    match c.wait_with_output().await {
+        Ok(v) => if same(&v.stdout, v.stdout_len, b"524288\n") { 0 } else { 79 },
+        _ => 80,
+    }
+}
+
+async fn start() -> Result<Child, isize> {
+    let mut cmd = Command::new("true");
+    cmd.stdin(Stdio::piped()).stdout(Stdio::null()).spawn()
+}
+
+async fn batch() -> u8 {
+    let mut tasks = rokio::task::JoinSet::<Result<rokio::process::ExitStatus, isize>>::new();
+    let mut cmd = Command::new("true");
+    let mut i = 0usize;
+    while i < 10 {
+        if let Err(_) = tasks.spawn(cmd.status()) { return 81; }
+        i += 1;
+    }
+    while i > 0 {
+        match tasks.join_next().await {
+            Some(Ok(Ok(s))) => if !s.success() { return 81; },
+            _ => return 82,
+        }
+        i -= 1;
+    }
+    0
+}
+
+// Ten batches from Tokio's process_issue_42.
+async fn simultaneous() -> u8 {
+    let mut tasks = rokio::task::JoinSet::<u8>::new();
+    let mut i = 0usize;
+    while i < 10 {
+        if let Err(_) = tasks.spawn(batch()) { return 83; }
+        i += 1;
+    }
+    while i > 0 {
+        match tasks.join_next().await {
+            Some(Ok(0)) => {}, Some(Ok(e)) => return e, _ => return 83,
+        }
+        i -= 1;
+    }
+    0
+}
+
+async fn packet_mode() -> u8 {
+    let mut cmd = Command::new("dd");
+    cmd.args(&["if=/dev/zero", "oflag=direct", "bs=131072", "count=1"])
+        .stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+    let mut c = match cmd.spawn() { Ok(v) => v, _ => return 84 };
+    let mut rx = match replace(&mut c.stdout, None) { Some(v) => v, _ => return 85 };
+    let mut data = [0u8; 65536];
+    let mut count = 0usize;
+    loop {
+        match rx.read(&mut data).await {
+            Ok(0) => break,
+            Ok(n) => count += n,
+            Err(_) => return 86,
+        }
+    }
+    if count != 131072 { return 87; }
+    match c.wait().await { Ok(s) => if s.success() { 0 } else { 88 }, _ => 89 }
+}
+
+// Tokio process_issue_2174. A suspended writer wakes when its reader dies.
+async fn disconnect() -> u8 {
+    let mut cmd = Command::new("sleep");
+    cmd.arg("10").kill_on_drop(true).stdin(Stdio::piped());
+    let mut c = match cmd.spawn() { Ok(v) => v, _ => return 101 };
+    let mut tx = match replace(&mut c.stdin, None) { Some(v) => v, _ => return 102 };
+    let (write, stop) = rokio::join!(fill(&mut tx), stop(&mut c));
+    if stop != 0 { return stop; }
+    write
+}
+
+async fn fill(tx: &mut rokio::process::ChildStdin) -> u8 {
+    let data = [0u8; 8192];
+    loop {
+        match tx.write_all(&data, 8192).await {
+            Ok(()) => {}, Err(-32) => return 0, _ => return 103,
+        }
+    }
+}
+
+async fn stop(c: &mut Child) -> u8 {
+    sleep(10).await;
+    match c.kill().await { Ok(()) => 0, _ => 104 }
+}

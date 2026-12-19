@@ -1,0 +1,139 @@
+use rokio::task::{yield_now, JoinSet, LocalSet};
+use rokio::task::coop::{consume_budget, cooperative, has_budget_remaining, poll_proceed, unconstrained};
+use rokio::net::UdpSocket;
+use core::Wait;
+
+async fn spend(n: usize) -> bool {
+    let mut i = 0usize;
+    while i < n { consume_budget().await; i += 1; }
+    has_budget_remaining()
+}
+
+async fn ready() -> u32 { 5 }
+
+async fn budget() -> u8 {
+    if !has_budget_remaining() { return 121; }
+    if !spend(127).await { return 122; }
+    {
+        let mut wait = Wait::Dormant;
+        match poll_proceed(&mut Context(&mut wait)) {
+            Poll::Pending => return 123,
+            Poll::Ready(permit) => if has_budget_remaining() { return 124; },
+        }
+    }
+    if !has_budget_remaining() { return 125; }
+    if cooperative(ready()).await != 5 || has_budget_remaining() { return 126; }
+    if !unconstrained(spend(1000)).await || has_budget_remaining() { return 127; }
+    let mut wait = Wait::Dormant;
+    if let Poll::Ready(_) = poll_proceed(&mut Context(&mut wait)) { return 128; }
+    match wait { Wait::Runnable => {}, _ => return 129 }
+    consume_budget().await;
+    if !has_budget_remaining() { return 130; }
+    if spend(127).await { return 131; }
+    yield_now().await;
+    if spend(128).await { return 132; }
+    0
+}
+
+// Thread-local counter shared only by tasks on this driver.
+static TURNS: core::UnsafeCell<u32> = core::UnsafeCell::new(0);
+fn turns() -> u32 { unsafe { *TURNS.get() } }
+async fn tracker() {
+    loop { unsafe { *TURNS.get() += 1; } yield_now().await; }
+}
+
+async fn drain() -> u8 {
+    let mut set = JoinSet::with_capacity::<1000>();
+    let mut i = 0usize;
+    while i < 1000 {
+        if let Err(_) = set.spawn(ready()) { return 133; }
+        i += 1;
+    }
+    yield_now().await;
+    let start = turns();
+    let task = rokio::spawn(tracker());
+    let results = match set.join_all().await { Ok(v) => v, _ => return 134 };
+    let ticks = turns() - start;
+    task.abort();
+    task.await;
+    if results.len() != 1000 || ticks != 7 { return 135; }
+    0
+}
+
+async fn udp() -> u8 {
+    let mut tx = match UdpSocket::bind(b"127.0.0.1:0").await { Ok(v) => v, _ => return 136 };
+    let mut rx = match UdpSocket::bind(b"127.0.0.1:0").await { Ok(v) => v, _ => return 137 };
+    let addr = match rx.local_addr() { Ok(v) => v, _ => return 138 };
+    if let Err(_) = tx.connect(addr).await { return 139; }
+    let addr = match tx.local_addr() { Ok(v) => v, _ => return 140 };
+    if let Err(_) = rx.connect(addr).await { return 141; }
+    yield_now().await;
+    let start = turns();
+    let task = rokio::spawn(tracker());
+    let mut i = 0usize;
+    while i < 1024 {
+        match tx.send(b"Hello, world", 12).await { Ok(12) => {}, _ => return 142 }
+        let mut packet = [0u8; 12];
+        match rx.recv(&mut packet).await { Ok(12) => {}, _ => return 143 }
+        let mut j = 0usize;
+        while j < 12 {
+            if packet[j] != b"Hello, world"[j] { return 144; }
+            j += 1;
+        }
+        i += 1;
+    }
+    let ticks = turns() - start;
+    task.abort();
+    task.await;
+    if ticks < 15 { return 145; }
+    0
+}
+
+async fn exercise() -> u8 {
+    let n = budget().await; if n != 0 { return n; }
+    match rokio::spawn(budget()).await { Ok(0) => {}, _ => return 146 }
+    let set = match LocalSet::new() { Ok(s) => s, _ => return 147 };
+    match set.run_until(set.spawn_local(budget())).await { Ok(0) => {}, _ => return 148 }
+    let n = drain().await; if n != 0 { return n; }
+    let n = channels().await; if n != 0 { return n; }
+    udp().await
+}
+
+pub fn run() -> u8 {
+    match rokio::block_on(rokio::time::timeout(5000, exercise())) {
+        Ok(Ok(n)) => n, _ => 149,
+    }
+}
+
+// A complete batch is one operation, even when larger than the allowance.
+async fn channels() -> u8 {
+    use rokio::sync::{mpsc, oneshot, Semaphore};
+    let (sender, receiver) = match oneshot::owned_channel::<u32>() { Ok(v) => v, _ => return 161 };
+    if let Err(_) = sender.send(42) { return 162; }
+    yield_now().await;
+    if !spend(127).await { return 163; }
+    match receiver.await { Ok(42) => {}, _ => return 164 }
+    if has_budget_remaining() { return 165; }
+    let (mut sender, mut receiver) = match oneshot::owned_channel::<u32>() { Ok(v) => v, _ => return 166 };
+    receiver.close();
+    sender.closed().await;
+    if spend(127).await { return 167; }
+    let (tx, mut rx) = match mpsc::unbounded_channel::<u32>() { Ok(v) => v, _ => return 151 };
+    let mut i = 0u32;
+    while i < 260 {
+        if let Err(_) = tx.send(i) { return 152; }
+        i += 1;
+    }
+    let mut out = [0u32; 260];
+    let mut used = 0usize;
+    yield_now().await;
+    if !spend(127).await { return 153; }
+    match rx.recv_many(&mut out, &mut used, 259).await { Ok(259) => {}, _ => return 154 }
+    if used != 259 || out[258] != 258 || has_budget_remaining() { return 155; }
+    match rx.recv().await { Ok(259) => {}, _ => return 156 }
+    if spend(127).await { return 157; }
+    let sem = match Semaphore::new(1) { Ok(v) => v, _ => return 158 };
+    let permit = match sem.acquire().await { Ok(v) => v, _ => return 159 };
+    if spend(127).await { return 160; }
+    0
+}

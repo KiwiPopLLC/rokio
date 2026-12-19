@@ -1,0 +1,79 @@
+//! Minimal type identity for this standalone test core. Match the
+//! compiler witness layout in Rattle library/core/src/any/spelling.rt.
+//! Only the compiler's table comparison decides identity. The fingerprint
+//! alone cannot distinguish arguments or named impls.
+use crate::NonNull;
+
+#[lang = "letters"]
+pub struct Letters<const A: usize, const B: usize, const C: usize, const D: usize, Rest>(Rest);
+
+#[lang = "spelled"]
+pub trait Spelled: 'static { fn spelled_fingerprint() -> usize; }
+
+pub trait Template {}
+impl Template for () {}
+impl<const A: usize, const B: usize, const C: usize, const D: usize, R: Template>
+    Template for Letters<A, B, C, D, R> {}
+
+pub trait Arguments {}
+impl Arguments for () {}
+impl<T: Spelled, R: Arguments> Arguments for (T, R) {}
+impl<const N: usize, R: Arguments> Arguments for ([(); N], (), R) {}
+
+impl<T: 'static, const HASH: usize, A: Arguments, N: Template> Spelled for T {
+    fn spelled_fingerprint() -> usize { HASH }
+}
+
+pub trait Any: Spelled {}
+impl<T: Spelled> Any for T {}
+
+trait Identity {}
+impl<T: Spelled> Identity for T {}
+
+#[intrinsic = "table_of"]
+fn table_of<T: Identity>() -> NonNull<()>;
+#[intrinsic = "is_same"]
+unsafe fn is_same(left: NonNull<()>, right: NonNull<()>) -> bool;
+#[intrinsic = "retype"]
+unsafe fn retype<A, B>(value: A) -> B;
+
+pub fn same<A: Any, B: Any>() -> bool {
+    // Both arguments are tables from the same compiler identity trait.
+    unsafe { is_same(table_of::<A>(), table_of::<B>()) }
+}
+
+pub fn cast_ref<A: Any, B: Any>(value: &A) -> Result<&B, ()> {
+    // Identity includes the full static type. Keep the input borrow.
+    if same::<A, B>() { Ok(unsafe { retype(value) }) } else { Err(()) }
+}
+
+pub fn cast_mut<A: Any, B: Any>(value: &mut A) -> Result<&mut B, ()> {
+    // The original exclusive borrow is moved, never duplicated.
+    if same::<A, B>() { Ok(unsafe { retype(value) }) } else { Err(()) }
+}
+
+pub fn cast<A: Any, B: Any>(value: A) -> Result<B, A> {
+    // When the types agree, ownership transfers without a second drop.
+    if same::<A, B>() { Ok(unsafe { retype(value) }) } else { Err(value) }
+}
+
+/// Check the requested output before consuming a wrapper. The callback
+/// returns the original wrapper if its active variant does not match.
+pub fn project<E, A: Any, B: Any>(owner: E, take: fn(E) -> Result<A, E>) -> Result<B, E> {
+    if !same::<A, B>() { return Err(owner); }
+    match take(owner) {
+        // The table comparison above establishes A and B are identical.
+        Ok(value) => Ok(unsafe { retype(value) }),
+        Err(original) => Err(original),
+    }
+}
+
+#[derive(Copy)]
+pub struct TypeId(NonNull<()>);
+impl TypeId {
+    pub fn of<T: Any>() -> Self { TypeId(table_of::<T>()) }
+    pub fn is<T: Any>(&self) -> bool {
+        // Private field and constructor guarantee matching witness kinds.
+        unsafe { is_same(self.0, table_of::<T>()) }
+    }
+}

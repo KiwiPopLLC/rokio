@@ -6,8 +6,10 @@ const NO_TIMEOUT: u32 = 4294967295;
 // Linux x86-64 epoll_event is packed. Three u32 words have exactly its
 // 12-byte layout, including the low and high halves of the data field.
 #[repr(C)]
+#[derive(Drop)]
 struct Event { flags: u32, fd: u32, high: u32 }
 
+#[derive(Drop)]
 pub struct Turn {
     ep: u32,
     event: isize,
@@ -134,6 +136,13 @@ impl Turn {
             self.error = -35;
             return;
         }
+        // Probe epoll before skipping idle virtual time. While workers run,
+        // recheck periodically since detached jobs have no registered fd.
+        let mut jump = false;
+        if delay != 0 && self.deadline != NO_DEADLINE && crate::time::paused() {
+            if crate::task::blocking::outstanding() { delay = 1; }
+            else { jump = true; delay = 0; }
+        }
         let mut event = Event { flags: 0, fd: 0, high: 0 };
         // Ask for exactly one event. Consume its registration before polling
         // the owner so a reused descriptor cannot inherit this readiness.
@@ -143,6 +152,8 @@ impl Turn {
             self.event = event.fd as isize;
             let ret = unsafe { os::epoll_ctl_del(self.ep, 2, event.fd) };
             if ret < 0 { self.error = ret; }
+        } else if n == 0 && jump {
+            crate::time::jump(self.deadline);
         } else if n < 0 && n != -4 {
             self.error = n;
         }

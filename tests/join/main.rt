@@ -27,6 +27,8 @@ async fn owned(dropped: &mut u8) -> Result<Mark<'_>, u8> {
 }
 
 async fn exercise() -> u8 {
+    let rc = patterns().await; if rc != 0 { return rc; }
+    let rc = many().await; if rc != 0 { return rc; }
     let (a, b) = rokio::join!(later(3), early(),);
     if a != 3 || b != 234 { return 1; }
     let choice = rokio::select! { v = later(1) => v, _ = sleep(1000) => 9u8 };
@@ -68,9 +70,148 @@ impl Future for Invalid {
 }
 
 fn main() -> u8 {
+    let rc = combined_wait(); if rc != 0 { return rc; }
+    match rokio::block_on(disabled()) { Err(-22) => {}, _ => return 96 }
     match rokio::block_on(Invalid {}) { Err(-22) => {}, _ => return 97 }
     match rokio::block_on(rokio::future::join(Invalid {}, later(5))) {
         Err(-28) => {}, _ => return 98,
     }
     match rokio::block_on(timeout(2000, exercise())) { Ok(Ok(v)) => v, _ => 99 }
+}
+
+// Compare the four rounds in Tokio's macros_join and macros_try_join.
+#[derive(Drop)]
+struct Probe { log: *mut u64, id: u64, polls: u8, fail: bool }
+impl Future for Probe {
+    type Output = Result<u64, u8>;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // The caller owns the log until the inline join completes. These
+        // probes run one at a time and never leave this driver.
+        unsafe { *self.log = *self.log * 10 + self.id; }
+        self.polls += 1;
+        if self.polls < 4 { cx.wake_by_ref(); return Poll::Pending; }
+        if self.fail { return Poll::Ready(Err(self.id as u8)); }
+        Poll::Ready(Ok(self.id))
+    }
+    fn finish(pin self) {}
+}
+
+async fn many() -> u8 {
+    let mut log = 0u64;
+    let a = Probe { log: &raw mut log, id: 1, polls: 0, fail: false };
+    let b = Probe { log: &raw mut log, id: 2, polls: 0, fail: false };
+    let c = Probe { log: &raw mut log, id: 3, polls: 0, fail: false };
+    match rokio::join!(a, b, c) { (Ok(1), Ok(2), Ok(3)) => {}, _ => return 20 }
+    if log != 123231312123 { return 21; }
+    log = 0;
+    let a = Probe { log: &raw mut log, id: 1, polls: 0, fail: false };
+    let b = Probe { log: &raw mut log, id: 2, polls: 0, fail: false };
+    let c = Probe { log: &raw mut log, id: 3, polls: 0, fail: false };
+    match rokio::try_join!(biased; a, b, c,) { Ok((1, 2, 3)) => {}, _ => return 22 }
+    if log != 123123123123 { return 23; }
+    log = 0;
+    let a = Probe { log: &raw mut log, id: 1, polls: 2, fail: true };
+    let b = Probe { log: &raw mut log, id: 2, polls: 2, fail: true };
+    let c = Probe { log: &raw mut log, id: 3, polls: 2, fail: true };
+    match rokio::try_join!(a, b, c) { Err(2) => {}, _ => return 24 }
+    if log != 1232 { return 25; }
+    let () = rokio::join!();
+    let empty: Result<(), u8> = rokio::try_join!(biased;);
+    if let Err(_) = empty { return 26; }
+    let (n,) = rokio::join!(biased; early(),);
+    if n != 234 { return 27; }
+    match rokio::try_join!(fallible(3)) { Ok((3,)) => {}, _ => return 28 }
+    let mut polls = 0u8;
+    let mut cached = 0u8;
+    let mut drops = 0u8;
+    let stalled = Pending { drops: &mut drops, polls: &mut polls };
+    match rokio::try_join!(biased; owned(&mut cached), stalled, fallible(0)) {
+        Err(7) => {}, _ => return 29,
+    }
+    if drops != 1 || polls != 2 || cached != 1 { return 30; }
+    let stalled = Pending { drops: &mut drops, polls: &mut polls };
+    let value = rokio::select! {
+        biased;
+        _ = stalled, if false => 1u8,
+        _ = sleep(1000) => 2u8,
+        v = early() => v as u8,
+        else => 3u8,
+    };
+    if value != 234 || drops != 2 || polls != 2 { return 31; }
+    let stalled = Pending { drops: &mut drops, polls: &mut polls };
+    let other = rokio::select! { _ = stalled, if false => 0u8, else => 6u8 };
+    if other != 6 || drops != 3 || polls != 2 { return 32; }
+    let only = rokio::select! { biased; else => 7u8 };
+    if only != 7 { return 33; }
+    let all = rokio::join!(early(), early(), early(), early(), early(), early(), early(), early(),
+        early(), early(), early(), early(), early(), early(), early(), later(1));
+    if all.0 != 234 || all.15 != 1 { return 34; }
+    0
+}
+
+async fn optional(yes: bool) -> core::Option<u8> {
+    if yes { core::Option::Some(11) } else { core::Option::None }
+}
+
+async fn disabled() -> u8 {
+    rokio::select! { Some(v) = optional(false) => v, _ = later(1), if false => 1 }
+}
+
+async fn patterns() -> u8 {
+    // Conditions precede construction, including for a disabled arm.
+    let mut stage = 0u8;
+    let which = rokio::select! {
+        biased;
+        _ = { stage = stage * 2 + 1; early() }, if { stage = 1; false } => 0u8,
+        _ = { stage = stage * 2; early() }, if { stage += 1; true } => stage,
+    };
+    if which != 10 { return 39; }
+    let miss = rokio::select! {
+        biased;
+        Some(v) = optional(false) => v,
+        None = optional(true) => 2u8,
+        Ok(v) = fallible(0) => v,
+        Err(v) = fallible(3) => v,
+        else => 99u8,
+    };
+    if miss != 99 { return 35; }
+    let hit = rokio::select! {
+        biased;
+        Ok(v) = fallible(0) => v,
+        Some(v) = optional(true), if false => v,
+        Err(v) = fallible(0) => v,
+        else => 0u8,
+    };
+    if hit != 7 { return 36; }
+    let hit = rokio::select! { None = optional(false) => true, else => false };
+    if !hit { return 37; }
+    let mut drops = 0u8;
+    let mut polls = 0u8;
+    let value = rokio::select! {
+        biased;
+        _ = Pending { drops: &mut drops, polls: &mut polls } => 0u8,
+        Some(v) = optional(true) => v + drops,
+        _ = early() => 1u8,
+    };
+    if value != 12 || polls != 1 { return 38; }
+    0
+}
+
+// A protocol driver may need reads and writes on the same socket
+// alongside an independent request queue and timeout.
+fn combined_wait() -> u8 {
+    use core::Wait;
+    use rokio::future::merge;
+    let socket = merge(&Wait::IoUntil(7, 1, 50), &Wait::IoUntil(7, 4, 80));
+    match &socket {
+        Wait::IoUntil(fd, flags, end) => if *fd != 7 || *flags != 5 || *end != 50 { return 101; },
+        _ => return 102,
+    }
+    let queue = merge(&Wait::Io(8, 1), &socket);
+    match merge(&queue, &Wait::Until(40)) {
+        Wait::Many(v) => if v.len != 2 || v.deadline != 40 { return 103; },
+        _ => return 104,
+    }
+    match merge(&queue, &Wait::Runnable) { Wait::Runnable => {}, _ => return 105 }
+    match merge(&Wait::Runnable, &Wait::Failed(-9)) { Wait::Failed(-9) => 0, _ => 106 }
 }

@@ -1,0 +1,149 @@
+//! Unix pipe tests patterned after Tokio's tests/net_unix_pipe.rs.
+use rokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
+use rokio::net::unix::pipe::{pipe, OpenOptions, Receiver, Sender};
+use rokio::time::timeout;
+
+fn check(fd: u32) -> Result<u32, isize> { Ok(fd) }
+
+async fn basic() -> u8 {
+    let (mut tx, mut rx) = match pipe() { Ok(v) => v, _ => return 1 };
+    let mut data = [0u8; 3];
+    match rx.try_read(&mut data) { Err(-11) => {}, _ => return 2 }
+    match rx.try_io(check) { Err(-11) => {}, _ => return 3 }
+    match tx.try_io(check) { Ok(n) => if n != tx.as_raw_fd() { return 4; }, _ => return 5 }
+    if let Ok(_) = timeout(2, rx.readable()).await { return 6; }
+    if let Ok(_) = timeout(2, rx.read(&mut data)).await { return 7; }
+    match tx.ready(Interest::WRITABLE).await {
+        Ok(ev) => if !ev.is_writable() || ev.is_write_closed() { return 8; }, _ => return 9,
+    }
+    match tx.try_write(b"hi", 3) { Err(-22) => {}, _ => return 10 }
+    if let Err(_) = tx.write_all(b"hi", 2).await { return 11; }
+    // Like Tokio, shutdown on the pipe sender is a flush, dropping it closes.
+    if let Err(_) = tx.shutdown().await { return 12; }
+    if let Err(_) = tx.write_u8(33).await { return 13; }
+    match rx.ready(Interest::READABLE).await {
+        Ok(ev) => if !ev.is_readable() || ev.is_read_closed() { return 14; }, _ => return 15,
+    }
+    if let Err(_) = rx.read_exact(&mut data).await { return 16; }
+    if data[0] != 104 || data[1] != 105 || data[2] != 33 { return 17; }
+    match rx.ready(Interest::WRITABLE).await { Err(-22) => {}, _ => return 18 }
+    0
+}
+
+async fn broken() -> u8 {
+    let tx = match pipe() { Ok((tx, _)) => tx, _ => return 19 };
+    match tx.ready(Interest::WRITABLE).await {
+        Ok(ev) => if !ev.is_write_closed() || !ev.is_writable() || ev.is_error() || ev.is_readable() { return 20; }, _ => return 21,
+    }
+    match tx.try_write(b"x", 1) { Err(-32) => {}, _ => return 22 }
+    let mut rx = match pipe() { Ok((_, rx)) => rx, _ => return 23 };
+    match rx.ready(Interest::READABLE).await {
+        Ok(ev) => if !ev.is_read_closed() || ev.is_writable() || ev.is_error() { return 24; }, _ => return 25,
+    }
+    match rx.read(&mut [0u8; 1]).await { Ok(0) => 0, _ => 26 }
+}
+
+async fn modes() -> u8 {
+    let (tx, rx) = match pipe() { Ok(v) => v, _ => return 27 };
+    let write = match tx.into_blocking_fd() { Ok(fd) => fd, _ => return 28 };
+    let read = match rx.into_blocking_fd() { Ok(fd) => fd, _ => return 29 };
+    match write.is_nonblocking() { Ok(false) => {}, _ => return 30 }
+    match read.is_nonblocking() { Ok(false) => {}, _ => return 31 }
+    let mut tx = match Sender::from_owned_fd(write) { Ok(v) => v, _ => return 32 };
+    let mut rx = match Receiver::from_owned_fd(read) { Ok(v) => v, _ => return 33 };
+    if let Err(_) = tx.write_u32(12345).await { return 34; }
+    match rx.read_u32().await { Ok(12345) => {}, _ => return 35 }
+    let write = match tx.into_nonblocking_fd() { Ok(fd) => fd, _ => return 36 };
+    let read = match rx.into_nonblocking_fd() { Ok(fd) => fd, _ => return 37 };
+    match write.is_nonblocking() { Ok(true) => {}, _ => return 38 }
+    match read.is_nonblocking() { Ok(true) => {}, _ => return 39 }
+    match Receiver::from_owned_fd(write) { Err(-22) => {}, _ => return 40 }
+    match Sender::from_owned_fd(read) { Err(-22) => {}, _ => return 41 }
+    0
+}
+
+async fn pressure() -> u8 {
+    let (mut tx, mut rx) = match pipe() { Ok(v) => v, _ => return 42 };
+    let mut pages = 0usize;
+    let block = [13u8; 4096];
+    loop {
+        match tx.try_write(&block, 4096) {
+            Ok(4096) => pages += 1, Err(-11) => break, _ => return 43,
+        }
+    }
+    if pages == 0 { return 44; }
+    if let Ok(_) = timeout(2, tx.writable()).await { return 45; }
+    if let Ok(_) = timeout(2, tx.write_u8(44)).await { return 46; }
+    let mut data = [0u8; 4096];
+    match rokio::join!(tx.write_u8(47), rx.read_exact(&mut data)) {
+        (Ok(()), Ok(_)) => {}, _ => return 47,
+    }
+    while pages > 1 {
+        if let Err(_) = rx.read_exact(&mut data).await { return 48; }
+        pages -= 1;
+    }
+    match rx.read_u8().await { Ok(47) => 0, _ => 49 }
+}
+
+async fn fifo() -> u8 {
+    let path = b"test.fifo";
+    let mut opt = OpenOptions::new();
+    match opt.open_sender(path) { Err(-6) => {}, _ => return 50 }
+    {
+        let mut rx = match opt.open_receiver(path) { Ok(v) => v, _ => return 51 };
+        if let Ok(_) = timeout(2, rx.read_u8()).await { return 52; }
+        let mut i = 0u8;
+        while i < 4 {
+            {
+                let mut tx = match opt.open_sender(path) { Ok(v) => v, _ => return 53 };
+                if let Err(_) = tx.write_u8(i).await { return 54; }
+            }
+            match rx.read_u8().await { Ok(v) => if v != i { return 55; }, _ => return 56 }
+            match rx.try_read(&mut [0u8; 1]) { Ok(0) => {}, _ => return 57 }
+            i += 1;
+        }
+    }
+    let mut rx = match opt.read_write(true).open_receiver(path) { Ok(v) => v, _ => return 58 };
+    {
+        let mut tx = match opt.open_sender(path) { Ok(v) => v, _ => return 59 };
+        if let Err(_) = tx.write_u8(9).await { return 60; }
+    }
+    match rx.read_u8().await { Ok(9) => {}, _ => return 61 }
+    if let Ok(_) = timeout(2, rx.readable()).await { return 62; }
+    0
+}
+
+async fn run() -> u8 {
+    let n = vectors(); if n != 0 { return n; }
+    match OpenOptions::new().open_receiver(b"/dev/null") { Err(-22) => {}, _ => return 63 }
+    match OpenOptions::new().open_sender(b"a\0b") { Err(-22) => {}, _ => return 64 }
+    let n = basic().await; if n != 0 { return n; }
+    let n = broken().await; if n != 0 { return n; }
+    let n = modes().await; if n != 0 { return n; }
+    let n = pressure().await; if n != 0 { return n; }
+    let args = core::process::arguments();
+    let mut i = 0usize;
+    while i < args.len() && args.byte(i) != 0 { i += 1; }
+    if i + 1 < args.len() { return fifo().await; }
+    0
+}
+
+fn main() -> u8 {
+    match rokio::block_on(timeout(2000, run())) { Ok(Ok(n)) => n, _ => 100 }
+}
+
+fn vectors() -> u8 {
+    use rokio::io::{IoSlice, IoSliceMut};
+    let (tx, rx) = match pipe() { Ok(v) => v, _ => return 65 };
+    let slices = [IoSlice::new(b"ab"), IoSlice::new(b""), IoSlice::new(b"cdef")];
+    let mut a = [0u8; 1];
+    let mut b = [0u8; 6];
+    {
+        let mut bufs = [IoSliceMut::new(&mut a), IoSliceMut::new(&mut b)];
+        match rx.try_read_vectored(&mut bufs) { Err(-11) => {}, _ => return 66 }
+        match tx.try_write_vectored(&slices) { Ok(6) => {}, _ => return 67 }
+        match rx.try_read_vectored(&mut bufs) { Ok(6) => {}, _ => return 68 }
+    }
+    if a[0] != 97 || b[0] != 98 || b[4] != 102 || b[5] != 0 { return 69; }
+    0
+}

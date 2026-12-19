@@ -1,0 +1,347 @@
+//! Numeric addresses and deferred host lookup for async socket operations.
+use super::{SocketAddr, ToSocketAddrs};
+
+impl ToSocketAddrs for ([u8; 4], u16) {
+    fn to_socket_addrs(self) -> SocketAddr { SocketAddr::new(self.0, self.1) }
+}
+
+impl ToSocketAddrs for ([u8; 16], u16) {
+    fn to_socket_addrs(self) -> SocketAddr { SocketAddr::new_v6(self.0, self.1, 0) }
+}
+
+impl<'a> ToSocketAddrs for &'a SocketAddr {
+    fn to_socket_addrs(self) -> SocketAddr { *self }
+}
+
+pub trait Resolve {
+    fn resolve(self) -> Result<SocketAddr, isize>;
+    fn addresses(self) -> Result<SocketAddrs, isize> {
+        match self.resolve() { Ok(a) => Ok(SocketAddrs::one(a)), Err(e) => Err(e) }
+    }
+}
+
+impl<T: ToSocketAddrs> Resolve for T {
+    fn resolve(self) -> Result<SocketAddr, isize> { Ok(self.to_socket_addrs()) }
+}
+
+pub(super) fn host<const N: usize>(bytes: &[u8; N], end: usize, local: bool) -> Result<[u8; 4], isize> {
+    if local && end == 9 {
+        let mut i = 0usize;
+        while i < 9 {
+            let mut b = bytes[i];
+            if b >= 65 && b <= 90 { b += 32; }
+            if b != b"localhost"[i] { break; }
+            i += 1;
+        }
+        if i == 9 { return Ok([127u8, 0, 0, 1]); }
+    }
+    let mut ip = [0u8; 4];
+    let mut i = 0usize;
+    let mut part = 0usize;
+    while part < 4 {
+        let start = i;
+        let mut n = 0usize;
+        while i < end && bytes[i] != 46 {
+            if bytes[i] < 48 || bytes[i] > 57 || (i > start && bytes[start] == 48) { return Err(-22); }
+            n = n * 10 + (bytes[i] - 48) as usize;
+            if n > 255 { return Err(-22); }
+            i += 1;
+        }
+        if i == start || (part < 3 && i == end) || (part == 3 && i != end) { return Err(-22); }
+        ip[part] = n as u8;
+        part += 1;
+        if i < end { i += 1; }
+    }
+    Ok(ip)
+}
+
+pub(super) fn ipv6<const N: usize>(bytes: &[u8; N], start: usize, end: usize, port: u16) -> Result<SocketAddr, isize> {
+    let mut limit = start;
+    while limit < end && bytes[limit] != 37 { limit += 1; }
+    let mut scope = 0usize;
+    if limit < end {
+        let mut pos = limit + 1;
+        if pos == end { return Err(-22); }
+        while pos < end {
+            if bytes[pos] < 48 || bytes[pos] > 57 { return Err(-22); }
+            scope = scope * 10 + (bytes[pos] - 48) as usize;
+            if scope > 4294967295 { return Err(-22); }
+            pos += 1;
+        }
+    }
+    let mut ip = [0u8; 16];
+    let mut i = start;
+    let mut used = 0usize;
+    // Remember the one gap, then move the suffix after its length is known.
+    let mut gap = 17usize;
+    if i < limit && bytes[i] == 58 {
+        if i + 1 >= limit || bytes[i + 1] != 58 { return Err(-22); }
+        gap = 0;
+        i += 2;
+    }
+    while i < limit {
+        if used >= 16 { return Err(-22); }
+        let first = i;
+        let mut value = 0usize;
+        while i < limit && bytes[i] != 58 && bytes[i] != 46 {
+            if i - first >= 4 { return Err(-22); }
+            let b = bytes[i];
+            let digit = if b >= 48 && b <= 57 { b - 48 }
+                else if b >= 65 && b <= 70 { b - 55 }
+                else if b >= 97 && b <= 102 { b - 87 }
+                else { return Err(-22); };
+            value = value * 16 + digit as usize;
+            i += 1;
+        }
+        if i == first { return Err(-22); }
+        if i < limit && bytes[i] == 46 {
+            if used > 12 || limit - first > 15 { return Err(-22); }
+            let mut tail = [0u8; 15];
+            let mut j = 0usize;
+            while first + j < limit { tail[j] = bytes[first + j]; j += 1; }
+            let v4 = match host(&tail, j, false) { Ok(v) => v, Err(e) => return Err(e) };
+            j = 0;
+            while j < 4 { ip[used + j] = v4[j]; j += 1; }
+            used += 4;
+            break;
+        }
+        ip[used] = (value / 256) as u8;
+        ip[used + 1] = (value % 256) as u8;
+        used += 2;
+        if i < limit {
+            i += 1;
+            if i == limit { return Err(-22); }
+            if bytes[i] == 58 {
+                if gap != 17 { return Err(-22); }
+                gap = used;
+                i += 1;
+            }
+        }
+    }
+    if gap == 17 {
+        if used != 16 { return Err(-22); }
+    } else {
+        if used >= 16 { return Err(-22); }
+        let shift = 16 - used;
+        while used > gap {
+            used -= 1;
+            ip[used + shift] = ip[used];
+            ip[used] = 0;
+        }
+    }
+    Ok(SocketAddr::new_v6(ip, port, scope as u32))
+}
+
+fn split<const N: usize>(bytes: &[u8; N]) -> Result<(usize, u16), isize> {
+    let mut i = 0usize;
+    let bracket = N > 0 && bytes[0] == 91;
+    if bracket {
+        while i < N && bytes[i] != 93 { i += 1; }
+        if i + 1 >= N || bytes[i + 1] != 58 { return Err(-22); }
+        i += 1;
+    } else {
+        while i < N && bytes[i] != 58 { i += 1; }
+    }
+    if i == N || i + 1 == N { return Err(-22); }
+    let end = i;
+    i += 1;
+    let mut port = 0usize;
+    while i < N {
+        if bytes[i] < 48 || bytes[i] > 57 { return Err(-22); }
+        port = port * 10 + (bytes[i] - 48) as usize;
+        if port > 65535 { return Err(-22); }
+        i += 1;
+    }
+    Ok((end, port as u16))
+}
+
+fn parse<const N: usize>(bytes: &[u8; N], local: bool) -> Result<SocketAddr, isize> {
+    let (end, port) = match split(bytes) { Ok(v) => v, Err(e) => return Err(e) };
+    if bytes[0] == 91 { return ipv6(bytes, 1, end - 1, port); }
+    match host(bytes, end, local) { Ok(ip) => Ok(SocketAddr::new(ip, port)), Err(e) => Err(e) }
+}
+
+impl SocketAddr {
+    pub fn from_str<const N: usize>(input: &[u8; N]) -> Result<Self, isize> { parse(input, false) }
+    pub fn set_ip(&mut self, ip: [u8; 4]) { *self = SocketAddr::new(ip, self.port); }
+    pub fn set_port(&mut self, port: u16) { self.port = port; }
+    pub fn is_ipv4(&self) -> bool { !self.v6 }
+    pub fn is_ipv6(&self) -> bool { self.v6 }
+}
+
+impl<'a, const N: usize> Resolve for &'a [u8; N] {
+    fn resolve(self) -> Result<SocketAddr, isize> { parse(self, true) }
+    fn addresses(self) -> Result<SocketAddrs, isize> {
+        if let Ok(a) = parse(self, true) { return Ok(SocketAddrs::one(a)); }
+        let (end, port) = match split(self) { Ok(v) => v, Err(e) => return Err(e) };
+        SocketAddrs::named(self, end, port)
+    }
+}
+
+// Prefix form for caller buffers whose allocation also contains padding.
+// Validate the length before either the numeric or deferred lookup path.
+impl<'a, const N: usize> Resolve for (&'a [u8; N], usize, u16) {
+    fn addresses(self) -> Result<SocketAddrs, isize> {
+        if let Ok(a) = self.resolve() { return Ok(SocketAddrs::one(a)); }
+        SocketAddrs::named(self.0, self.1, self.2)
+    }
+    fn resolve(self) -> Result<SocketAddr, isize> {
+        if self.1 > N { return Err(-22); }
+        let mut i = 0usize;
+        while i < self.1 {
+            if self.0[i] == 58 { return ipv6(self.0, 0, self.1, self.2); }
+            i += 1;
+        }
+        match host(self.0, self.1, true) { Ok(ip) => Ok(SocketAddr::new(ip, self.2)), Err(e) => Err(e) }
+    }
+}
+
+impl<'a, const N: usize> Resolve for (&'a [u8; N], u16) {
+    fn addresses(self) -> Result<SocketAddrs, isize> { (self.0, N, self.1).addresses() }
+    fn resolve(self) -> Result<SocketAddr, isize> { (self.0, N, self.1).resolve() }
+}
+
+#[derive(Drop)]
+pub struct SocketAddrs {
+    pub(super) items: [SocketAddr; 16],
+    pub(super) len: usize,
+    index: usize,
+    pub(super) name: [u8; 254],
+    pub(super) size: usize,
+    pub(super) port: u16,
+}
+
+impl SocketAddrs {
+    fn one(a: SocketAddr) -> Self {
+        SocketAddrs { items: [a; 16], len: 1, index: 0, name: [0u8; 254], size: 0, port: a.port() }
+    }
+
+    fn named<const N: usize>(src: &[u8; N], mut end: usize, port: u16) -> Result<Self, isize> {
+        if end > N || end == 0 { return Err(-22); }
+        if src[end - 1] == 46 { end -= 1; }
+        if end == 0 || end > 253 { return Err(-22); }
+        if let Ok(ip) = host(src, end, true) { return Ok(Self::one(SocketAddr::new(ip, port))); }
+        let mut out = Self::one(SocketAddr::new([0u8; 4], port));
+        out.len = 0;
+        let mut i = 0usize;
+        let mut label = 0usize;
+        let mut numeric = true;
+        while i < end {
+            let mut c = src[i];
+            if c >= 65 && c <= 90 { c += 32; }
+            if c == 46 {
+                if label == 0 || src[i - 1] == 45 { return Err(-22); }
+                label = 0;
+            } else {
+                if c < 48 || c > 57 {
+                    if (c < 97 || c > 122) && c != 45 && c != 95 { return Err(-22); }
+                    numeric = false;
+                }
+                if (label == 0 && c == 45) || label == 63 { return Err(-22); }
+                label += 1;
+            }
+            out.name[i] = c;
+            i += 1;
+        }
+        if numeric || label == 0 || src[end - 1] == 45 { return Err(-22); }
+        out.size = end;
+        Ok(out)
+    }
+
+    pub fn next(&mut self) -> core::Option<SocketAddr> {
+        if self.index == self.len { return core::Option::None; }
+        let a = self.items[self.index];
+        self.index += 1;
+        core::Option::Some(a)
+    }
+}
+
+impl<'a, const N: usize> Resolve for &'a [SocketAddr; N] {
+    fn resolve(self) -> Result<SocketAddr, isize> {
+        if N == 0 { Err(-22) } else { Ok(self[0]) }
+    }
+    fn addresses(self) -> Result<SocketAddrs, isize> {
+        if N > 16 { return Err(-105); }
+        let mut out = SocketAddrs::one(SocketAddr::new([0u8; 4], 0));
+        out.len = N;
+        let mut i = 0usize;
+        while i < N { out.items[i] = self[i]; i += 1; }
+        Ok(out)
+    }
+}
+
+impl Resolve for SocketAddrs {
+    fn resolve(mut self) -> Result<SocketAddr, isize> {
+        match self.next() { core::Option::Some(a) => Ok(a), _ => Err(-22) }
+    }
+    fn addresses(self) -> Result<SocketAddrs, isize> { Ok(self) }
+}
+
+pub async fn lookup_host<A: Resolve + Drop>(address: A) -> Result<SocketAddrs, isize> {
+    let mut out = match address.addresses() { Ok(v) => v, Err(e) => return Err(e) };
+    if out.size != 0 && out.len == 0 {
+        if let Err(e) = super::dns::system(&mut out).await { return Err(e); }
+    }
+    Ok(out)
+}
+
+pub async fn lookup_host_with<A: Resolve + Drop>(address: A, server: SocketAddr) -> Result<SocketAddrs, isize> {
+    let mut out = match address.addresses() { Ok(v) => v, Err(e) => return Err(e) };
+    if out.size != 0 && out.len == 0 {
+        if let Err(e) = super::dns::resolve(&mut out, server).await { return Err(e); }
+    }
+    Ok(out)
+}
+
+/// Numeric network-order octets, without a socket port or interface ID.
+#[derive(Copy, Drop)]
+pub enum IpAddr { V4([u8; 4]), V6([u8; 16]) }
+
+impl IpAddr {
+    pub fn from_str<const N: usize>(bytes: &[u8; N]) -> Result<Self, isize> {
+        Self::from_slice(bytes, N)
+    }
+
+    pub fn from_slice<const N: usize>(bytes: &[u8; N], len: usize) -> Result<Self, isize> {
+        if len == 0 || len > N { return Err(-22); }
+        let mut v6 = false;
+        let mut i = 0usize;
+        while i < len {
+            if bytes[i] == 37 { return Err(-22); }
+            if bytes[i] == 58 { v6 = true; }
+            i += 1;
+        }
+        if v6 {
+            match ipv6(bytes, 0, len, 0) {
+                Ok(addr) => Ok(IpAddr::V6(addr.octets)), Err(e) => Err(e),
+            }
+        } else {
+            match host(bytes, len, false) {
+                Ok(addr) => Ok(IpAddr::V4(addr)), Err(e) => Err(e),
+            }
+        }
+    }
+
+    pub fn is_loopback(&self) -> bool {
+        match self {
+            IpAddr::V4(ip) => ip[0] == 127,
+            IpAddr::V6(ip) => {
+                let mut i = 0usize;
+                while i < 15 {
+                    if ip[i] != 0 { return false; }
+                    i += 1;
+                }
+                ip[15] == 1
+            }
+        }
+    }
+}
+
+impl ToSocketAddrs for (IpAddr, u16) {
+    fn to_socket_addrs(self) -> SocketAddr {
+        match self.0 {
+            IpAddr::V4(ip) => SocketAddr::new(ip, self.1),
+            IpAddr::V6(ip) => SocketAddr::new_v6(ip, self.1, 0),
+        }
+    }
+}

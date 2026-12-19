@@ -1,4 +1,4 @@
-use super::{AsyncRead, AsyncWrite};
+use super::{AsyncRead, AsyncBufRead, AsyncSeek, SeekFrom, AsyncWrite};
 
 #[derive(Drop)]
 pub struct Empty {}
@@ -70,6 +70,7 @@ impl<R: AsyncRead> AsyncRead for Take<R> {
 pub struct Chain<A, B> { pub(crate) first: A, pub(crate) second: B, pub(crate) done: bool }
 impl<A, B> Chain<A, B> {
     pub fn get_ref(&self) -> (&A, &B) { (&self.first, &self.second) }
+    pub fn get_mut(&mut self) -> (&mut A, &mut B) { (&mut self.first, &mut self.second) }
     pub fn into_inner(self) -> (A, B) { (self.first, self.second) }
 }
 impl<A: AsyncRead, B: AsyncRead> AsyncRead for Chain<A, B> {
@@ -88,5 +89,66 @@ impl<A: AsyncRead, B: AsyncRead> AsyncRead for Chain<A, B> {
             }
         }
         self.second.poll_read_range(cx, buf, offset, len)
+    }
+}
+
+impl AsyncBufRead for Empty {
+    fn poll_fill_buf(&mut self, _cx: &mut Context<'_>) -> Poll<Result<usize, isize>> { Poll::Ready(Ok(0)) }
+    fn buffered_byte(&self, _index: usize) -> Result<u8, isize> { Err(-22) }
+    fn consume(&mut self, _n: usize) {}
+}
+
+impl AsyncSeek for Empty {
+    fn poll_seek(&mut self, _cx: &mut Context<'_>, _pos: SeekFrom) -> Poll<Result<u64, isize>> {
+        Poll::Ready(Ok(0))
+    }
+}
+
+impl AsyncWrite for Empty {
+    fn poll_write<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &[u8; N],
+        offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+        let mut discard = sink();
+        discard.poll_write(cx, buf, offset, len)
+    }
+}
+
+impl<R: AsyncBufRead> AsyncBufRead for Take<R> {
+    fn poll_fill_buf(&mut self, cx: &mut Context<'_>) -> Poll<Result<usize, isize>> {
+        if self.left == 0 { return Poll::Ready(Ok(0)); }
+        match self.inner.poll_fill_buf(cx) {
+            Poll::Ready(Ok(n)) => Poll::Ready(Ok(if self.left < n as u64 { self.left as usize } else { n })),
+            other => other,
+        }
+    }
+
+    fn buffered_byte(&self, index: usize) -> Result<u8, isize> {
+        if index as u64 >= self.left { return Err(-22); }
+        self.inner.buffered_byte(index)
+    }
+
+    fn consume(&mut self, n: usize) {
+        let count = if self.left < n as u64 { self.left as usize } else { n };
+        self.left -= count as u64;
+        self.inner.consume(count);
+    }
+}
+
+impl<A: AsyncBufRead, B: AsyncBufRead> AsyncBufRead for Chain<A, B> {
+    fn poll_fill_buf(&mut self, cx: &mut Context<'_>) -> Poll<Result<usize, isize>> {
+        if !self.done {
+            match self.first.poll_fill_buf(cx) {
+                Poll::Ready(Ok(0)) => self.done = true,
+                other => return other,
+            }
+        }
+        self.second.poll_fill_buf(cx)
+    }
+
+    fn buffered_byte(&self, index: usize) -> Result<u8, isize> {
+        if self.done { self.second.buffered_byte(index) } else { self.first.buffered_byte(index) }
+    }
+
+    fn consume(&mut self, n: usize) {
+        if self.done { self.second.consume(n); } else { self.first.consume(n); }
     }
 }

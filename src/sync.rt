@@ -12,14 +12,18 @@ impl Signal {
     }
 
     pub(crate) fn set(&self, ready: bool) -> Result<(), isize> {
+        Self::set_fd(self.fd, ready)
+    }
+
+    pub(crate) fn set_fd(fd: u32, ready: bool) -> Result<(), isize> {
         loop {
             let mut counter = 1u64;
             // eventfd transfers one native u64. The stack word stays live
             // for the synchronous syscall. The nonblocking read clears it.
             let result = if ready {
-                unsafe { os::write(self.fd, &raw const counter as *const u8, 8) }
+                unsafe { os::write(fd, &raw const counter as *const u8, 8) }
             } else {
-                unsafe { os::read(self.fd, &raw mut counter as *mut u8, 8) }
+                unsafe { os::read(fd, &raw mut counter as *mut u8, 8) }
             };
             if result == -4 { continue; }
             if result == 8 || result == -11 { return Ok(()); }
@@ -41,13 +45,44 @@ impl Drop for Signal {
 }
 
 mod semaphore;
-pub use semaphore::{Semaphore, SemaphorePermit, Acquire, AcquireError, TryAcquireError};
+pub use semaphore::{OwnedSemaphore, OwnedSemaphorePermit, Semaphore, SemaphorePermit, Acquire, AcquireError, TryAcquireError};
 
 mod lock;
+pub use lock::{MappedMutexGuard, RwLockMappedWriteGuard};
 pub use lock::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+pub use lock::{OwnedMappedMutexGuard, OwnedRwLockMappedWriteGuard};
+pub use lock::{OwnedMutex, OwnedMutexGuard, OwnedRwLock, OwnedRwLockReadGuard, OwnedRwLockWriteGuard};
 pub mod mpsc;
 pub mod oneshot;
-mod shared;
+pub(crate) mod shared;
 mod subscribers;
 pub mod watch;
 pub mod broadcast;
+
+pub mod notify;
+pub use notify::{Notify, OwnedNotify};
+pub mod futures { pub use super::notify::{Notified, OwnedNotified}; }
+mod barrier;
+pub use barrier::{Barrier, BarrierWaitResult};
+mod once_cell;
+pub use once_cell::{OnceCell, SetError, SetOnce, SetOnceError};
+pub(crate) mod memory;
+
+// The driver is the only possible producer. A pending operation cannot
+// advance while it is blocked. Poll once and cancel instead of parking.
+// Runtime entry also rejects a nested blocking call with EDEADLK.
+fn blocking<F: Future + Drop>(operation: F) -> Result<F::Output, isize> {
+    match crate::block_on(crate::time::timeout(0, operation)) {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(_)) => Err(-35),
+        Err(e) => Err(e),
+    }
+}
+
+fn blocking_guard<T, F: Future<Output = Result<T, AcquireError>> + Drop>(
+    operation: F,
+) -> Result<T, AcquireError> {
+    match blocking(operation) {
+        Ok(result) => result, Err(e) => Err(AcquireError::Io(e)),
+    }
+}

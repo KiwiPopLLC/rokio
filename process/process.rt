@@ -1,0 +1,174 @@
+//! Process spawning and child I/O on the Rokio driver thread.
+mod ffi;
+mod child;
+mod spawn;
+pub use child::{Child, ChildWait, ExitStatus, Output, Status, WaitWithOutput, ChildStdin, ChildStdout, ChildStderr};
+
+#[derive(Copy, Drop)]
+pub enum Stdio { Inherit, Null, Piped }
+
+impl Stdio {
+    pub fn inherit() -> Self { Stdio::Inherit }
+    pub fn null() -> Self { Stdio::Null }
+    pub fn piped() -> Self { Stdio::Piped }
+}
+
+#[derive(Copy, Drop)]
+struct Word { data: [u8; 1024], len: usize }
+
+impl Word {
+    fn empty() -> Self { Word { data: [0u8; 1024], len: 0 } }
+
+    fn append(&mut self, value: &str) -> isize {
+        if value.len() > 1023 - self.len { return -7; }
+        let mut i = 0usize;
+        while i < value.len() {
+            let b = value.as_bytes()[i];
+            if b == 0 { return -22; }
+            self.data[self.len] = b;
+            self.len += 1;
+            i += 1;
+        }
+        0
+    }
+
+    fn ptr(&self) -> *const u8 { &raw const self.data[0] }
+}
+
+#[derive(Copy, Drop)]
+struct Change { word: Word, key: usize, remove: bool }
+
+#[derive(Drop)]
+pub struct Command {
+    program: Word,
+    argv: [Word; 32],
+    argc: usize,
+    changes: [Change; 16],
+    count: usize,
+    clear: bool,
+    directory: Word,
+    chdir: bool,
+    streams: [Stdio; 3],
+    group: i32,
+    kill: bool,
+    error: isize,
+}
+
+impl Command {
+    pub fn new(program: &str) -> Self {
+        let mut name = Word::empty();
+        let error = name.append(program);
+        let mut argv = [Word::empty(); 32];
+        argv[0] = name;
+        Command { program: name, argv, argc: 1, directory: Word::empty(), chdir: false,
+            changes: [Change { word: Word::empty(), key: 0, remove: false }; 16],
+            count: 0, clear: false, group: -1, streams: [Stdio::Inherit; 3], kill: false, error }
+    }
+
+    pub fn arg(&mut self, value: &str) -> &mut Self {
+        if self.error == 0 {
+            if self.argc == 32 { self.error = -7; }
+            else {
+                self.error = self.argv[self.argc].append(value);
+                self.argc += 1;
+            }
+        }
+        self
+    }
+
+    pub fn args<const N: usize>(&mut self, values: &[&str; N]) -> &mut Self {
+        let mut i = 0usize;
+        while i < N { self.arg(values[i]); i += 1; }
+        self
+    }
+
+    pub fn arg0(&mut self, value: &str) -> &mut Self {
+        if self.error == 0 {
+            self.argv[0] = Word::empty();
+            self.error = self.argv[0].append(value);
+        }
+        self
+    }
+
+    pub fn current_dir(&mut self, path: &str) -> &mut Self {
+        if self.error == 0 {
+            self.directory = Word::empty();
+            self.error = self.directory.append(path);
+            self.chdir = true;
+        }
+        self
+    }
+
+    pub fn envs<const N: usize>(&mut self, pairs: &[(&str, &str); N]) -> &mut Self {
+        let mut i = 0usize;
+        while i < N { self.env(pairs[i].0, pairs[i].1); i += 1; }
+        self
+    }
+
+    pub fn env_clear(&mut self) -> &mut Self { self.clear = true; self.count = 0; self }
+    pub fn env_remove(&mut self, key: &str) -> &mut Self { self.change(key, "", true) }
+    pub fn env(&mut self, key: &str, value: &str) -> &mut Self { self.change(key, value, false) }
+
+    fn change(&mut self, key: &str, value: &str, remove: bool) -> &mut Self {
+        if self.error != 0 { return self; }
+        let mut word = Word::empty();
+        self.error = word.append(key);
+        if self.error != 0 { return self; }
+        if key.len() == 0 { self.error = -22; return self; }
+        let mut i = 0usize;
+        while i < key.len() {
+            if word.data[i] == b'=' { self.error = -22; return self; }
+            i += 1;
+        }
+        let pos = self.find(&word.data, 0, key.len());
+        if pos == 16 { self.error = -7; return self; }
+        self.error = word.append("=");
+        if self.error == 0 { self.error = word.append(value); }
+        self.changes[pos] = Change { word, key: key.len(), remove };
+        if pos == self.count { self.count += 1; }
+        self
+    }
+
+    fn find<const N: usize>(&self, data: &[u8; N], start: usize, len: usize) -> usize
+        requires { start ≤ N }
+        requires { len ≤ N - start }
+    {
+        let mut i = 0usize;
+        while i < self.count {
+            let entry = &self.changes[i];
+            if entry.key == len {
+                let mut j = 0usize;
+                while j < len && entry.word.data[j] == data[start + j] { j += 1; }
+                if j == len { return i; }
+            }
+            i += 1;
+        }
+        self.count
+    }
+
+    pub fn process_group(&mut self, group: i32) -> &mut Self {
+        if group < 0 && self.error == 0 { self.error = -22; }
+        self.group = group;
+        self
+    }
+
+    pub fn kill_on_drop(&mut self, kill: bool) -> &mut Self { self.kill = kill; self }
+    pub fn get_kill_on_drop(&self) -> bool { self.kill }
+    pub fn stdin(&mut self, mode: Stdio) -> &mut Self { self.streams[0] = mode; self }
+    pub fn stdout(&mut self, mode: Stdio) -> &mut Self { self.streams[1] = mode; self }
+    pub fn stderr(&mut self, mode: Stdio) -> &mut Self { self.streams[2] = mode; self }
+
+    pub fn spawn(&mut self) -> Result<Child, isize> {
+        if let Err(_) = rokio_base::runtime::Handle::try_current() { return Err(-6); }
+        if self.error != 0 { return Err(self.error); }
+        spawn::launch(self)
+    }
+
+    // Both operations start the child before returning the future.
+    pub fn status(&mut self) -> Status { Status::new(self.spawn()) }
+
+    pub fn output(&mut self) -> WaitWithOutput {
+        self.stdout(Stdio::piped()).stderr(Stdio::piped());
+        WaitWithOutput::new(self.spawn())
+    }
+}

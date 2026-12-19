@@ -12,7 +12,11 @@ struct Block<T> {
 
 enum Location<'a, T> { Borrowed(&'a T), Owned(*mut Block<T>) }
 
-pub(super) struct Shared<'a, T> { location: Location<'a, T> }
+impl<'a, T> Drop for Location<'a, T> {
+    fn drop(&mut self) {}
+}
+
+pub(crate) struct Shared<'a, T> { location: Location<'a, T> }
 
 fn destroy<T: Drop>(ptr: *mut Block<T>) {
     // Only the last reference runs this callback. The value has not moved
@@ -25,7 +29,7 @@ fn destroy<T: Drop>(ptr: *mut Block<T>) {
 }
 
 impl<T: Drop + 'static> Shared<'static, T> {
-    pub(super) fn owned(value: T) -> Result<Self, isize> {
+    pub(crate) fn owned(value: T) -> Result<Self, isize> {
         let size = mem::size_of::<Block<T>>();
         if size > 18446744073709547520 || mem::align_of::<Block<T>>() > 4096 {
             return Err(-75);
@@ -45,7 +49,7 @@ impl<'a, T> Shared<'a, T> {
         Shared { location: Location::Borrowed(value) }
     }
 
-    pub(super) fn clone(&self) -> Self {
+    pub(crate) fn clone(&self) -> Self {
         match &self.location {
             Location::Borrowed(value) => Shared::borrowed(*value),
             Location::Owned(ptr) => {

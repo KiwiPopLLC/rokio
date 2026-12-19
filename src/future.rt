@@ -1,5 +1,6 @@
 //! Inline concurrency. Each branch sees a fresh context on every poll.
-use core::{Wait, Interests};
+use core::{Wait, Interests, Option};
+use core::Option::{Some, None};
 
 const NEVER: u64 = 18446744073709551615;
 
@@ -41,7 +42,9 @@ fn add(set: &mut Interests, wait: &Wait) -> bool {
     true
 }
 
-fn merge(a: &Wait, b: &Wait) -> Wait {
+/// Combine two independently polled branches. Coalesce duplicate descriptors,
+/// retain the earliest deadline and propagate runnable or failed waits.
+pub fn merge(a: &Wait, b: &Wait) -> Wait {
     if let Wait::Failed(e) = a { return Wait::Failed(*e); }
     if let Wait::Failed(e) = b { return Wait::Failed(*e); }
     if let Wait::Runnable = a { return Wait::Runnable; }
@@ -67,7 +70,7 @@ pub struct Select<F, G> { pin first: F, pin second: G, reverse: bool }
 
 pub fn select<F: Future + Drop, G: Future + Drop>(first: F, second: G, biased: bool) -> Select<F, G> {
     let reverse = if biased { false } else {
-        match crate::time::now() { Ok(t) => (t / 100) & 1 == 1, Err(_) => false }
+        match crate::time::real_now() { Ok(t) => (t / 100) & 1 == 1, Err(_) => false }
     };
     Select { first, second, reverse }
 }
@@ -119,113 +122,285 @@ impl<F: Future + Drop, T: Drop> Branch<F, T> {
     }
 }
 
-#[derive(Drop)]
-pub struct Join<F, G, A, B> {
-    pin first: Branch<F, A>,
-    pin second: Branch<G, B>,
-}
-
-pub fn join<F: Future + Drop, G: Future + Drop>(first: F, second: G) -> Join<F, G, F::Output, G::Output> {
-    Join { first: Branch::Running(first), second: Branch::Running(second) }
-}
-
-impl<A: Drop, B: Drop, F: Future<Output = A> + Drop, G: Future<Output = B> + Drop>
-    Future for Join<F, G, A, B> {
-    type Output = (A, B);
-    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut left = Wait::Dormant;
-        let mut right = Wait::Dormant;
-        if let Poll::Ready(v) = self.first.poll(&mut left) {
-            self.first = Branch::Done(Ok(v));
-            left = Wait::Dormant;
+// Both join forms have the same storage and polling order. The fallible
+// form unwraps a successful branch before caching it, and exits on error.
+macro_rules! join_type {
+    ($name:ident $count:literal [$($error:ident)?] $result:ty;
+     $($index:literal $field:ident $future:ident $value:ident $output:ty $mode:tt,)+) => {
+        #[derive(Drop)]
+        pub struct $name<$($future,)+ $($value,)+> {
+            $(pin $field: Branch<$future, $value>,)+
+            start: usize,
+            biased: bool,
         }
-        if let Poll::Ready(v) = self.second.poll(&mut right) {
-            self.second = Branch::Done(Ok(v));
-            right = Wait::Dormant;
-        }
-        if self.first.done() && self.second.done() {
-            if let (Ok(a), Ok(b)) = (self.first.take(), self.second.take()) {
-                return Poll::Ready((a, b));
+
+        impl<$($future,)+ $($value,)+> $name<$($future,)+ $($value,)+> {
+            pub fn new(biased: bool, $($field: $future,)+) -> Self {
+                Self { $($field: Branch::Running($field),)+ start: 0, biased }
             }
         }
-        *cx.0 = merge(&left, &right);
+
+        impl<$($error,)? $($value: Drop,)+ $($future: Future<Output = $output> + Drop,)+>
+            Future for $name<$($future,)+ $($value,)+> {
+            type Output = $result;
+            fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                let start = self.start;
+                if !self.biased { self.start = (start + 1) % $count; }
+                let mut wait = Wait::Dormant;
+                // Two passes visit [start, count) then [0, start). Never
+                // merge a completed branch's last wake into the next wait.
+                let mut pass = 0usize;
+                while pass < 2 {
+                    $(
+                        if (($index >= start) == (pass == 0)) && !self.$field.done() {
+                            let mut next = Wait::Dormant;
+                            match self.$field.poll(&mut next) {
+                                Poll::Ready(v) => {
+                                    let value = join_type!(@unwrap $mode v);
+                                    self.$field = Branch::Done(Ok(value));
+                                }
+                                Poll::Pending => wait = merge(&wait, &next),
+                            }
+                        }
+                    )+
+                    pass += 1;
+                }
+                if $(self.$field.done())&&+ {
+                    if let ($(Ok($field),)+) = ($(self.$field.take(),)+) {
+                        return Poll::Ready(join_type!(@wrap [$($error)?] ($($field,)+)));
+                    }
+                }
+                *cx.0 = wait;
+                Poll::Pending
+            }
+            fn finish(pin self) {}
+        }
+    };
+    (@unwrap [] $v:ident) => { $v };
+    (@unwrap [$e:ident] $v:ident) => {
+        match $v { Ok(v) => v, Err(e) => return Poll::Ready(Err(e)) }
+    };
+    (@wrap [] $v:expr) => { $v };
+    (@wrap [$e:ident] $v:expr) => { Ok($v) };
+}
+
+// Adapters return None only for a pattern mismatch. A mismatched
+// branch is disabled for the remainder of this select invocation.
+pub async fn any<F: Future + Drop>(f: F) -> Option<F::Output> { Some(f.await) }
+
+pub async fn success<T, E: Drop, F: Future<Output = Result<T, E>> + Drop>(f: F) -> Option<T> {
+    match f.await { Ok(v) => Some(v), Err(_) => None }
+}
+
+pub async fn failure<T: Drop, E, F: Future<Output = Result<T, E>> + Drop>(f: F) -> Option<E> {
+    match f.await { Ok(_) => None, Err(e) => Some(e) }
+}
+
+pub async fn present<T, F: Future<Output = Option<T>> + Drop>(f: F) -> Option<T> { f.await }
+
+pub async fn absent<T: Drop, F: Future<Output = Option<T>> + Drop>(f: F) -> Option<()> {
+    match f.await { Some(_) => None, None => Some(()) }
+}
+
+// The runtime reports invalid input when every branch is disabled and
+// the caller omitted else. No branch is polled after it has completed.
+#[derive(Drop)]
+pub struct NoBranches {}
+impl Future for NoBranches {
+    type Output = ();
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<()> {
+        *cx.0 = Wait::Failed(-22);
         Poll::Pending
     }
     fn finish(pin self) {}
 }
 
-#[derive(Drop)]
-pub struct TryJoin<F, G, A, B> {
-    pin first: Branch<F, A>,
-    pin second: Branch<G, B>,
+// Selection evaluates guards before constructing any branch. Disabled
+// futures remain owned until selection ends but never register a wait.
+macro_rules! race_type {
+    ($race:ident $winner:ident $count:literal;
+     $($index:literal $field:ident $future:ident $value:ident $variant:ident,)+) => {
+        #[derive(Drop)]
+        pub enum $winner<$($future,)+> { $($variant($future),)+ Disabled }
+
+        #[derive(Drop)]
+        pub struct $race<$($future,)+> {
+            $(pin $field: $future,)+
+            enabled: [bool; $count],
+            biased: bool,
+        }
+
+        impl<$($future: Future + Drop,)+> $race<$($future,)+> {
+            pub fn new(biased: bool, enabled: [bool; $count], $($field: $future,)+) -> Self {
+                Self { $($field,)+ enabled, biased }
+            }
+            pub fn disabled(&self) -> bool { $(!self.enabled[$index])&&+ }
+        }
+
+        impl<$($value,)+ $($future: Future<Output = Option<$value>> + Drop,)+> Future for $race<$($future,)+> {
+            type Output = $winner<$($value,)+>;
+            fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                let start = if self.biased { 0usize } else {
+                    match crate::time::real_now() { Ok(t) => (t / 100) as usize % $count, Err(_) => 0 }
+                };
+                let mut wait = Wait::Dormant;
+                let mut pass = 0usize;
+                while pass < 2 {
+                    $(
+                        if (($index >= start) == (pass == 0)) && self.enabled[$index] {
+                            let mut next = Wait::Dormant;
+                            match self.$field.poll(&mut Context(&mut next)) {
+                                Poll::Ready(Some(v)) => return Poll::Ready($winner::$variant(v)),
+                                Poll::Ready(None) => self.enabled[$index] = false,
+                                Poll::Pending => wait = merge(&wait, &next),
+                            }
+                        }
+                    )+
+                    pass += 1;
+                }
+                if self.disabled() { return Poll::Ready($winner::Disabled); }
+                *cx.0 = wait;
+                Poll::Pending
+            }
+            fn finish(pin self) {}
+        }
+    };
+}
+
+macro_rules! family {
+    ([$($index:literal $field:ident $future:ident $value:ident $variant:ident,)*]) => {};
+    ([$($index:literal $field:ident $future:ident $value:ident $variant:ident,)*]
+     ($count:literal $join:ident $try:ident $select:ident $winner:ident)
+     $i:literal $f:ident $ft:ident $v:ident $arm:ident; $($rest:tt)*) => {
+        join_type!($join $count [] ($($value,)* $v,);
+            $($index $field $future $value $value [],)* $i $f $ft $v $v [],);
+        join_type!($try $count [E] Result<($($value,)* $v,), E>;
+            $($index $field $future $value Result<$value, E> [E],)* $i $f $ft $v Result<$v, E> [E],);
+        race_type!($select $winner $count; $($index $field $future $value $variant,)* $i $f $ft $v $arm,);
+        family!([$($index $field $future $value $variant,)* $i $f $ft $v $arm,] $($rest)*);
+    };
+}
+
+family! {
+    []
+    (1 Join1 TryJoin1 Select1 Winner1) 0 first F0 A0 First;
+    (2 Join TryJoin Select2 Winner2) 1 second F1 A1 Second;
+    (3 Join3 TryJoin3 Select3 Winner3) 2 third F2 A2 Third;
+    (4 Join4 TryJoin4 Select4 Winner4) 3 fourth F3 A3 Fourth;
+    (5 Join5 TryJoin5 Select5 Winner5) 4 fifth F4 A4 Fifth;
+    (6 Join6 TryJoin6 Select6 Winner6) 5 sixth F5 A5 Sixth;
+    (7 Join7 TryJoin7 Select7 Winner7) 6 seventh F6 A6 Seventh;
+    (8 Join8 TryJoin8 Select8 Winner8) 7 eighth F7 A7 Eighth;
+    (9 Join9 TryJoin9 Select9 Winner9) 8 ninth F8 A8 Ninth;
+    (10 Join10 TryJoin10 Select10 Winner10) 9 tenth F9 A9 Tenth;
+    (11 Join11 TryJoin11 Select11 Winner11) 10 eleventh F10 A10 Eleventh;
+    (12 Join12 TryJoin12 Select12 Winner12) 11 twelfth F11 A11 Twelfth;
+    (13 Join13 TryJoin13 Select13 Winner13) 12 thirteenth F12 A12 Thirteenth;
+    (14 Join14 TryJoin14 Select14 Winner14) 13 fourteenth F13 A13 Fourteenth;
+    (15 Join15 TryJoin15 Select15 Winner15) 14 fifteenth F14 A14 Fifteenth;
+    (16 Join16 TryJoin16 Select16 Winner16) 15 sixteenth F15 A15 Sixteenth;
+}
+
+pub fn join<F: Future + Drop, G: Future + Drop>(first: F, second: G) -> Join<F, G, F::Output, G::Output> {
+    Join::new(true, first, second)
 }
 
 pub fn try_join<A: Drop, B: Drop, E, F: Future<Output = Result<A, E>> + Drop,
                 G: Future<Output = Result<B, E>> + Drop>(first: F, second: G) -> TryJoin<F, G, A, B> {
-    TryJoin { first: Branch::Running(first), second: Branch::Running(second) }
+    TryJoin::new(true, first, second)
 }
 
-impl<A: Drop, B: Drop, E, F: Future<Output = Result<A, E>> + Drop, G: Future<Output = Result<B, E>> + Drop>
-    Future for TryJoin<F, G, A, B> {
-    type Output = Result<(A, B), E>;
-    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let mut left = Wait::Dormant;
-        let mut right = Wait::Dormant;
-        if let Poll::Ready(out) = self.first.poll(&mut left) {
-            match out {
-                Err(e) => return Poll::Ready(Err(e)),
-                Ok(v) => self.first = Branch::Done(Ok(v)),
-            }
-            left = Wait::Dormant;
-        }
-        if let Poll::Ready(out) = self.second.poll(&mut right) {
-            match out {
-                Err(e) => return Poll::Ready(Err(e)),
-                Ok(v) => self.second = Branch::Done(Ok(v)),
-            }
-            right = Wait::Dormant;
-        }
-        if self.first.done() && self.second.done() {
-            if let (Ok(a), Ok(b)) = (self.first.take(), self.second.take()) {
-                return Poll::Ready(Ok((a, b)));
-            }
-        }
-        *cx.0 = merge(&left, &right);
-        Poll::Pending
-    }
-    fn finish(pin self) {}
-}
-
+// Pair each expression with a distinct variant and choose the matching
+// fixed-size future. Expansion never evaluates an expression twice.
 #[macro_export]
 macro_rules! join {
-    ($first:expr, $second:expr) => { $crate::future::join($first, $second).await };
-    ($first:expr, $second:expr,) => { $crate::join!($first, $second) };
+    (@start $action:tt $($arg:tt)+) => {
+        $crate::join!(@zip $action [] [
+            (Join1 TryJoin1 Select1 Winner1 First)
+            (Join TryJoin Select2 Winner2 Second)
+            (Join3 TryJoin3 Select3 Winner3 Third)
+            (Join4 TryJoin4 Select4 Winner4 Fourth)
+            (Join5 TryJoin5 Select5 Winner5 Fifth)
+            (Join6 TryJoin6 Select6 Winner6 Sixth)
+            (Join7 TryJoin7 Select7 Winner7 Seventh)
+            (Join8 TryJoin8 Select8 Winner8 Eighth)
+            (Join9 TryJoin9 Select9 Winner9 Ninth)
+            (Join10 TryJoin10 Select10 Winner10 Tenth)
+            (Join11 TryJoin11 Select11 Winner11 Eleventh)
+            (Join12 TryJoin12 Select12 Winner12 Twelfth)
+            (Join13 TryJoin13 Select13 Winner13 Thirteenth)
+            (Join14 TryJoin14 Select14 Winner14 Fourteenth)
+            (Join15 TryJoin15 Select15 Winner15 Fifteenth)
+            (Join16 TryJoin16 Select16 Winner16 Sixteenth)
+        ] $($arg)+)
+    };
+    (@zip $action:tt [$($done:tt)*] [($j:ident $t:ident $s:ident $w:ident $arm:ident) $($rest:tt)*] $last:tt) => {
+        $crate::join!(@emit $action $j $t $s $w [$($done)* $arm $last])
+    };
+    (@zip $action:tt [$($done:tt)*] [($j:ident $t:ident $s:ident $w:ident $arm:ident) $($rest:tt)*] $next:tt $($tail:tt)+) => {
+        $crate::join!(@zip $action [$($done)* $arm $next] [$($rest)*] $($tail)+)
+    };
+    (@emit [join $biased:tt] $j:ident $t:ident $s:ident $w:ident [$($arm:ident ($f:expr))+]) => {
+        $crate::future::$j::new($biased, $($f,)+).await
+    };
+    (@emit [try $biased:tt] $j:ident $t:ident $s:ident $w:ident [$($arm:ident ($f:expr))+]) => {
+        $crate::future::$t::new($biased, $($f,)+).await
+    };
+    (@emit [select $biased:tt $fallback:tt] $j:ident $t:ident $s:ident $w:ident
+        [$($arm:ident ($pat:tt $f:expr, $guard:expr, $body:expr))+]) => {{
+        let race = $crate::future::$s::new($biased, [$($guard,)+], $($f,)+);
+        match race.await {
+            $($crate::future::$w::$arm($pat) => $body,)+
+            $crate::future::$w::Disabled => $crate::select!(@fallback $fallback),
+        }
+    }};
+    () => { () };
+    (biased;) => { () };
+    (biased; $($f:expr),+ $(,)?) => { $crate::join!(@start [join true] $(($f))+) };
+    ($($f:expr),+ $(,)?) => { $crate::join!(@start [join false] $(($f))+) };
 }
 
 #[macro_export]
 macro_rules! try_join {
-    ($first:expr, $second:expr) => { $crate::future::try_join($first, $second).await };
-    ($first:expr, $second:expr,) => { $crate::try_join!($first, $second) };
+    () => { Ok(()) };
+    (biased;) => { Ok(()) };
+    (biased; $($f:expr),+ $(,)?) => { $crate::join!(@start [try true] $(($f))+) };
+    ($($f:expr),+ $(,)?) => { $crate::join!(@start [try false] $(($f))+) };
 }
 
 #[macro_export]
 macro_rules! select {
-    (biased; $a:tt = $first:expr => $x:expr, $b:tt = $second:expr => $y:expr,) => {
-        $crate::select!(biased; $a = $first => $x, $b = $second => $y)
+    (@fallback []) => { loop { $crate::future::NoBranches {}.await; } };
+    (@fallback [$other:expr]) => { $other };
+    (@parse $bias:tt [] else => $other:expr $(,)?) => { $other };
+    (@parse $bias:tt [$($args:tt)+] else => $other:expr $(,)?) => {
+        $crate::join!(@start [select $bias [$other]] $($args)+)
     };
-    ($a:tt = $first:expr => $x:expr, $b:tt = $second:expr => $y:expr,) => {
-        $crate::select!($a = $first => $x, $b = $second => $y)
+    (@parse $bias:tt [$($args:tt)+]) => {
+        $crate::join!(@start [select $bias []] $($args)+)
     };
-    (biased; $a:tt = $first:expr => $x:expr, $b:tt = $second:expr => $y:expr) => {
-        match $crate::future::select($first, $second, true).await {
-            $crate::future::Either::First($a) => $x,
-            $crate::future::Either::Second($b) => $y,
-        }
+    (@parse $bias:tt $args:tt Ok($pat:tt) = $($tail:tt)+) => {
+        $crate::select!(@branch $bias $args $pat success $($tail)+)
     };
-    ($a:tt = $first:expr => $x:expr, $b:tt = $second:expr => $y:expr) => {
-        match $crate::future::select($first, $second, false).await {
-            $crate::future::Either::First($a) => $x,
-            $crate::future::Either::Second($b) => $y,
-        }
+    (@parse $bias:tt $args:tt Err($pat:tt) = $($tail:tt)+) => {
+        $crate::select!(@branch $bias $args $pat failure $($tail)+)
+    };
+    (@parse $bias:tt $args:tt Some($pat:tt) = $($tail:tt)+) => {
+        $crate::select!(@branch $bias $args $pat present $($tail)+)
+    };
+    (@parse $bias:tt $args:tt None = $($tail:tt)+) => {
+        $crate::select!(@branch $bias $args _ absent $($tail)+)
+    };
+    (@parse $bias:tt $args:tt $pat:tt = $($tail:tt)+) => {
+        $crate::select!(@branch $bias $args $pat any $($tail)+)
+    };
+    (@branch $bias:tt [$($args:tt)*] $pat:tt $adapt:ident $f:expr $(, if $guard:expr)? => $body:expr $(, $($rest:tt)*)?) => {
+        $crate::select!(@parse $bias [$($args)* ($pat $crate::future::$adapt($f), true $(&& $guard)?, $body)] $($($rest)*)?)
+    };
+    (biased; $($args:tt)+) => { $crate::select!(@parse true [] $($args)+) };
+    (else => $other:expr $(,)?) => { $other };
+    ($pat:tt = $($args:tt)+) => { $crate::select!(@parse false [] $pat = $($args)+) };
+    ($kind:ident ($pat:tt) = $($args:tt)+) => {
+        $crate::select!(@parse false [] $kind($pat) = $($args)+)
     };
 }

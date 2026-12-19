@@ -1,0 +1,59 @@
+//! Process standard streams. Only the worker owns a duplicate file
+//! descriptor. Constructors and dropping a handle leave fd 0/1/2 open.
+use super::{AsyncRead, AsyncWrite};
+use crate::fs::File;
+
+#[derive(Drop)]
+pub struct Stdin { inner: File }
+
+/// A canceled read may remain blocked on its worker. Keep the same
+/// handle to recover the result. Dropping it can discard input.
+pub fn stdin() -> Stdin { Stdin { inner: File::standard(0) } }
+
+impl Stdin {
+    pub fn as_raw_fd(&self) -> i32 { 0 }
+}
+
+impl AsyncRead for Stdin {
+    fn poll_read<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; N])
+        -> Poll<Result<usize, isize>> {
+        self.inner.poll_read(cx, buf)
+    }
+
+    fn poll_read_range<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; N],
+        offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+        self.inner.poll_read_range(cx, buf, offset, len)
+    }
+}
+
+macro_rules! output {
+    ($name:ident, $new:ident, $fd:literal) => {
+        #[derive(Drop)]
+        pub struct $name { inner: File }
+        pub fn $new() -> $name { $name { inner: File::standard($fd) } }
+
+        impl $name {
+            pub fn as_raw_fd(&self) -> i32 { $fd }
+        }
+
+        impl AsyncWrite for $name {
+            fn poll_write<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &[u8; N],
+                offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+                self.inner.poll_write(cx, buf, offset, len)
+            }
+
+            fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+                self.inner.poll_flush(cx)
+            }
+
+            // Like Tokio's Blocking writer, shutdown does not flush or
+            // disable later writes. Explicit flush observes pending errors.
+            fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+    };
+}
+
+output!(Stdout, stdout, 1);
+output!(Stderr, stderr, 2);

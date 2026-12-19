@@ -1,0 +1,56 @@
+use rokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use core::Option::{Some, None};
+
+#[derive(Drop)]
+struct Input<const N: usize> { bytes: [u8; N], i: usize, fail: usize }
+
+impl<const N: usize> AsyncRead for Input<N> {
+    fn poll_read<const B: usize>(&mut self, _cx: &mut Context<'_>, buf: &mut [u8; B])
+        -> Poll<Result<usize, isize>> {
+        if self.i == N || B == 0 { return Poll::Ready(Ok(0)); }
+        if self.i == self.fail { self.fail = N; return Poll::Ready(Err(-5)); }
+        buf[0] = self.bytes[self.i];
+        self.i += 1;
+        Poll::Ready(Ok(1))
+    }
+}
+
+fn reader<const N: usize>(bytes: &[u8; N]) -> BufReader<Input<N>, 2> {
+    BufReader::new(Input { bytes: *bytes, i: 0, fail: N })
+}
+
+pub async fn run() -> u8 {
+    let mut lines = reader(b"hello\r\nworld\n\n").lines::<5>();
+    if let Ok(_) = rokio::time::timeout(0, lines.next_line()).await { return 202; }
+    if lines.get_ref().get_ref().i != 1 { return 203; }
+    match lines.next_line().await {
+        Ok(Some(s)) => if s.len != 5 || s.bytes[0] != 104 || s.bytes[4] != 111 { return 204; },
+        _ => return 205,
+    }
+    match lines.next_line().await { Ok(Some(s)) => if s.len != 5 || s.bytes[0] != 119 { return 206; }, _ => return 207 }
+    match lines.next_line().await { Ok(Some(s)) => if s.len != 0 { return 208; }, _ => return 209 }
+    match lines.next_line().await { Ok(None) => {}, _ => return 210 }
+    let mut input = reader(b"a\xe2\x82\xac\n\xff\nnext\r");
+    input.get_mut().fail = 2;
+    let mut utf = input.lines::<5>();
+    match utf.next_line().await { Err(-5) => {}, _ => return 211 }
+    match utf.next_line().await { Ok(Some(s)) => if s.len != 4 || s.bytes[3] != 172 { return 212; }, _ => return 213 }
+    match utf.next_line().await { Err(-84) => {}, _ => return 214 }
+    match utf.next_line().await { Ok(Some(s)) => if s.len != 5 || s.bytes[4] != 13 { return 215; }, _ => return 216 }
+    match utf.next_line().await { Ok(None) => {}, _ => return 217 }
+    let mut long = reader(b"123456\nok\n").lines::<2>();
+    match long.next_line().await { Err(-28) => {}, _ => return 218 }
+    match long.next_line().await { Ok(Some(s)) => if s.len != 2 { return 219; }, _ => return 220 }
+    let mut binary = reader(b"\xff,\r,,").split::<1>(44);
+    match binary.next_segment().await { Ok(Some(s)) => if s.bytes[0] != 255 { return 221; }, _ => return 222 }
+    match binary.next_segment().await { Ok(Some(s)) => if s.bytes[0] != 13 { return 223; }, _ => return 224 }
+    match binary.next_segment().await { Ok(Some(s)) => if s.len != 0 { return 225; }, _ => return 226 }
+    match binary.next_segment().await { Ok(None) => {}, _ => return 227 }
+    let mut lines = reader(b"x\r\n\xed\xa0\x80\ny");
+    let mut out = [0u8; 8];
+    let mut len = 1usize;
+    match lines.read_line(&mut out, &mut len).await { Ok(3) => if out[3] != 10 { return 228; }, _ => return 229 }
+    match lines.read_line(&mut out, &mut len).await { Err(-84) => if len != 4 { return 230; }, _ => return 231 }
+    match lines.read_line(&mut out, &mut len).await { Ok(1) => if len != 5 || out[4] != 121 { return 232; }, _ => return 233 }
+    match lines.read_line(&mut out, &mut len).await { Ok(0) => 0, _ => 234 }
+}

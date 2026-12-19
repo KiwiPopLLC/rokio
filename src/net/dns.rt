@@ -1,0 +1,266 @@
+//! Bounded resolver for Linux hosts files and recursive nameservers.
+use super::{SocketAddr, SocketAddrs, UdpSocket};
+use super::addr::{host, ipv6};
+
+fn space(b: u8) -> bool { b == 32 || b == 9 || b == 13 }
+
+fn word<const N: usize>(src: &[u8; N], mut i: usize, end: usize) -> (usize, usize) {
+    while i < end && space(src[i]) { i += 1; }
+    let start = i;
+    while i < end && !space(src[i]) { i += 1; }
+    (start, i)
+}
+
+fn address<const N: usize>(src: &[u8; N], start: usize, end: usize, port: u16) -> Result<SocketAddr, isize> {
+    if end <= start || end - start > 64 { return Err(-22); }
+    let mut bytes = [0u8; 64];
+    let mut i = 0usize;
+    while i < end - start {
+        if src[start + i] == 58 { return ipv6(src, start, end, port); }
+        bytes[i] = src[start + i];
+        i += 1;
+    }
+    match host(&bytes, i, false) { Ok(ip) => Ok(SocketAddr::new(ip, port)), Err(e) => Err(e) }
+}
+
+fn matches<const N: usize>(src: &[u8; N], start: usize, end: usize, name: &[u8; 254], n: usize) -> bool {
+    if end - start != n { return false; }
+    let mut i = 0usize;
+    while i < n {
+        let mut c = src[start + i];
+        if c >= 65 && c <= 90 { c += 32; }
+        if c != name[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn config<const N: usize>(data: &[u8; N], len: usize, out: &mut SocketAddrs, servers: bool) -> Result<SocketAddr, isize> {
+    let mut i = 0usize;
+    while i < len {
+        let start = i;
+        while i < len && data[i] != 10 && data[i] != 35 && data[i] != 59 { i += 1; }
+        let end = i;
+        while i < len && data[i] != 10 { i += 1; }
+        if i < len { i += 1; }
+        let (a, b) = word(data, start, end);
+        if servers {
+            if b - a != 10 { continue; }
+            let mut j = 0usize;
+            while j < 10 && data[a + j] == b"nameserver"[j] { j += 1; }
+            if j != 10 { continue; }
+            let (s, e) = word(data, b, end);
+            if let Ok(v) = address(data, s, e, 53) { return Ok(v); }
+        } else {
+            let mut j = b;
+            while j < end {
+                let (s, e) = word(data, j, end);
+                j = e;
+                if matches(data, s, e, &out.name, out.size) {
+                    if let Ok(v) = address(data, a, b, out.port) {
+                        out.items[out.len] = v;
+                        out.len += 1;
+                        if out.len == 16 { return Ok(v); }
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    if out.len != 0 { Ok(out.items[0]) } else { Err(-2) }
+}
+
+pub(super) async fn system(out: &mut SocketAddrs) -> Result<(), isize> {
+    let mut data = [0u8; 16384];
+    match crate::fs::read(b"/etc/hosts", &mut data).await {
+        Ok(n) => if let Ok(_) = config(&data, n, out, false) { return Ok(()); },
+        Err(-2) => {},
+        Err(e) => return Err(e),
+    }
+    let n = match crate::fs::read(b"/etc/resolv.conf", &mut data).await { Ok(n) => n, Err(e) => return Err(e) };
+    let server = match config(&data, n, out, true) { Ok(v) => v, Err(e) => return Err(e) };
+    resolve(out, server).await
+}
+
+fn query(out: &SocketAddrs, kind: u8, bytes: &mut [u8; 272]) -> Result<usize, isize> {
+    // The first two writable bytes hold the query ID. No predictable
+    // fallback is used if the OS cannot supply randomness.
+    let n = unsafe { os::getrandom(&raw mut bytes[0], 2, 0) };
+    if n < 0 { return Err(n); }
+    if n != 2 { return Err(-5); }
+    bytes[2] = 1;
+    bytes[5] = 1;
+    let mut label = 12usize;
+    let mut i = 0usize;
+    while i < out.size {
+        if out.name[i] == 46 {
+            bytes[label] = (12 + i - label) as u8;
+            label = 13 + i;
+        } else { bytes[13 + i] = out.name[i]; }
+        i += 1;
+    }
+    bytes[label] = (12 + i - label) as u8;
+    bytes[15 + i] = kind;
+    bytes[17 + i] = 1;
+    Ok(18 + i)
+}
+
+fn short(data: &[u8; 4097], i: usize) -> usize {
+    (data[i] as usize) * 256 + data[i + 1] as usize
+}
+
+// Expand a possibly compressed owner into canonical wire labels. Keep
+// the label lengths so embedded dots cannot change name boundaries.
+fn name(data: &[u8; 4097], len: usize, mut i: usize, dest: &mut [u8; 255]) -> Result<(usize, usize), isize> {
+    let mut used = 0usize;
+    let mut resume = 0usize;
+    let mut jumps = 0usize;
+    while i < len {
+        let n = data[i] as usize;
+        if n >= 192 {
+            if i + 1 >= len || jumps == 16 { return Err(-71); }
+            let ptr = short(data, i) - 49152;
+            if ptr < 12 || ptr >= i { return Err(-71); }
+            if resume == 0 { resume = i + 2; }
+            jumps += 1;
+            i = ptr;
+            continue;
+        }
+        if n > 63 || i + n >= len || used + n >= 255 { return Err(-71); }
+        dest[used] = n as u8;
+        i += 1;
+        used += 1;
+        if n == 0 { return Ok((if resume == 0 { i } else { resume }, used)); }
+        let mut j = 0usize;
+        while j < n {
+            let mut c = data[i + j];
+            if c >= 65 && c <= 90 { c += 32; }
+            dest[used + j] = c;
+            j += 1;
+        }
+        i += n;
+        used += n;
+    }
+    Err(-71)
+}
+
+fn answers(data: &[u8; 4097], len: usize, request: &[u8; 272], size: usize, out: &mut SocketAddrs)
+    -> Result<(), isize> {
+    if len > 4096 || len < size || data[2] & 248 != 128 || short(data, 4) != 1 { return Err(-71); }
+    let mut i = 12usize;
+    while i < size { if request[i] != data[i] { return Err(-71); } i += 1; }
+    if data[2] & 2 != 0 { return Err(-90); }
+    match data[3] & 15 { 0 => {}, 3 => return Err(-2), _ => return Err(-11) }
+    let mut owner = [0u8; 255];
+    let mut expected = [0u8; 255];
+    let mut count = size - 16;
+    let mut j = 0usize;
+    while j < count { expected[j] = request[12 + j]; j += 1; }
+    let mut left = short(data, 6);
+    let mut aliases = 0usize;
+    while left > 0 {
+        left -= 1;
+        let (end, n) = match name(data, len, i, &mut owner) { Ok(v) => v, Err(e) => return Err(e) };
+        if end + 10 > len { return Err(-71); }
+        let kind = short(data, end);
+        let class = short(data, end + 2);
+        let width = short(data, end + 8);
+        let start = end + 10;
+        i = start + width;
+        if i > len { return Err(-71); }
+        if n != count || class != 1 { continue; }
+        j = 0;
+        while j < n && expected[j] == owner[j] { j += 1; }
+        if j != n { continue; }
+        if kind == 5 {
+            if aliases == 8 { return Err(-71); }
+            aliases += 1;
+            let (next, length) = match name(data, len, start, &mut expected) { Ok(v) => v, Err(e) => return Err(e) };
+            if next != i { return Err(-71); }
+            count = length;
+        } else if kind == request[size - 3] as usize && out.len < 16 {
+            let addr = if kind == 1 {
+                if width != 4 { return Err(-71); }
+                SocketAddr::new([data[start], data[start+1], data[start+2], data[start+3]], out.port)
+            } else {
+                if width != 16 { return Err(-71); }
+                let mut ip = [0u8; 16];
+                j = 0;
+                while j < 16 { ip[j] = data[start + j]; j += 1; }
+                SocketAddr::new_v6(ip, out.port, 0)
+            };
+            out.items[out.len] = addr;
+            out.len += 1;
+        }
+    }
+    Ok(())
+}
+
+async fn exchange(out: &mut SocketAddrs, server: SocketAddr, kind: u8) -> Result<(), isize> {
+    let local = if server.is_ipv6() { SocketAddr::new_v6([0u8; 16], 0, 0) }
+        else { SocketAddr::new([0u8; 4], 0) };
+    let mut socket = match UdpSocket::bind_addr(local) { Ok(v) => v, Err(e) => return Err(e) };
+    // Connected UDP accepts responses only from the selected resolver.
+    if let Err(e) = socket.connect_addr(server) { return Err(e); }
+    let mut request = [0u8; 272];
+    let size = match query(out, kind, &mut request) { Ok(n) => n, Err(e) => return Err(e) };
+    match socket.send(&request, size).await {
+        Ok(n) => if n != size { return Err(-5); }, Err(e) => return Err(e),
+    }
+    let mut data = [0u8; 4097];
+    let mut skipped = 0usize;
+    while skipped < 8 {
+        let n = match socket.recv(&mut data).await { Ok(n) => n, Err(e) => return Err(e) };
+        if n >= 2 && request[0] == data[0] && request[1] == data[1] {
+            return match answers(&data, n, &request, size, out) {
+                Err(-90) => tcp(out, server, &request, size).await,
+                result => result,
+            };
+        }
+        skipped += 1;
+        crate::task::yield_now().await;
+    }
+    Err(-71)
+}
+
+pub(super) async fn resolve(out: &mut SocketAddrs, server: SocketAddr) -> Result<(), isize> {
+    let mut kind = 1u8;
+    let mut failure = -2isize;
+    loop {
+        let before = out.len;
+        match crate::time::timeout(1500u32, exchange(out, server, kind)).await {
+            Ok(Ok(())) => {},
+            Ok(Err(-2)) => break,
+            Ok(Err(e)) => { out.len = before; failure = e; },
+            Err(_) => { out.len = before; failure = -110; },
+        }
+        if kind == 28 || out.len == 16 { break; }
+        kind = 28;
+    }
+    if out.len == 0 { Err(failure) } else { Ok(()) }
+}
+
+// A matching truncated reply requires a length-prefixed DNS exchange.
+// Use a numeric TcpSocket directly to avoid recursive name resolution.
+async fn tcp(out: &mut SocketAddrs, server: SocketAddr, request: &[u8; 272], size: usize)
+    -> Result<(), isize> {
+    use crate::io::{AsyncReadExt, AsyncWriteExt};
+    let socket = match super::TcpSocket::open(server.family()) { Ok(s) => s, Err(e) => return Err(e) };
+    let mut stream = match socket.connect(server).await { Ok(v) => v, Err(e) => return Err(e) };
+    if let Err(e) = stream.write_u16(size as u16).await { return Err(e); }
+    if let Err(e) = stream.write_all(request, size).await { return Err(e); }
+    let len = match stream.read_u16().await { Ok(n) => n as usize, Err(e) => return Err(e) };
+    if len > 4096 { return Err(-90); }
+    let mut data = [0u8; 4097];
+    let mut chunk = [0u8; 512];
+    let mut used = 0usize;
+    while used < len {
+        let n = match stream.read(&mut chunk).await { Ok(n) => n, Err(e) => return Err(e) };
+        if n == 0 || n > len - used { return Err(-71); }
+        let mut i = 0usize;
+        while i < n { data[used + i] = chunk[i]; i += 1; }
+        used += n;
+    }
+    if len < 2 || data[0] != request[0] || data[1] != request[1] { return Err(-71); }
+    answers(&data, len, request, size, out)
+}

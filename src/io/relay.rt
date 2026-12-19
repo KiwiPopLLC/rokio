@@ -1,0 +1,122 @@
+//! Relay directions advance independently, including after a half-close.
+use super::{AsyncRead, AsyncWrite};
+use core::Wait;
+
+#[derive(Drop)]
+struct Transfer {
+    buf: [u8; 8192],
+    limit: usize,
+    start: usize,
+    end: usize,
+    count: u64,
+    eof: bool,
+    flushed: bool,
+    done: bool,
+}
+
+impl Transfer {
+    fn new(limit: usize) -> Transfer {
+        Transfer { buf: [0u8; 8192], limit, start: 0, end: 0, count: 0, eof: false, flushed: false, done: false }
+    }
+
+    fn step<R: AsyncRead, W: AsyncWrite>(&mut self, reader: &mut R, writer: &mut W,
+        cx: &mut Context<'_>) -> Result<(), isize> {
+        if self.done { return Ok(()); }
+        if self.start == self.end && (self.end != 0 || (self.eof && !self.flushed)) {
+            match writer.poll_flush(cx) {
+                Poll::Pending => return Ok(()),
+                Poll::Ready(Err(-4)) => { cx.wake_by_ref(); return Ok(()); }
+                Poll::Ready(Err(e)) => return Err(e),
+                Poll::Ready(Ok(())) => {}
+            }
+            self.flushed = self.eof;
+            self.start = 0;
+            self.end = 0;
+        }
+        if self.eof {
+            match writer.poll_shutdown(cx) {
+                Poll::Pending => {},
+                Poll::Ready(Err(-4)) => { cx.wake_by_ref(); return Ok(()); }
+                Poll::Ready(Err(e)) => return Err(e),
+                Poll::Ready(Ok(())) => self.done = true,
+            }
+            return Ok(());
+        }
+        if self.end == 0 {
+            match reader.poll_read_range(cx, &mut self.buf, 0, self.limit) {
+                Poll::Pending => return Ok(()),
+                Poll::Ready(Err(-4)) => { cx.wake_by_ref(); return Ok(()); }
+                Poll::Ready(Err(e)) => return Err(e),
+                Poll::Ready(Ok(n)) => {
+                    if n > self.limit { return Err(-22); }
+                    if n == 0 {
+                        self.eof = true;
+                        cx.wake_by_ref();
+                        return Ok(());
+                    }
+                    self.end = n;
+                }
+            }
+        }
+        let remaining = self.end - self.start;
+        match writer.poll_write(cx, &self.buf, self.start, remaining) {
+            Poll::Pending => {},
+            Poll::Ready(Err(-4)) => cx.wake_by_ref(),
+            Poll::Ready(Err(e)) => return Err(e),
+            Poll::Ready(Ok(0)) => return Err(-5),
+            Poll::Ready(Ok(n)) => {
+                if n > remaining { return Err(-22); }
+                if self.count > 18446744073709551615u64 - n as u64 { return Err(-75); }
+                self.start += n;
+                self.count += n as u64;
+                cx.wake_by_ref();
+            }
+        }
+        Ok(())
+    }
+}
+
+pub struct CopyBidirectional<'a, A, B> {
+    a: &'a mut A,
+    b: &'a mut B,
+    forward: Transfer,
+    reverse: Transfer,
+}
+
+impl<'a, A, B> Drop for CopyBidirectional<'a, A, B> {
+    fn drop(&mut self) {}
+}
+
+pub fn copy_bidirectional<'a, A: AsyncRead + AsyncWrite, B: AsyncRead + AsyncWrite>(
+    a: &'a mut A, b: &'a mut B) -> CopyBidirectional<'a, A, B> {
+    copy_bidirectional_with_sizes(a, b, 8192, 8192)
+}
+
+pub fn copy_bidirectional_with_sizes<'a, A: AsyncRead + AsyncWrite, B: AsyncRead + AsyncWrite>(
+    a: &'a mut A, b: &'a mut B, a_to_b: usize, b_to_a: usize) -> CopyBidirectional<'a, A, B> {
+    CopyBidirectional { a, b, forward: Transfer::new(a_to_b), reverse: Transfer::new(b_to_a) }
+}
+
+impl<'a, A: AsyncRead + AsyncWrite, B: AsyncRead + AsyncWrite> Future for CopyBidirectional<'a, A, B> {
+    type Output = Result<(u64, u64), isize>;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if self.forward.limit == 0 || self.forward.limit > 8192
+            || self.reverse.limit == 0 || self.reverse.limit > 8192 {
+            return Poll::Ready(Err(-22));
+        }
+        let mut left = Wait::Dormant;
+        let mut right = Wait::Dormant;
+        if let Err(e) = self.forward.step(&mut *self.a, &mut *self.b, &mut Context(&mut left)) {
+            return Poll::Ready(Err(e));
+        }
+        if let Err(e) = self.reverse.step(&mut *self.b, &mut *self.a, &mut Context(&mut right)) {
+            return Poll::Ready(Err(e));
+        }
+        if self.forward.done && self.reverse.done {
+            return Poll::Ready(Ok((self.forward.count, self.reverse.count)));
+        }
+        *cx.0 = crate::future::merge(&left, &right);
+        Poll::Pending
+    }
+    fn finish(pin self) {}
+}

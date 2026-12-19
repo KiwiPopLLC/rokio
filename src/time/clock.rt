@@ -1,0 +1,61 @@
+//! Virtual time belongs to the active driver on this native thread.
+use super::{MAX_TIME, IntoDuration, real_now};
+
+const REAL: u64 = 18446744073709551615;
+const FROZEN: u64 = MAX_TIME;
+#[derive(Copy, Drop)]
+struct Clock { anchor: u64, base: u64 }
+#[thread_local]
+static CLOCK: core::ThreadLocal<Clock>;
+
+fn clock() -> *mut Clock {
+    unsafe { CLOCK.get_or_init(Clock { anchor: REAL, base: 0 }) }
+}
+
+pub(crate) fn now() -> Result<u64, isize> {
+    let state = unsafe { *clock() };
+    if state.anchor == REAL { return real_now(); }
+    if state.anchor == FROZEN { return Ok(state.base); }
+    let real = match real_now() { Ok(v) => v, Err(e) => return Err(e) };
+    let elapsed = if real > state.anchor { real - state.anchor } else { 0u64 };
+    if elapsed > MAX_TIME - state.base { return Err(-75); }
+    Ok(state.base + elapsed)
+}
+
+pub(crate) fn paused() -> bool { unsafe { (*clock()).anchor == FROZEN } }
+
+pub(crate) fn reset() { unsafe { (*clock()).anchor = REAL; } }
+
+pub fn pause() -> Result<(), isize> {
+    if crate::task::dynamic::current_runtime() == 0 { return Err(-6); }
+    if paused() { return Err(-22); }
+    let base = match now() { Ok(t) => t, Err(e) => return Err(e) };
+    unsafe { *clock() = Clock { anchor: FROZEN, base }; }
+    Ok(())
+}
+
+pub fn resume() -> Result<(), isize> {
+    if crate::task::dynamic::current_runtime() == 0 { return Err(-6); }
+    if !paused() { return Err(-22); }
+    let real = match real_now() { Ok(t) => t, Err(e) => return Err(e) };
+    unsafe { (*clock()).anchor = real; }
+    Ok(())
+}
+
+// Only called by the driver with a finite deadline while paused.
+pub(crate) fn jump(deadline: u64) {
+    if paused() && deadline <= MAX_TIME && deadline > unsafe { (*clock()).base } {
+        unsafe { (*clock()).base = deadline; }
+    }
+}
+
+pub async fn advance<D: IntoDuration + Drop>(duration: D) -> Result<(), isize> {
+    let delta = duration.into_duration().as_nanos();
+    if crate::task::dynamic::current_runtime() == 0 { return Err(-6); }
+    if !paused() { return Err(-22); }
+    let base = unsafe { (*clock()).base };
+    if delta > MAX_TIME - base { return Err(-75); }
+    jump(base + delta);
+    crate::task::yield_now().await;
+    Ok(())
+}

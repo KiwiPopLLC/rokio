@@ -1,0 +1,106 @@
+use core::Option::Some;
+use rokio::signal::unix::{signal, Signal, SignalKind};
+use rokio::time::timeout;
+
+fn live() -> bool {
+    let args = core::process::arguments();
+    let mut i = 0usize;
+    while i < args.len() && args.byte(i) != 0 { i += 1; }
+    if i + 8 != args.len() { return false; }
+    let mut j = 0usize;
+    while j < 6 {
+        if args.byte(i + 1 + j) != b"--live"[j] { return false; }
+        j += 1;
+    }
+    true
+}
+
+// The live fixture sends exactly this signal back to the child process.
+fn request(kind: SignalKind) -> bool {
+    let n = kind.as_raw_value() as u8;
+    // The one-byte notice remains live until the write returns.
+    unsafe { os::write(1, &raw const n, 1) == 1 }
+}
+
+async fn received(s: &mut Signal) -> bool {
+    match s.recv().await { Ok(Some(())) => true, _ => false }
+}
+
+async fn pair(kind: SignalKind) -> u8 {
+    let mut first = match signal(kind) { Ok(s) => s, _ => return 10 };
+    let mut other = match signal(SignalKind::from_raw(kind.as_raw_value())) { Ok(s) => s, _ => return 11 };
+    if !request(kind) { return 12; }
+    if !received(&mut first).await || !received(&mut other).await { return 13; }
+    if !request(kind) { return 14; }
+    let (a, b) = rokio::join!(received(&mut first), received(&mut other));
+    if !a || !b { return 15; }
+    match timeout(2, first.recv()).await { Err(_) => {}, _ => return 16 }
+    if !request(kind) || !received(&mut other).await || !received(&mut first).await { return 17; }
+    0
+}
+
+async fn indicate() -> bool { request(SignalKind::interrupt()) }
+
+async fn once(mut listener: Signal) -> bool { received(&mut listener).await }
+
+async fn exercise() -> u8 {
+    let kinds = [SignalKind::user_defined1(), SignalKind::user_defined2(), SignalKind::interrupt(),
+        SignalKind::hangup(), SignalKind::quit(), SignalKind::terminate(), SignalKind::window_change()];
+    let mut i = 0usize;
+    while i < 7 {
+        let rc = pair(kinds[i]).await;
+        if rc != 0 { return rc; }
+        i += 1;
+    }
+    let (got, sent) = rokio::join!(biased; rokio::signal::ctrl_c(), indicate());
+    if !sent { return 18; }
+    if let Err(_) = got { return 19; }
+    let kind = SignalKind::user_defined2();
+    let mut kept = match signal(kind) { Ok(s) => s, _ => return 20 };
+    i = 0;
+    while i < 32 {
+        let duplicate = match signal(kind) { Ok(s) => s, _ => return 21 };
+        let task = rokio::spawn(once(duplicate));
+        rokio::task::yield_now().await;
+        if !request(kind) || !received(&mut kept).await { return 22; }
+        match task.await { Ok(true) => {}, _ => return 23 }
+        i += 1;
+    }
+    let mut hup = match signal(SignalKind::hangup()) { Ok(s) => s, _ => return 24 };
+    if !request(kind) || !received(&mut kept).await { return 25; }
+    if let Ok(_) = timeout(2, hup.recv()).await { return 26; }
+    0
+}
+
+fn fill(n: usize) -> bool {
+    let s = signal(SignalKind::user_defined1());
+    if n == 32 { return match s { Err(-28) => true, _ => false }; }
+    match s { Ok(_listener) => fill(n + 1), _ => false }
+}
+
+fn identity(n: u8) -> u8 { n }
+
+async fn workers() -> u8 {
+    // Only a byte crosses the thread boundary. The callback has no state.
+    let handle = unsafe { rokio::task::spawn_blocking(identity, 7u8) };
+    match handle.await { Ok(7) => {}, _ => return 27 }
+    if let Err(_) = signal(SignalKind::interrupt()) { return 28; }
+    match signal(SignalKind::terminate()) { Err(-16) => 0, _ => 29 }
+}
+
+async fn canceled() -> u8 {
+    let mut listener = match signal(SignalKind::user_defined1()) { Ok(s) => s, _ => return 4 };
+    if let Ok(_) = timeout(2, listener.recv()).await { return 5; }
+    if let Ok(_) = timeout(2, rokio::signal::ctrl_c()).await { return 6; }
+    0
+}
+
+fn main() -> u8 {
+    match signal(SignalKind::from_raw(-1)) { Err(-22) => {}, _ => return 1 }
+    match signal(SignalKind::from_raw(9)) { Err(-95) => {}, _ => return 2 }
+    if !fill(0) || !fill(0) { return 3; }
+    match rokio::block_on(canceled()) { Ok(0) => {}, Ok(code) => return code, _ => return 7 }
+    match rokio::block_on(workers()) { Ok(0) => {}, Ok(code) => return code, _ => return 30 }
+    if !live() { return 0; }
+    match rokio::block_on(timeout(5000, exercise())) { Ok(Ok(code)) => code, _ => 8 }
+}

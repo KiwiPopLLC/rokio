@@ -1,0 +1,30 @@
+//! glibc x86-64. posix_spawn functions return errno directly.
+//! The other functions use thread-local errno on failure.
+unsafe extern "C" {
+    pub fn posix_spawnattr_init(attrs: *mut u8) -> i32;
+    pub fn posix_spawnattr_destroy(attrs: *mut u8) -> i32;
+    pub fn posix_spawnattr_setflags(attrs: *mut u8, flags: i16) -> i32;
+    pub fn posix_spawnattr_setpgroup(attrs: *mut u8, group: i32) -> i32;
+    pub fn pthread_sigmask(how: i32, set: *const u8, old: *mut u8) -> i32;
+    pub fn posix_spawnattr_setsigmask(attrs: *mut u8, signals: *const u8) -> i32;
+    pub fn posix_spawnattr_setsigdefault(attrs: *mut u8, signals: *const u8) -> i32;
+    pub fn posix_spawn(pid: *mut i32, program: *const u8, actions: *const u8, attrs: *const u8,
+        argv: *const *const u8, envp: *const *const u8) -> i32;
+    pub fn posix_spawnp(pid: *mut i32, program: *const u8, actions: *const u8, attrs: *const u8,
+        argv: *const *const u8, envp: *const *const u8) -> i32;
+    pub fn posix_spawn_file_actions_init(actions: *mut u8) -> i32;
+    pub fn posix_spawn_file_actions_destroy(actions: *mut u8) -> i32;
+    pub fn posix_spawn_file_actions_adddup2(actions: *mut u8, from: i32, to: i32) -> i32;
+    pub fn posix_spawn_file_actions_addopen(actions: *mut u8, fd: i32, path: *const u8,
+        flags: i32, mode: u32) -> i32;
+    pub fn posix_spawn_file_actions_addchdir_np(actions: *mut u8, path: *const u8) -> i32;
+    pub fn pidfd_open(pid: i32, flags: u32) -> i32;
+    pub fn pidfd_send_signal(fd: i32, signal: i32, info: *const u8, flags: u32) -> i32;
+    pub fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+    pub fn __errno_location() -> *mut i32;
+}
+
+pub(super) fn errno() -> isize {
+    // Read immediately on the calling thread, before any other libc call.
+    unsafe { -(*__errno_location() as isize) }
+}

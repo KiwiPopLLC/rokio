@@ -1,5 +1,5 @@
-//! All options here are four-byte Linux integers. The OS wrappers retain
-//! the individual names and level/option pairs required by Stage 0.
+//! The scalar options are four-byte Linux integers. The OS wrappers retain
+//! the individual names and level/option pairs required by the Rattle backend.
 use super::{unit, TcpSocket, TcpStream, TcpListener, UdpSocket};
 
 macro_rules! socket_option {
@@ -60,3 +60,93 @@ socket_option!(TcpStream, ttl, set_ttl, getsockopt_ip_ttl, setsockopt_ip_ttl, 0,
 socket_option!(UdpSocket, ttl, set_ttl, getsockopt_ip_ttl, setsockopt_ip_ttl, 0, 2);
 socket_option!(TcpSocket, recv_buffer_size, set_recv_buffer_size, getsockopt_rcvbuf, setsockopt_rcvbuf, 1, 8);
 socket_option!(TcpSocket, send_buffer_size, set_send_buffer_size, getsockopt_sndbuf, setsockopt_sndbuf, 1, 7);
+socket_flag!(TcpSocket, reuseport, set_reuseport, getsockopt_reuseport, setsockopt_reuseport, 1, 15);
+socket_flag!(TcpStream, quickack, set_quickack, getsockopt_quickack, setsockopt_quickack, 6, 12);
+socket_flag!(TcpStream, keepalive, set_keepalive, getsockopt_keepalive, setsockopt_keepalive, 1, 9);
+socket_option!(TcpStream, keepidle, set_keepidle, getsockopt_keepidle, setsockopt_keepidle, 6, 4);
+socket_option!(TcpStream, keepintvl, set_keepintvl, getsockopt_keepintvl, setsockopt_keepintvl, 6, 5);
+socket_option!(TcpStream, keepcnt, set_keepcnt, getsockopt_keepcnt, setsockopt_keepcnt, 6, 6);
+socket_option!(TcpStream, user_timeout, set_user_timeout, getsockopt_user_timeout, setsockopt_user_timeout, 6, 18);
+
+use crate::time::Duration;
+use core::Option;
+use core::Option::{Some, None};
+
+#[repr(C)]
+#[derive(Drop)]
+struct Linger { enabled: i32, seconds: i32 }
+
+macro_rules! linger {
+    ($ty:ident) => {
+        impl $ty {
+            pub fn linger(&self) -> Result<Option<Duration>, isize> {
+                let mut value = Linger { enabled: 0, seconds: 0 };
+                let mut len = 8u32;
+                // Linux SO_LINGER writes two native ints and updates socklen_t.
+                let rc = unsafe {
+                    os::getsockopt_linger(self.socket.fd, 1, 13, &raw mut value as *mut u8, &raw mut len as *mut u8)
+                };
+                if rc < 0 { return Err(rc); }
+                if len != 8 || value.seconds < 0 { return Err(-22); }
+                if value.enabled == 0 { return Ok(None); }
+                Ok(Some(Duration::from_secs(value.seconds as u64)))
+            }
+
+            pub fn set_zero_linger(&self) -> Result<(), isize> {
+                self.set_linger(Some(Duration::from_secs(0)))
+            }
+
+            pub fn set_linger(&self, duration: Option<Duration>) -> Result<(), isize> {
+                let mut value = Linger { enabled: 0, seconds: 0 };
+                if let Some(d) = duration {
+                    if d.as_secs() > 2147483647 { return Err(-22); }
+                    value.enabled = 1;
+                    value.seconds = d.as_secs() as i32;
+                }
+                // The kernel copies the two ints before this local expires.
+                unit(unsafe { os::setsockopt_linger(self.socket.fd, 1, 13, &raw const value as *const u8, 8) })
+            }
+        }
+    };
+}
+linger!(TcpSocket);
+linger!(TcpStream);
+
+socket_flag!(UdpSocket, multicast_loop_v4, set_multicast_loop_v4, getsockopt_ip_multicast_loop, setsockopt_ip_multicast_loop, 0, 34);
+socket_flag!(UdpSocket, multicast_loop_v6, set_multicast_loop_v6, getsockopt_ipv6_multicast_loop, setsockopt_ipv6_multicast_loop, 41, 19);
+socket_option!(UdpSocket, multicast_ttl_v4, set_multicast_ttl_v4, getsockopt_ip_multicast_ttl, setsockopt_ip_multicast_ttl, 0, 33);
+
+// Linux ip_mreq takes two network-order addresses. ipv6_mreq ends
+// with a native-endian interface index. Keep both requests on the stack.
+#[repr(C)]
+#[derive(Drop)]
+struct GroupV4 { group: [u8; 4], interface: [u8; 4] }
+#[repr(C)]
+#[derive(Drop)]
+struct GroupV6 { group: [u8; 16], interface: u32 }
+
+impl UdpSocket {
+    pub fn join_multicast_v4(&self, multiaddr: [u8; 4], interface: [u8; 4]) -> Result<(), isize> {
+        let req = GroupV4 { group: multiaddr, interface };
+        // The kernel copies the eight initialized bytes during this call.
+        unit(unsafe { os::setsockopt_ip_add_membership(self.socket.fd, 0, 35, &raw const req as *const u8, 8) })
+    }
+
+    pub fn leave_multicast_v4(&self, multiaddr: [u8; 4], interface: [u8; 4]) -> Result<(), isize> {
+        let req = GroupV4 { group: multiaddr, interface };
+        // Same live ip_mreq layout as join_multicast_v4.
+        unit(unsafe { os::setsockopt_ip_drop_membership(self.socket.fd, 0, 36, &raw const req as *const u8, 8) })
+    }
+
+    pub fn join_multicast_v6(&self, multiaddr: &[u8; 16], interface: u32) -> Result<(), isize> {
+        let req = GroupV6 { group: *multiaddr, interface };
+        // The kernel copies all twenty initialized bytes during this call.
+        unit(unsafe { os::setsockopt_ipv6_add_membership(self.socket.fd, 41, 20, &raw const req as *const u8, 20) })
+    }
+
+    pub fn leave_multicast_v6(&self, multiaddr: &[u8; 16], interface: u32) -> Result<(), isize> {
+        let req = GroupV6 { group: *multiaddr, interface };
+        // Same live ipv6_mreq layout as join_multicast_v6.
+        unit(unsafe { os::setsockopt_ipv6_drop_membership(self.socket.fd, 41, 21, &raw const req as *const u8, 20) })
+    }
+}

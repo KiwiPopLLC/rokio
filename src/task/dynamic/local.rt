@@ -1,0 +1,188 @@
+//! Local tasks belong to a set, independent of any particular block_on.
+//! Only a scoped poll installs a pointer to the currently borrowed set.
+use super::{Header, Job, JoinHandle, Task, Id, Signal};
+use core::{UnsafeCell, Wait, mem};
+use crate::future::merge;
+
+#[derive(Drop)]
+struct List { head: *mut Header, tail: *mut Header, len: usize, polling: bool }
+
+pub struct LocalSet {
+    list: UnsafeCell<List>,
+    wake: Signal,
+    id: crate::runtime::Id,
+}
+
+#[thread_local]
+static ACTIVE: core::ThreadLocal<*const LocalSet>;
+
+pub fn spawn_local<F: Future + Drop + 'static>(future: F) -> JoinHandle<F::Output>
+    where F::Output: Drop + 'static {
+    // ACTIVE is only set during synchronous polls and restored before
+    // returning to the runtime, including when a nested set finishes.
+    let p = unsafe { *ACTIVE.get_or_init(0 as *const LocalSet) };
+    if mem::addr(p) == 0 { return super::failed(Id { value: 0 }, -6); }
+    unsafe { (&*p).spawn_local(future) }
+}
+
+// Ordinary runtime jobs never enter a local queue.
+pub(super) fn unused(p: *mut Header, wait: &mut Wait, closing: bool) -> bool { false }
+
+fn poll_local<F: Future + Drop>(p: *mut Header, wait: &mut Wait, closing: bool) -> bool
+    where F::Output: Drop {
+    let job = p as *mut Job<F, F::Output>;
+    // The set retains its queue reference until after this call. The
+    // frame stays pinned in its original mapping. Unlike driver jobs, all
+    // interests belong to the enclosing future and expire on each poll.
+    unsafe {
+        let frame = mem::pin_unchecked(&mut (*job).frame);
+        if !closing && !(*p).abort {
+            if let Task::Live(ref pin mut future, _) = *frame {
+                let scope = crate::task::coop::budget();
+                match F::poll(future, &mut Context(wait)) {
+                    Poll::Pending => return false,
+                    Poll::Ready(value) => if (*p).attached { (*job).shared.output = Ok(value); },
+                }
+            }
+        }
+        *frame = Task::Complete;
+        *wait = Wait::Dormant;
+        if let Err(code) = super::complete::<F, F::Output>(job) { *wait = Wait::Failed(code); }
+    }
+    true
+}
+
+impl LocalSet {
+    pub fn new() -> Result<Self, isize> {
+        let wake = match Signal::new() { Ok(v) => v, Err(e) => return Err(e) };
+        let list = List { head: 0 as *mut Header, tail: 0 as *mut Header, len: 0, polling: false };
+        Ok(LocalSet { list: UnsafeCell::new(list), wake, id: crate::runtime::Id::new() })
+    }
+
+    pub fn id(&self) -> crate::runtime::Id { self.id }
+
+    pub fn spawn_local<F: Future + Drop + 'static>(&self, future: F) -> JoinHandle<F::Output>
+        where F::Output: Drop + 'static {
+        let id = match super::next_id() { Ok(v) => v, Err(e) => return super::failed(e.id, e.code) };
+        let (p, mut header, signal) = match super::allocate::<F, F::Output>(
+            id, super::async_step::<F>, super::cancel_async,
+        ) { Ok(v) => v, Err(e) => return super::failed(id, e) };
+        header.local_fd = self.wake.descriptor() as isize;
+        header.local_poll = poll_local::<F>;
+        let handle = super::initialize(p, header, signal, future);
+        self.push(p as *mut Header);
+        self.wake.set(true);
+        handle
+    }
+
+    pub fn run_until<F: Future + Drop>(&self, future: F) -> RunUntil<'_, F> {
+        RunUntil { set: self, future }
+    }
+
+    pub fn block_on<G: crate::runtime::Tasks + Drop, F: Future + Drop>(
+        &self, runtime: crate::Runtime<G>, future: F,
+    ) -> Result<F::Output, isize> { runtime.block_on(self.run_until(future)) }
+
+    // Queue operations are synchronous. No list borrow spans a user
+    // callback, including frame or output destruction.
+    fn push(&self, p: *mut Header) {
+        unsafe {
+            let list = &mut *self.list.get();
+            (*p).next = 0 as *mut Header;
+            if list.len == 0 { list.head = p; } else { (*list.tail).next = p; }
+            list.tail = p;
+            list.len += 1;
+        }
+    }
+
+    fn pop(&self) -> *mut Header {
+        unsafe {
+            let list = &mut *self.list.get();
+            let p = list.head;
+            list.head = (*p).next;
+            list.len -= 1;
+            if list.len == 0 { list.tail = 0 as *mut Header; }
+            p
+        }
+    }
+
+    fn len(&self) -> usize { unsafe { (*self.list.get()).len } }
+
+    fn tick(&self, wait: &mut Wait, closing: bool) {
+        let mut left = self.len();
+        while left > 0 {
+            let p = self.pop();
+            let mut child = Wait::Dormant;
+            // This job is unlinked and uniquely scheduled until requeued.
+            let previous = super::switch_id(unsafe { (*p).id });
+            let run = unsafe { (*p).local_poll };
+            if run(p, &mut child, closing) { super::release(p); }
+            else { self.push(p); }
+            super::switch_id(previous);
+            *wait = merge(wait, &child);
+            left -= 1;
+        }
+    }
+
+    fn begin(&self) -> Result<*const LocalSet, isize> {
+        // A nested poll may drive a different set, never this same list.
+        unsafe {
+            if (*self.list.get()).polling { return Err(-35); }
+            if let Err(e) = self.wake.set(false) { return Err(e); }
+            (*self.list.get()).polling = true;
+            Ok(mem::replace(&mut *ACTIVE.get_or_init(0 as *const LocalSet), &raw const *self))
+        }
+    }
+
+    fn leave(&self, previous: *const LocalSet) {
+        unsafe {
+            *ACTIVE.get_or_init(0 as *const LocalSet) = previous;
+            (*self.list.get()).polling = false;
+        }
+    }
+
+    fn drain(&self, cx: &mut Context<'_>) -> Poll<()> {
+        let previous = match self.begin() {
+            Ok(v) => v, Err(e) => { *cx.0 = Wait::Failed(e); return Poll::Pending; }
+        };
+        let mut wait = Wait::Io(self.wake.descriptor(), 1);
+        self.tick(&mut wait, false);
+        self.leave(previous);
+        if self.len() == 0 { return Poll::Ready(()); }
+        *cx.0 = wait;
+        Poll::Pending
+    }
+}
+
+impl Drop for LocalSet {
+    fn drop(&mut self) { self.tick(&mut Wait::Dormant, true); }
+}
+
+impl Future for LocalSet {
+    type Output = ();
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<()> { self.drain(cx) }
+    fn finish(pin self) {}
+}
+
+#[derive(Drop)]
+pub struct RunUntil<'a, F> { set: &'a LocalSet, pin future: F }
+
+impl<'a, F: Future + Drop> Future for RunUntil<'a, F> {
+    type Output = F::Output;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<F::Output> {
+        let previous = match self.set.begin() {
+            Ok(v) => v, Err(e) => { *cx.0 = Wait::Failed(e); return Poll::Pending; }
+        };
+        let mut root = Wait::Dormant;
+        if let Poll::Ready(value) = self.future.poll(&mut Context(&mut root)) {
+            self.set.leave(previous);
+            return Poll::Ready(value);
+        }
+        let mut wait = merge(&root, &Wait::Io(self.set.wake.descriptor(), 1));
+        self.set.tick(&mut wait, false);
+        self.set.leave(previous);
+        *cx.0 = wait;
+        Poll::Pending
+    }
+    fn finish(pin self) {}
+}

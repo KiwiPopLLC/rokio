@@ -1,0 +1,147 @@
+//! Each listener owns a nonblocking signalfd and a local eventfd. A
+//! signalfd read consumes the kernel notification for the entire process.
+//! Wake the other subscribers even if their task has not been polled yet.
+use core::{Option, Wait};
+use core::Option::Some;
+use crate::net::unix::pipe::OwnedFd;
+use crate::sync::Signal as Wake;
+
+#[derive(Copy, Drop)]
+pub struct SignalKind(i32);
+
+impl SignalKind {
+    pub const fn from_raw(number: i32) -> Self { Self(number) }
+    pub const fn as_raw_value(&self) -> i32 { self.0 }
+    pub const fn hangup() -> Self { Self(1) }
+    pub const fn interrupt() -> Self { Self(2) }
+    pub const fn quit() -> Self { Self(3) }
+    pub const fn user_defined1() -> Self { Self(10) }
+    pub const fn user_defined2() -> Self { Self(12) }
+    pub const fn terminate() -> Self { Self(15) }
+    pub const fn window_change() -> Self { Self(28) }
+
+    fn mask(&self) -> Result<u64, isize> {
+        // The bootstrap Linux ABI permits only bits in 0x08004a07.
+        match self.0 {
+            1 | 2 | 3 | 10 | 12 | 15 | 28 => Ok(1u64 << ((self.0 - 1) as u32)),
+            1..=64 => Err(-95),
+            _ => Err(-22),
+        }
+    }
+}
+
+#[derive(Copy, Drop)]
+struct Entry { number: i32, wake: u32, pending: bool }
+const EMPTY: Entry = Entry { number: 0, wake: 0, pending: false };
+
+#[derive(Copy, Drop)]
+struct Registry { entries: [Entry; 32], blocked: u64 }
+#[thread_local]
+static LOCAL: core::ThreadLocal<Registry>;
+
+fn local() -> *mut Registry {
+    // Synchronous access on the current driver only. No borrow survives
+    // a suspension, callback or dispatch to a different native thread.
+    unsafe { LOCAL.get_or_init(Registry { entries: [EMPTY; 32], blocked: 0 }) }
+}
+
+/// Signal bits installed by the current driver thread, including dropped
+/// listeners. The optional process adapter clears these bits in children.
+pub fn blocked_mask() -> u64 { unsafe { (*local()).blocked } }
+
+pub struct Signal { fd: OwnedFd, wake: Wake, slot: usize }
+
+impl Drop for Signal {
+    fn drop(&mut self) {
+        // Clear the registration before either owned descriptor closes.
+        unsafe { (*local()).entries[self.slot] = EMPTY; }
+    }
+}
+
+/// Register on the driver before starting other threads. Linux leaves
+/// the signal blocked on this native thread after the final listener drops.
+pub fn signal(kind: SignalKind) -> Result<Signal, isize> {
+    let mask = match kind.mask() { Ok(m) => m, Err(e) => return Err(e) };
+    // A pre-existing worker would still be eligible for the signal's
+    // default action. New workers inherit masks installed before spawn.
+    if blocked_mask() & mask == 0 && crate::task::blocking::snapshot().0 != 0 {
+        return Err(-16);
+    }
+    let mut slot = 0usize;
+    let registry = local();
+    while slot < 32 {
+        if unsafe { (*registry).entries[slot].number } == 0 { break; }
+        slot += 1;
+    }
+    if slot == 32 { return Err(-28); }
+    let wake = match Wake::new() { Ok(w) => w, Err(e) => return Err(e) };
+    // Both syscalls read the same live eight-byte Linux kernel sigset.
+    // Create the new descriptor with SFD_NONBLOCK | SFD_CLOEXEC first
+    // so allocation failure does not change the thread's signal mask.
+    let set = &raw const mask as *const u8;
+    let n = unsafe { os::signalfd4(4294967295, set, 8, 526336) };
+    if n < 0 { return Err(n); }
+    // signalfd4(-1, ...) returned a fresh descriptor. Transfer it once.
+    let fd = unsafe { OwnedFd::from_raw_fd(n as u32) };
+    let rc = unsafe { os::rt_sigprocmask_block(0, set, 0, 8) };
+    if rc < 0 { return Err(rc); }
+    let entry = Entry { number: kind.0, wake: wake.descriptor(), pending: false };
+    unsafe {
+        (*registry).blocked |= mask;
+        (*registry).entries[slot] = entry;
+    }
+    Ok(Signal { fd, wake, slot })
+}
+
+impl Signal {
+    pub fn recv(&mut self) -> Recv<'_> { Recv { listener: self } }
+
+    pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Result<Option<()>, isize>> {
+        let permit = match crate::task::coop::poll_proceed(cx) {
+            Poll::Ready(p) => p, Poll::Pending => return Poll::Pending,
+        };
+        let registry = local();
+        let entry = unsafe { (*registry).entries[self.slot] };
+        if entry.pending {
+            if let Err(e) = self.wake.set(false) { return Poll::Ready(Err(e)); }
+            unsafe { (*registry).entries[self.slot].pending = false; }
+            permit.made_progress();
+            return Poll::Ready(Ok(Some(())));
+        }
+        let fd = self.fd.as_raw_fd();
+        let mut info = [0u32; 32];
+        loop {
+            // Linux writes exactly one 128-byte signalfd_siginfo record.
+            let n = unsafe { os::read(fd, &raw mut info[0] as *mut u8, 128) };
+            if n == -4 { continue; }
+            if n == -11 {
+                *cx.0 = crate::future::merge(&Wait::Io(fd, 1), &Wait::Io(entry.wake, 1));
+                return Poll::Pending;
+            }
+            if n < 0 { return Poll::Ready(Err(n)); }
+            if n != 128 || info[0] != entry.number as u32 { return Poll::Ready(Err(-5)); }
+            break;
+        }
+        let mut i = 0usize;
+        while i < 32 {
+            let peer = unsafe { (*registry).entries[i] };
+            if i != self.slot && peer.number == entry.number && !peer.pending {
+                if let Err(e) = Wake::set_fd(peer.wake, true) { return Poll::Ready(Err(e)); }
+                unsafe { (*registry).entries[i].pending = true; }
+            }
+            i += 1;
+        }
+        permit.made_progress();
+        Poll::Ready(Ok(Some(())))
+    }
+}
+
+pub struct Recv<'a> { listener: &'a mut Signal }
+impl<'a> Drop for Recv<'a> { fn drop(&mut self) {} }
+impl<'a> Future for Recv<'a> {
+    type Output = Result<Option<()>, isize>;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.listener.poll_recv(cx)
+    }
+    fn finish(pin self) {}
+}

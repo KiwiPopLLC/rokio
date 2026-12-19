@@ -2,9 +2,14 @@
 use core::Wait;
 
 #[repr(C)]
+#[derive(Drop)]
 struct Timespec { seconds: u64, nanos: u64 }
 
-pub(crate) fn now() -> Result<u64, isize> {
+mod clock;
+pub use clock::{pause, resume, advance};
+pub(crate) use clock::{now, paused, jump, reset};
+
+pub(crate) fn real_now() -> Result<u64, isize> {
     let mut ts = Timespec { seconds: 0, nanos: 0 };
     // CLOCK_MONOTONIC writes one 16-byte Linux timespec.
     let rc = unsafe { os::clock_gettime(1, &raw mut ts as *mut u8) };
@@ -32,6 +37,9 @@ pub struct Duration { nanos: u64 }
 
 impl Duration {
     pub fn from_nanos(n: u64) -> Duration { Duration { nanos: n } }
+    pub fn from_micros(us: u64) -> Duration {
+        Duration { nanos: if us > MAX_TIME / 1000 { MAX_TIME } else { us * 1000 } }
+    }
     pub fn from_millis(ms: u64) -> Duration {
         Duration { nanos: if ms > MAX_TIME / 1000000 { MAX_TIME } else { ms * 1000000 } }
     }
@@ -39,6 +47,7 @@ impl Duration {
         Duration { nanos: if secs > MAX_TIME / 1000000000 { MAX_TIME } else { secs * 1000000000 } }
     }
     pub fn as_nanos(&self) -> u64 { self.nanos }
+    pub fn as_micros(&self) -> u64 { self.nanos / 1000 }
     pub fn as_millis(&self) -> u64 { self.nanos / 1000000 }
     pub fn as_secs(&self) -> u64 { self.nanos / 1000000000 }
     pub fn is_zero(&self) -> bool { self.nanos == 0 }

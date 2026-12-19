@@ -1,0 +1,50 @@
+use core::Option::{Some, None};
+use rokio::sync::{OnceCell, SetError};
+use rokio::time::{sleep, timeout};
+use rokio::future::join;
+
+async fn delayed() -> u32 { sleep(10000).await; 12 }
+async fn slow() -> u32 { sleep(20).await; 12 }
+async fn fast() -> u32 { 42 }
+async fn fail() -> Result<u32, u8> { Err(3) }
+async fn succeed() -> Result<u32, u8> { Ok(7) }
+
+async fn second(cell: &OnceCell<u32>) -> u8 {
+    if cell.initialized() { return 71; }
+    match cell.set(9) { Err(SetError::InitializingError(9)) => {}, _ => return 72 }
+    if *cell.get_or_init(fast).await != 42 { return 73; }
+    0
+}
+
+async fn checks() -> u8 {
+    let empty = OnceCell::<u32>::default();
+    let before = empty.clone();
+    empty.set(5);
+    if before.initialized() { return 161; }
+    match empty.clone().into_inner() { Some(5) => {}, _ => return 162 }
+    let mut cell = OnceCell::<u32>::new();
+    if cell.initialized() { return 60; }
+    match cell.get_or_try_init(fail).await { Err(3) => {}, _ => return 61 }
+    if cell.initialized() { return 62; }
+    match cell.get_or_try_init(succeed).await { Ok(v) => if *v != 7 { return 63; }, _ => return 64 }
+    match cell.set(10) { Err(e) => if !e.is_already_init_err() { return 65; }, _ => return 66 }
+    if *cell.get_or_init(fast).await != 7 { return 67; }
+    match cell.get_mut() { Some(v) => *v += 1, None => return 68 }
+    match cell.take() { Some(8) => {}, _ => return 69 }
+    let (first, rc) = join(timeout(10, cell.get_or_init(delayed)), second(&cell)).await;
+    if let Ok(_) = first { return 70; }
+    if rc != 0 { return rc; }
+    match cell.into_inner() { Some(42) => {}, _ => return 74 }
+    let shared = OnceCell::<u32>::const_new();
+    let (a, b) = join(shared.get_or_init(slow), shared.get_or_init(fast)).await;
+    if *a != 12 || *b != 12 { return 78; }
+    let fixed = OnceCell::const_new_with(5u32);
+    if *fixed.get_or_init(fast).await != 5 { return 79; }
+    let ready = OnceCell::new_with(Some(10u32));
+    match ready.get_or_try_init(fail).await { Ok(v) => if *v != 10 { return 75; }, _ => return 76 }
+    0
+}
+
+pub fn run() -> u8 {
+    match rokio::block_on(timeout(500, checks())) { Ok(Ok(n)) => n, _ => 77 }
+}
