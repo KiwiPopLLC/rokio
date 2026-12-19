@@ -1057,6 +1057,14 @@ input stalls, and returns -32 on a zero write. Cancellation leaves unsent
 input in the reader. The array-based writer requires a temporary copy of
 at most 256 bytes per poll. See [the adapter tests](tests/io/adapters.rt).
 
+### TLS client streams
+
+The [optional OpenSSL client](openssl/README.md) adds verified TLS,
+ALPN and channel binding over a nonblocking TCP stream. It is used by
+Rokio Postgres. `TcpStream::as_raw_fd()` borrows the socket descriptor
+for native adapters. The stream retains ownership. Keep it alive and
+leave the descriptor open and nonblocking.
+
 ### TCP socket controls
 
 `TcpSocket::set_reuseport` enables Linux port sharing before binding.

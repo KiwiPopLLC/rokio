@@ -1,0 +1,5 @@
+core bootstrap/core/lib.rt
+os bootstrap/os/lib.rt core
+rokio src/lib.rt core os
+rokio_openssl openssl/lib.rt core rokio
+app openssl/tests.rt core os rokio rokio_openssl

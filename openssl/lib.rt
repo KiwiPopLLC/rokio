@@ -1,0 +1,222 @@
+//! Nonblocking TLS client for Rokio TCP streams. OpenSSL owns the
+//! protocol state. Rokio owns the socket and all readiness waits.
+mod ffi;
+mod stream;
+use ffi::*;
+use core::mem::addr;
+use rokio::net::{IpAddr, TcpStream};
+
+#[derive(Drop)]
+pub enum Error {
+    InvalidName, InvalidPath, Alpn, Setup(u64), Verification(i64), Handshake(u64), Io(isize),
+}
+
+pub struct SslConnector { ctx: *mut u8 }
+impl Drop for SslConnector {
+    fn drop(&mut self) {
+        // Exactly one reference from SSL_CTX_new. SSL_new takes its own.
+        unsafe { SSL_CTX_free(self.ctx); }
+    }
+}
+
+struct Session { ssl: *mut u8 }
+impl Drop for Session {
+    fn drop(&mut self) {
+        // SSL_set_fd uses a non-owning BIO. TcpStream closes the descriptor.
+        unsafe { SSL_free(self.ssl); }
+    }
+}
+
+#[derive(Drop)]
+pub struct SslStream {
+    session: Session,
+    socket: TcpStream,
+    queued: [u8; 4096],
+    used: usize,
+    closed: bool,
+    failed: bool,
+}
+
+fn setup_error() -> Error { Error::Setup(unsafe { ERR_get_error() }) }
+
+fn dns<const N: usize>(name: &[u8; N]) -> bool {
+    let mut label = 0usize;
+    let mut alpha = false;
+    let mut i = 0usize;
+    while i < N {
+        let b = name[i];
+        if b == 46 {
+            if label == 0 || name[i - 1] == 45 { return false; }
+            label = 0;
+        } else {
+            if b >= 65 && b <= 90 || b >= 97 && b <= 122 { alpha = true; }
+            else if !(b >= 48 && b <= 57 || b == 45 && label != 0) { return false; }
+            label += 1;
+            if label > 63 { return false; }
+        }
+        i += 1;
+    }
+    alpha && label > 0 && name[N - 1] != 45
+}
+
+impl SslConnector {
+    fn context() -> Result<Self, Error> {
+        // Require peer verification and TLS 1.2 or later. Disable
+        // renegotiation. Moving a buffered write may change its address.
+        unsafe {
+            ERR_clear_error();
+            let ctx = SSL_CTX_new(TLS_client_method());
+            if addr(ctx) == 0 { return Err(setup_error()); }
+            let owner = SslConnector { ctx };
+            SSL_CTX_set_verify(ctx, 1, 0 as *const u8);
+            if SSL_CTX_ctrl(ctx, 123, 771, 0 as *mut u8) != 1 { return Err(setup_error()); }
+            if SSL_CTX_ctrl(ctx, 33, 2, 0 as *mut u8) & 2 == 0 { return Err(setup_error()); }
+            SSL_CTX_set_options(ctx, 1073741824);
+            Ok(owner)
+        }
+    }
+
+    pub fn new() -> Result<Self, Error> {
+        let owner = match Self::context() { Ok(c) => c, Err(e) => return Err(e) };
+        // The context is live and has no sessions yet.
+        if unsafe { SSL_CTX_set_default_verify_paths(owner.ctx) } != 1 { return Err(setup_error()); }
+        Ok(owner)
+    }
+
+    pub fn with_ca_file<const N: usize>(path: &[u8; N]) -> Result<Self, Error> {
+        if N == 0 || N > 4095 { return Err(Error::InvalidPath); }
+        let mut file = [0u8; 4096];
+        let mut i = 0usize;
+        while i < N {
+            if path[i] == 0 { return Err(Error::InvalidPath); }
+            file[i] = path[i];
+            i += 1;
+        }
+        let owner = match Self::context() { Ok(c) => c, Err(e) => return Err(e) };
+        // OpenSSL reads the terminated path synchronously and copies the roots.
+        if unsafe { SSL_CTX_load_verify_file(owner.ctx, &raw const file[0]) } != 1 { return Err(setup_error()); }
+        Ok(owner)
+    }
+
+    fn prepare<const N: usize>(&self, name: &[u8; N], socket: TcpStream) -> Result<SslStream, Error> {
+        if N == 0 || N > 253 { return Err(Error::InvalidName); }
+        let ip = match IpAddr::from_slice(name, N) { Ok(_) => true, Err(_) => false };
+        if !ip && !dns(name) { return Err(Error::InvalidName); }
+        let mut host = [0u8; 254];
+        let mut i = 0usize;
+        while i < N {
+            if name[i] == 0 { return Err(Error::InvalidName); }
+            host[i] = name[i];
+            i += 1;
+        }
+        // The connector owns ctx. Both the name checks and SNI copy their
+        // terminated inputs. IP literals use IP SANs and are never sent as SNI.
+        unsafe {
+            ERR_clear_error();
+            let ssl = SSL_new(self.ctx);
+            if addr(ssl) == 0 { return Err(setup_error()); }
+            let session = Session { ssl };
+            if SSL_set_fd(ssl, socket.as_raw_fd() as i32) != 1 { return Err(setup_error()); }
+            if ip {
+                let param = SSL_get0_param(ssl);
+                if addr(param) == 0 || X509_VERIFY_PARAM_set1_ip_asc(param, &raw const host[0]) != 1 {
+                    return Err(Error::InvalidName);
+                }
+            } else {
+                // Require a SAN and reject partial wildcard labels.
+                SSL_set_hostflags(ssl, 36);
+                if SSL_set1_host(ssl, &raw const host[0]) != 1
+                    || SSL_ctrl(ssl, 55, 0, &raw mut host[0]) != 1 { return Err(setup_error()); }
+            }
+            Ok(SslStream { session, socket, queued: [0u8; 4096], used: 0, failed: false, closed: false })
+        }
+    }
+
+    pub async fn connect<const N: usize>(&self, name: &[u8; N], socket: TcpStream) -> Result<SslStream, Error> {
+        self.handshake(name, socket, b"").await
+    }
+
+    /// Offer exactly one ALPN protocol and require it to be selected.
+    pub async fn connect_with_alpn<const N: usize, const P: usize>(&self, name: &[u8; N],
+        socket: TcpStream, protocol: &[u8; P]) -> Result<SslStream, Error> {
+        if P == 0 || P > 255 { return Err(Error::Alpn); }
+        self.handshake(name, socket, protocol).await
+    }
+
+    async fn handshake<const N: usize, const P: usize>(&self, name: &[u8; N],
+        socket: TcpStream, protocol: &[u8; P]) -> Result<SslStream, Error> {
+        let mut stream = match self.prepare(name, socket) { Ok(s) => s, Err(e) => return Err(e) };
+        let mut wire = [0u8; 256];
+        if P != 0 {
+            if P > 255 { return Err(Error::Alpn); }
+            wire[0] = P as u8;
+            let mut i = 0usize;
+            while i < P { wire[i + 1] = protocol[i]; i += 1; }
+            // The ALPN setter copies this length-prefixed protocol.
+            if unsafe { SSL_set_alpn_protos(stream.session.ssl, &raw const wire[0], (P + 1) as u32) } != 0 {
+                return Err(Error::Alpn);
+            }
+        }
+        loop {
+            // The exclusive stream owns ssl across readiness waits. Obtain
+            // SSL_get_error on the same thread before any further SSL calls.
+            let ssl = stream.session.ssl;
+            let result = unsafe {
+                ERR_clear_error();
+                let rc = SSL_connect(ssl);
+                if rc == 1 { 0 } else { SSL_get_error(ssl, rc) }
+            };
+            if result == 2 || result == 3 {
+                let ready = if result == 2 { stream.socket.readable().await } else { stream.socket.writable().await };
+                if let Err(e) = ready { return Err(Error::Io(e)); }
+            } else {
+                let verify = unsafe { SSL_get_verify_result(ssl) };
+                if verify != 0 { return Err(Error::Verification(verify)); }
+                if result != 0 { return Err(Error::Handshake(unsafe { ERR_get_error() })); }
+                if P != 0 {
+                    let mut selected = 0 as *const u8;
+                    let mut len = 0u32;
+                    // OpenSSL owns the selected bytes for this session.
+                    unsafe {
+                        SSL_get0_alpn_selected(ssl, &raw mut selected, &raw mut len);
+                        if len as usize != P || addr(selected) == 0 || memcmp(selected, &raw const wire[1], P) != 0 {
+                            return Err(Error::Alpn);
+                        }
+                    }
+                }
+                return Ok(stream);
+            }
+        }
+    }
+}
+
+impl SslStream {
+    /// RFC 5929 tls-server-end-point for a verified peer. Unsupported
+    /// signature algorithms have no binding. The buffer fits EVP_MAX_MD_SIZE.
+    pub fn tls_server_end_point(&self, out: &mut [u8; 64]) -> Result<usize, Error> {
+        let mut nid = 0i32;
+        let mut pk = 0i32;
+        let mut bits = 0i32;
+        let mut flags = 0u32;
+        let mut n = 0u32;
+        // SSL_get0 borrows the certificate until the session changes or
+        // is freed. The session remains borrowed throughout this call.
+        unsafe {
+            ERR_clear_error();
+            let cert = SSL_get0_peer_certificate(self.session.ssl);
+            if addr(cert) == 0 { return Err(setup_error()); }
+            if X509_get_signature_info(cert, &raw mut nid, &raw mut pk, &raw mut bits, &raw mut flags) != 1 {
+                return Ok(0);
+            }
+            let digest = match nid {
+                4 | 64 | 672 => EVP_sha256(),
+                673 => EVP_sha384(),
+                674 => EVP_sha512(),
+                675 => EVP_sha224(),
+                _ => return Ok(0),
+            };
+            if X509_digest(cert, digest, &raw mut out[0], &raw mut n) != 1 { return Err(setup_error()); }
+        }
+        Ok(n as usize)
+    }
+}

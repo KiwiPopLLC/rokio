@@ -32,6 +32,15 @@ guarded selection, mismatched results and fallback handlers. The
 [upstream macro tests](https://github.com/tokio-rs/tokio/blob/acee7320aab8c8c1a359dd3eb1b87d17b0e8d03a/tokio/tests/macros_join.rs)
 also exercise fairness and output ordering.
 
+## Optional TLS integration
+
+The [OpenSSL stream](openssl/README.md) exercises the TCP readiness
+and async I/O contracts used by tokio-openssl. In both TLS 1.2 and
+TLS 1.3 loopback tests the client canceled a handshake, read and flush,
+sent 2 MiB under backpressure, read a fragmented reply and distinguished
+close_notify from a truncated stream. It rejected missing ALPN and sent
+the expected SNI. The connector is a separate client-only adapter.
+
 ## Remaining differences
 
 * Inline concurrency macros accept up to 16 futures. Selection supports
