@@ -2,7 +2,7 @@
 //! resource is the kernel socket pair. No worker touches the async queue.
 use core::{mem, Wait};
 
-struct Endpoint { fd: u32 }
+pub(crate) struct Endpoint { pub(crate) fd: u32 }
 impl Drop for Endpoint {
     fn drop(&mut self) {
         // Each endpoint owns exactly one live descriptor.
@@ -21,6 +21,10 @@ unsafe fn run(p: *mut Job) {
     let sender = Endpoint { fd: unsafe { (*p).fd } };
     unsafe { mem::unmap_pages(p as *mut u8, 4096); }
     let result = work(input);
+    deliver(sender, result);
+}
+
+pub(crate) fn deliver(sender: Endpoint, result: u64) {
     loop {
         // One local u64 in a single packet. MSG_NOSIGNAL handles cancellation.
         let rc = unsafe { os::send(sender.fd, &raw const result as *const u8, 8, 16384, 0 as *const u8, 0) };
@@ -29,7 +33,7 @@ unsafe fn run(p: *mut Job) {
 }
 
 #[derive(Drop)]
-pub struct BlockingTask { receiver: Endpoint }
+pub struct BlockingTask { pub(crate) receiver: Endpoint }
 
 /// Safety: work must be thread-safe and independent of Rokio's driver,
 /// including its task queue. It may outlive the handle and the runtime.

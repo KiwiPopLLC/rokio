@@ -1,6 +1,6 @@
 # Rokio
 
-Rokio is a single-threaded async runtime for [Rattle](https://github.com/anthropics/rattle).
+Rokio is an async runtime for [Rattle](https://github.com/anthropics/rattle).
 Its first use case is a loopback TCP server that keeps serving other clients
 while one is idle or slow to read.
 
@@ -80,8 +80,27 @@ async fn parent() -> Result<u32, JoinError> {
   one event descriptor. The last handle can outlive the frame and retains
   this mapping. Join errors expose `raw_os_error()` for setup failures,
   including `-6` outside the running driver. Nested runtime entry returns
-  `-35`. This bootstrap supports one async driver per process. There is no
-  panic unwinding or cross-thread task submission.
+  `-35`. Each OS thread supports one active driver. There is no
+  panic unwinding. Driver-local handles cannot cross threads.
+
+### Running async jobs across threads
+
+`unsafe { runtime::MultiThread::new(count, factory) }` starts 1–16
+worker threads with independent task queues, epoll drivers and timers.
+The factory is a function pointer taking a u64 and returning a static
+future with u64 output. For example, see [the worker tests](tests/workers.rt).
+Call `pool.spawn(input)` to schedule a job round-robin. On success, await
+the returned handle for `Result<u64, isize>`. Each worker constructs and
+pins futures locally. It can start other jobs while earlier jobs await I/O.
+Nested `task::spawn` uses the same worker. Jobs never migrate or steal work.
+
+**Safety** The bootstrap core cannot check Send or Sync. The factory and
+its tasks must support concurrent execution on independent threads.
+Never transfer driver-local state or handles between workers.
+A submission uses a private reply socket pair. A full worker queue
+returns -11. Dropping a handle detaches the job. Dropping the pool
+closes submission sockets and lets the drivers drain accepted work.
+Await all handles before process exit if completion matters.
 
 ### Joining a group
 
@@ -126,15 +145,23 @@ The [TCP test](tests/net/main.rt) uses these paths together.
 | `task::spawn` | `spawn(future)`, `JoinHandle`, `AbortHandle`, `JoinError` | Runtime-owned tasks on the current thread |
 | `task::yield_now` | `yield_now().await` | Yield for one turn |
 | `time::sleep` | `sleep(ms).await` | A `Duration` or a `u32` count of milliseconds |
-| `net::TcpListener` | `bind(port).await`, `local_addr()`, `accept().await` | Numeric IPv4. Accept returns the stream alone |
+| `net::TcpListener` | `bind(port).await`, `local_addr()`, `accept().await` | Numeric IPv4 or IPv6. Accept returns the stream alone |
 | `net::TcpStream` | `connect(port).await`, `local_addr()` | A `u16` port selects the loopback endpoint |
-| `net::TcpSocket` | `new_v4`, `bind`, `listen`, `connect` | Configure options before connecting or listening |
+| `net::TcpSocket` | `new_v4`, `new_v6`, `bind`, `listen`, `connect` | Configure options before connecting or listening |
 | `net::UdpSocket` | `bind`, `connect`, `recv_from`, `send_to`, `recv`, `send`, `peek` | Each operation handles one datagram |
 | `io::AsyncReadExt` | `read`, `read_exact`, `take`, `chain` | Borrow a fixed array or compose owned readers |
 | `io::AsyncWriteExt` | `write`, `write_all`, `flush`, `shutdown` | Use an explicit length for the borrowed array prefix |
 
 Pass a `u16` for IPv4 loopback or use `SocketAddr::new([127u8, 0, 0, 1], port)`
-for a numeric IPv4 address. All examples and tests stay on loopback. Use `lookup_host` for explicit DNS resolution. IPv6 is unsupported. Pass zero to `TcpListener::bind` to request an available port. The resulting
+for a numeric IPv4 address. All examples and tests stay on loopback. For IPv6, use
+`SocketAddr::new_v6(bytes, port, scope_id)` with 16 network-order address
+bytes. TCP and UDP select the address family automatically. For an
+unconnected socket use `TcpSocket::new_v6()`. Inspect `is_ipv6()`,
+`ipv6()` and `scope_id()` before reading a peer. The legacy `ip()`
+returns four zero bytes on IPv6. Use `same_endpoint` for comparisons.
+`TcpStream::as_raw_fd` borrows the descriptor number for foreign APIs.
+Keep the stream alive and leave ownership and nonblocking mode intact.
+Pass zero to `TcpListener::bind` to request an available port. The resulting
 `local_addr()` gives a `SocketAddr` with `ip()` and `port()`. See the
 [echo server](examples/echo/main.rt) for four workers sharing a listener.
 The original `bind_loopback` (synchronous), `connect_loopback` and `local_port`
@@ -148,8 +175,8 @@ accepts one byte each turn.
 ### DNS and blocking work
 
 `net::lookup_host(b"db.example", 5432, resolver).await` accepts an explicit
-IPv4 DNS server as a `SocketAddr`. It returns the first direct A record with
-the requested port. Wrap it in `time::timeout` for a deadline. Cancellation
+IPv4 or IPv6 DNS server as a `SocketAddr`. It returns the first direct A record with
+the requested port. Use `lookup_host_v6` for AAAA. Wrap it in `time::timeout` for a deadline. Cancellation
 closes the connected UDP socket. Use a trusted resolver. DNS is unauthenticated.
 ASCII hostnames may contain up to 253 bytes, with 1–63 bytes per label and
 no final dot. Errors include invalid name (-22), absent answer (-2),
@@ -166,7 +193,7 @@ detaches the worker. The worker may finish after the runtime exits.
 
 **Safety** The callback must be thread-safe and cannot use driver state,
 including Rokio tasks, channels, locks or the runtime. Pass owned numeric
-values. Only the driver polls async tasks. There is no work stealing.
+values. Use `MultiThread` for jobs that need their own async driver.
 
 ### Inline concurrency
 
@@ -473,8 +500,9 @@ Set `manifest` to the desired test file before building.
 | [crates-select](crates-select) | Simultaneous socket waits, deadlines and reuse of canceled acceptors |
 | [crates-io](crates-io) | Partial reads and writes, EOF, flush, shutdown, adapters and copy |
 | [crates-net](crates-net) | Generic I/O, TCP acceptance and refusal |
+| [crates-workers](crates-workers) | Parallel drivers, nested spawning, concurrent timers and worker bounds |
 | [crates-blocking](crates-blocking) | Worker thread IDs and full-width results |
-| [crates-sockets](crates-sockets) | DNS loopback fixtures, TCP and UDP readiness, socket options, half-close and datagrams |
+| [crates-sockets](crates-sockets) | A and AAAA loopback fixtures, IPv4 and IPv6 TCP and UDP readiness, socket options, half-close and datagrams |
 | [crates-echo-test](crates-echo-test) | The real echo workers, an idle client, backpressure and 100 reconnects |
 | [crates-echo](crates-echo) | Four-worker loopback example. The first line is its port |
 

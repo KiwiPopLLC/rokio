@@ -1,5 +1,5 @@
-//! Runtime-owned tasks. The bootstrap executor has one thread and allows
-//! one active driver. No borrow of the queue spans user code, even Drop.
+//! Runtime-owned tasks. One driver and task queue per OS thread.
+//! No borrow of the queue spans user code, even Drop.
 use super::{task, Task};
 use crate::driver::Turn;
 use crate::sync::Signal;
@@ -48,6 +48,7 @@ struct Job<F, T> {
     pin frame: Task<F>,
 }
 
+#[derive(Drop)]
 struct Queue {
     head: *mut Header,
     tail: *mut Header,
@@ -59,10 +60,10 @@ struct Queue {
     completed: u64,
 }
 
-static CURRENT: UnsafeCell<Queue> = UnsafeCell::new(Queue {
-    head: 0 as *mut Header, tail: 0 as *mut Header, len: 0,
-    running: false, closing: false, changed: false, last: 0, completed: 0,
-});
+// Rattle thread locals are zero initialized. A zero Queue is idle with
+// no tasks, no pending notifications and null head and tail pointers.
+#[thread_local]
+static CURRENT: UnsafeCell<Queue>;
 
 pub(crate) fn enter() -> bool {
     let q = unsafe { &mut *CURRENT.get() };

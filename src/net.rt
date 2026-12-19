@@ -12,38 +12,81 @@ mod options;
 mod udp;
 pub use udp::UdpSocket;
 
-#[repr(C)]
-#[derive(Drop)]
-struct Address { family: u16, port: u16, ip: u32, padding: u64 }
-
-fn swap(port: u16) -> u16
-    ensures { result ≡ (port % 256) * 256 + port / 256 }
-{
-    (port % 256) * 256 + port / 256
-}
-
-/// A numeric IPv4 endpoint. The port is in host byte order.
+/// Numeric TCP or UDP endpoint. Ports and scope IDs are in host byte order.
 #[derive(Copy, Drop)]
-pub struct SocketAddr { ip: [u8; 4], port: u16 }
+pub struct SocketAddr { bytes: [u8; 16], port: u16, v6: bool, scope: u32 }
 
 impl SocketAddr {
-    pub fn new(ip: [u8; 4], port: u16) -> SocketAddr { SocketAddr { ip, port } }
-    pub fn ip(&self) -> [u8; 4] { self.ip }
+    pub fn new(ip: [u8; 4], port: u16) -> SocketAddr {
+        let mut bytes = [0u8; 16];
+        let mut i = 0usize;
+        while i < 4 { bytes[i] = ip[i]; i += 1; }
+        SocketAddr { bytes, port, v6: false, scope: 0 }
+    }
+    pub fn new_v6(bytes: [u8; 16], port: u16, scope: u32) -> SocketAddr {
+        SocketAddr { bytes, port, v6: true, scope }
+    }
+    pub fn is_ipv6(&self) -> bool { self.v6 }
+    pub fn scope_id(&self) -> u32 { self.scope }
+    /// Legacy IPv4 accessor. Check is_ipv6 before using an unknown peer.
+    pub fn ip(&self) -> [u8; 4] {
+        if self.v6 { return [0u8; 4]; }
+        [self.bytes[0], self.bytes[1], self.bytes[2], self.bytes[3]]
+    }
+    pub fn ipv6(&self) -> Result<[u8; 16], isize> {
+        if self.v6 { Ok(self.bytes) } else { Err(-97) }
+    }
     pub fn port(&self) -> u16 { self.port }
+    pub fn same_endpoint(&self, other: &SocketAddr) -> bool {
+        if self.v6 != other.v6 || self.port != other.port || self.scope != other.scope { return false; }
+        let mut i = 0usize;
+        while i < 16 {
+            if self.bytes[i] != other.bytes[i] { return false; }
+            i += 1;
+        }
+        true
+    }
+
+    pub fn with_port(mut self, port: u16) -> SocketAddr { self.port = port; self }
+
+    fn family(&self) -> u32 { if self.v6 { 10 } else { 2 } }
 
     fn native(&self) -> Address {
-        let bytes = self.ip;
-        let ip = (bytes[0] as u32) | ((bytes[1] as u32) << 8) | ((bytes[2] as u32) << 16)
-            | ((bytes[3] as u32) << 24);
-        Address { family: 2, port: swap(self.port), ip, padding: 0 }
+        let mut raw = [0u8; 28];
+        raw[0] = self.family() as u8;
+        raw[2] = (self.port / 256) as u8;
+        raw[3] = (self.port % 256) as u8;
+        let mut i = 0usize;
+        if self.v6 {
+            while i < 16 { raw[8 + i] = self.bytes[i]; i += 1; }
+            raw[24] = (self.scope & 255) as u8;
+            raw[25] = ((self.scope >> 8) & 255) as u8;
+            raw[26] = ((self.scope >> 16) & 255) as u8;
+            raw[27] = (self.scope >> 24) as u8;
+            Address { raw, len: 28 }
+        } else {
+            while i < 4 { raw[4 + i] = self.bytes[i]; i += 1; }
+            Address { raw, len: 16 }
+        }
     }
 
     fn from_native(raw: &[u8; 128], len: u32) -> Result<SocketAddr, isize> {
-        if len != 16 || raw[0] != 2 || raw[1] != 0 { return Err(-97); }
         let port = (raw[2] as u16) * 256 + raw[3] as u16;
+        if len == 28 && raw[0] == 10 && raw[1] == 0 {
+            let mut ip = [0u8; 16];
+            let mut i = 0usize;
+            while i < 16 { ip[i] = raw[8 + i]; i += 1; }
+            let scope = (raw[24] as u32) | ((raw[25] as u32) << 8)
+                | ((raw[26] as u32) << 16) | ((raw[27] as u32) << 24);
+            return Ok(SocketAddr::new_v6(ip, port, scope));
+        }
+        if len != 16 || raw[0] != 2 || raw[1] != 0 { return Err(-97); }
         Ok(SocketAddr::new([raw[4], raw[5], raw[6], raw[7]], port))
     }
 }
+
+#[derive(Drop)]
+struct Address { raw: [u8; 28], len: u32 }
 
 pub trait ToSocketAddrs {
     fn to_socket_addrs(self) -> SocketAddr;
@@ -62,15 +105,15 @@ fn unit(rc: isize) -> Result<(), isize> { if rc < 0 { Err(rc) } else { Ok(()) } 
 fn size(rc: isize) -> Result<usize, isize> { if rc < 0 { Err(rc) } else { Ok(rc as usize) } }
 
 impl Socket {
-    fn new(kind: u32) -> Result<Socket, isize> {
-        let fd = unsafe { os::socket(2, NONBLOCK_CLOEXEC | kind, 0) };
+    fn new(family: u32, kind: u32) -> Result<Socket, isize> {
+        let fd = unsafe { os::socket(family, NONBLOCK_CLOEXEC | kind, 0) };
         if fd < 0 { Err(fd) } else { Ok(Socket { fd: fd as u32 }) }
     }
 
     fn bind(&self, address: SocketAddr) -> Result<(), isize> {
         let addr = address.native();
-        // The borrowed object has the C layout of a complete IPv4 sockaddr_in.
-        unit(unsafe { os::bind(self.fd, &raw const addr as *const u8, 16) })
+        // The live array contains a complete sockaddr_in or sockaddr_in6.
+        unit(unsafe { os::bind(self.fd, &raw const addr.raw as *const u8, addr.len) })
     }
 
     fn address(&self, peer: bool) -> Result<SocketAddr, isize> {
@@ -176,7 +219,7 @@ impl Future for Readiness {
 }
 
 fn listen(address: SocketAddr) -> Result<TcpListener, isize> {
-    let sock = match TcpSocket::new_v4() { Ok(s) => s, Err(e) => return Err(e) };
+    let sock = match TcpSocket::open(address.family()) { Ok(s) => s, Err(e) => return Err(e) };
     if let Err(e) = sock.bind(address) { return Err(e); }
     sock.listen(128)
 }
@@ -186,7 +229,12 @@ pub struct TcpSocket { socket: Socket }
 
 impl TcpSocket {
     pub fn new_v4() -> Result<TcpSocket, isize> {
-        match Socket::new(1) { Ok(socket) => Ok(TcpSocket { socket }), Err(e) => Err(e) }
+        TcpSocket::open(2)
+    }
+    pub fn new_v6() -> Result<TcpSocket, isize> { TcpSocket::open(10) }
+
+    fn open(family: u32) -> Result<TcpSocket, isize> {
+        match Socket::new(family, 1) { Ok(socket) => Ok(TcpSocket { socket }), Err(e) => Err(e) }
     }
 
     pub fn bind<A: ToSocketAddrs>(&self, address: A) -> Result<(), isize> {
@@ -205,7 +253,7 @@ impl TcpSocket {
     pub async fn connect<A: ToSocketAddrs + Drop>(self, address: A) -> Result<TcpStream, isize> {
         let socket = self.socket;
         let addr = address.to_socket_addrs().native();
-        let rc = unsafe { os::connect(socket.fd, &raw const addr as *const u8, 16) };
+        let rc = unsafe { os::connect(socket.fd, &raw const addr.raw as *const u8, addr.len) };
         if rc == -115 {
             let ready = Readiness { fd: socket.fd, flags: WRITABLE };
             if let Err(e) = ready.await { return Err(e); }
@@ -227,6 +275,8 @@ impl TcpSocket {
 }
 
 impl TcpStream {
+    /// Borrowed Linux descriptor. The stream keeps ownership and nonblocking mode.
+    pub fn as_raw_fd(&self) -> u32 { self.socket.fd }
     pub fn local_addr(&self) -> Result<SocketAddr, isize> { self.socket.address(false) }
     pub fn peer_addr(&self) -> Result<SocketAddr, isize> { self.socket.address(true) }
 
@@ -235,7 +285,8 @@ impl TcpStream {
     }
 
     pub async fn connect<A: ToSocketAddrs + Drop>(address: A) -> Result<TcpStream, isize> {
-        let sock = match TcpSocket::new_v4() { Ok(s) => s, Err(e) => return Err(e) };
+        let address = address.to_socket_addrs();
+        let sock = match TcpSocket::open(address.family()) { Ok(s) => s, Err(e) => return Err(e) };
         sock.connect(address).await
     }
 
@@ -329,4 +380,4 @@ impl AsyncWrite for TcpStream {
 }
 
 mod dns;
-pub use dns::lookup_host;
+pub use dns::{lookup_host, lookup_host_v6};

@@ -62,5 +62,5 @@ impl<F: Future + Drop> Task<F> {
     }
 }
 
-mod blocking;
+pub(crate) mod blocking;
 pub use blocking::{spawn_blocking, BlockingTask};

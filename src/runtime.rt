@@ -95,3 +95,6 @@ impl<G: Tasks + Drop> Runtime<G> {
 pub fn block_on<F: Future + Drop>(root: F) -> Result<F::Output, isize> {
     Runtime::new().block_on(root)
 }
+
+mod workers;
+pub use workers::MultiThread;

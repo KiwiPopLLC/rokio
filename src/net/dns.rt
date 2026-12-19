@@ -1,4 +1,4 @@
-//! Single-question IPv4 DNS over a connected UDP socket.
+//! Single-question DNS over a connected UDP socket.
 use super::{SocketAddr, UdpSocket};
 
 fn question<const N: usize>(host: &[u8; N], packet: &mut [u8; 512]) -> Result<usize, isize> {
@@ -60,23 +60,45 @@ fn answer(query: &[u8; 512], end: usize, data: &[u8; 513], n: usize, port: u16)
         }
     }
     if i + 10 > n { return Err(-71); }
-    if short(data, i) != 1 || short(data, i + 2) != 1 { return Err(-95); }
+    let kind = query[end - 3] as usize;
+    if short(data, i) != kind || short(data, i + 2) != 1 { return Err(-95); }
+    if kind == 28 {
+        if short(data, i + 8) != 16 || i + 26 > n { return Err(-71); }
+        let mut bytes = [0u8; 16];
+        let mut j = 0usize;
+        while j < 16 { bytes[j] = data[i + 10 + j]; j += 1; }
+        return Ok(SocketAddr::new_v6(bytes, port, 0));
+    }
     if short(data, i + 8) != 4 || i + 14 > n { return Err(-71); }
     i += 10;
     Ok(SocketAddr::new([data[i], data[i + 1], data[i + 2], data[i + 3]], port))
 }
 
-/// Resolve the first direct A record using a caller-selected IPv4 resolver.
+/// Resolve the first direct A record using a caller-selected resolver.
 /// Apply time::timeout for a deadline. Dropping the future closes its socket.
 pub async fn lookup_host<const N: usize>(host: &[u8; N], port: u16, resolver: SocketAddr)
     -> Result<SocketAddr, isize> {
+    lookup(host, port, resolver, false).await
+}
+
+/// Resolve the first direct AAAA record. The resolver can use either family.
+pub async fn lookup_host_v6<const N: usize>(host: &[u8; N], port: u16, resolver: SocketAddr)
+    -> Result<SocketAddr, isize> {
+    lookup(host, port, resolver, true).await
+}
+
+async fn lookup<const N: usize>(host: &[u8; N], port: u16, resolver: SocketAddr, v6: bool)
+    -> Result<SocketAddr, isize> {
     let mut query = [0u8; 512];
     let len = match question(host, &mut query) { Ok(len) => len, Err(e) => return Err(e) };
+    if v6 { query[len - 3] = 28; }
     // Fill just the transaction ID. GRND_NONBLOCK keeps the driver responsive.
     let random = unsafe { os::getrandom(&raw mut query[0], 2, 1) };
     if random < 0 { return Err(random); }
     if random != 2 { return Err(-5); }
-    let mut socket = match UdpSocket::bind(SocketAddr::new([0, 0, 0, 0], 0)).await {
+    let any = if resolver.is_ipv6() { SocketAddr::new_v6([0u8; 16], 0, 0) }
+        else { SocketAddr::new([0, 0, 0, 0], 0) };
+    let mut socket = match UdpSocket::bind(any).await {
         Ok(s) => s, Err(e) => return Err(e),
     };
     if let Err(e) = socket.connect(resolver).await { return Err(e); }

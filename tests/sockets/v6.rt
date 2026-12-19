@@ -1,0 +1,26 @@
+use rokio::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+
+pub async fn check() -> u8 {
+    let mut ip = [0u8; 16];
+    ip[15] = 1;
+    let local = SocketAddr::new_v6(ip, 0, 0);
+    let a = match TcpListener::bind(local).await { Ok(v) => v, _ => return 90 };
+    let addr = match a.local_addr() { Ok(v) => v, _ => return 91 };
+    if !addr.is_ipv6() || addr.port() == 0 || addr.scope_id() != 0 { return 92; }
+    let mut sender = match TcpStream::connect(addr).await { Ok(v) => v, _ => return 93 };
+    let mut receiver = match a.accept().await { Ok(v) => v, _ => return 94 };
+    let peer = match receiver.peer_addr() { Ok(v) => v, _ => return 95 };
+    match peer.ipv6() { Ok(v) => if v[15] != 1 { return 96; }, _ => return 97 }
+    if let Err(_) = sender.write_all(b"v", 1).await { return 98; }
+    let mut buf = [0u8; 1];
+    match receiver.read(&mut buf).await { Ok(1) => if buf[0] != b'v' { return 99; }, _ => return 100 }
+    let mut x = match UdpSocket::bind(local).await { Ok(v) => v, _ => return 101 };
+    let mut y = match UdpSocket::bind(local).await { Ok(v) => v, _ => return 102 };
+    let dest = match y.local_addr() { Ok(v) => v, _ => return 103 };
+    match x.send_to(b"6", 1, dest).await { Ok(1) => {}, _ => return 104 }
+    let from = match y.recv_from(&mut buf).await { Ok((1, v)) => v, _ => return 105 };
+    if !from.is_ipv6() || buf[0] != b'6' { return 106; }
+    if let Err(_) = y.connect(from).await { return 107; }
+    match y.send(b"y", 1).await { Ok(1) => {}, _ => return 108 }
+    match x.recv(&mut buf).await { Ok(1) => if buf[0] == b'y' { 0 } else { 109 }, _ => 110 }
+}

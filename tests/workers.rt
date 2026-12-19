@@ -1,0 +1,31 @@
+use rokio::runtime::MultiThread;
+
+async fn nested(delay: u64) -> u64 {
+    rokio::time::sleep(delay as u32).await;
+    (unsafe { os::gettid() }) as u64
+}
+
+async fn work(input: u64) -> u64 {
+    let thread = (unsafe { os::gettid() }) as u64;
+    let child = rokio::spawn(nested(input));
+    match child.await { Ok(id) => if id == thread { id } else { 0 }, Err(_) => 0 }
+}
+
+async fn check() -> u8 {
+    // The factory and its children use only local timers and gettid.
+    if let Ok(_) = unsafe { MultiThread::new(0, work) } { return 1; }
+    if let Ok(_) = unsafe { MultiThread::new(17, work) } { return 2; }
+    let mut pool = match unsafe { MultiThread::new(2, work) } { Ok(v) => v, _ => return 3 };
+    let a = match pool.spawn(120) { Ok(v) => v, _ => return 4 };
+    let b = match pool.spawn(20) { Ok(v) => v, _ => return 5 };
+    let c = match pool.spawn(1) { Ok(v) => v, _ => return 6 };
+    // The same driver can run c while a awaits its child.
+    let first = match rokio::time::timeout(90, c).await { Ok(Ok(id)) => id, _ => return 7 };
+    let second = match b.await { Ok(id) => id, _ => return 8 };
+    if first == 0 || second == 0 || first == second || first == (unsafe { os::gettid() }) as u64 { return 9; }
+    match a.await { Ok(id) => if id == first { 0 } else { 10 }, _ => 11 }
+}
+
+fn main() -> u8 {
+    match rokio::block_on(rokio::time::timeout(2000, check())) { Ok(Ok(code)) => code, _ => 12 }
+}

@@ -1,0 +1,4 @@
+core bootstrap/core/lib.rt
+os bootstrap/os/lib.rt core
+rokio src/lib.rt core os
+app tests/workers.rt core os rokio

@@ -132,7 +132,7 @@ pub mod mem {
     }
 }
 
-// The scoped runtime has one thread. Queue state is borrowed only during
+// Each scoped driver has its own thread. Queue state is borrowed only during
 // synchronous steps. Access to protected data requires a live lock guard.
 #[lang = "unsafe_cell"]
 #[derive(Drop)]
