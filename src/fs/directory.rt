@@ -1,0 +1,127 @@
+//! A shared directory descriptor keeps relative metadata queries valid
+//! even after the iterator is dropped or its parent directory renamed.
+use super::{File, Metadata, CWD, decode, path};
+use crate::sync::shared::Shared;
+use crate::task::yield_now;
+use core::Option::{self, Some, None};
+
+#[derive(Drop)]
+struct Directory { file: File, prefix: [u8; 4096], len: usize }
+
+#[derive(Drop)]
+pub struct ReadDir {
+    directory: Shared<'static, Directory>,
+    buffer: [u8; 4096],
+    pos: usize,
+    end: usize,
+    eof: bool,
+}
+
+#[derive(Drop)]
+pub struct DirEntry {
+    directory: Shared<'static, Directory>,
+    name: [u8; 256],
+    len: usize,
+    ino: u64,
+    kind: u8,
+}
+
+#[derive(Copy, Drop)]
+pub struct FileType(u8);
+
+impl FileType {
+    pub fn is_dir(&self) -> bool { self.0 == 4 }
+    pub fn is_file(&self) -> bool { self.0 == 8 }
+    pub fn is_symlink(&self) -> bool { self.0 == 10 }
+}
+
+impl Metadata {
+    pub fn file_type(&self) -> FileType { FileType((self.mode >> 12) as u8) }
+    pub fn ino(&self) -> u64 { self.ino }
+}
+
+pub async fn read_dir<const N: usize>(name: &[u8; N]) -> Result<ReadDir, isize> {
+    yield_now().await;
+    let prefix = match path(name) { Ok(v) => v, Err(e) => return Err(e) };
+    // O_DIRECTORY | O_CLOEXEC. path validated the full terminated prefix.
+    let fd = unsafe { os::openat(CWD, &raw const prefix[0], 65536 | 524288, 0, N + 1) };
+    if fd < 0 { return Err(fd); }
+    let file = File { fd: fd as u32, ready: false };
+    let directory = match Shared::owned(Directory { file, prefix, len: N }) {
+        Ok(d) => d, Err(e) => return Err(e),
+    };
+    Ok(ReadDir { directory, buffer: [0u8; 4096], pos: 0, end: 0, eof: false })
+}
+
+impl ReadDir {
+    pub async fn next_entry(&mut self) -> Result<Option<DirEntry>, isize> {
+        // Cancellation at a yield never advances past a visible entry.
+        while !self.eof {
+            if self.pos == self.end {
+                yield_now().await;
+                // Linux writes at most the supplied buffer length.
+                let n = unsafe { os::getdents64(self.directory.file.fd, &raw mut self.buffer[0], 4096) };
+                if n == -4 { continue; }
+                if n < 0 { return Err(n); }
+                if n > 4096 { return Err(-5); }
+                if n == 0 { self.eof = true; return Ok(None); }
+                self.pos = 0;
+                self.end = n as usize;
+            }
+            // linux_dirent64 has a 19-byte header and a terminated name.
+            let start = self.pos;
+            if self.end - start < 20 { return Err(-5); }
+            let size = self.buffer[start + 16] as usize + 256 * self.buffer[start + 17] as usize;
+            if size < 20 || size > self.end - start { return Err(-5); }
+            self.pos += size;
+            let mut name = [0u8; 256];
+            let mut len = 0usize;
+            let first = start + 19;
+            while first + len < self.pos && self.buffer[first + len] != 0 {
+                if len == 255 { return Err(-36); }
+                name[len] = self.buffer[first + len];
+                len += 1;
+            }
+            if len == 0 || first + len == self.pos { return Err(-5); }
+            if name[0] == b'.' && (len == 1 || (len == 2 && name[1] == b'.')) { continue; }
+            let mut ino = 0u64;
+            let mut i = start + 8;
+            while i > start { i -= 1; ino = (ino << 8) | self.buffer[i] as u64; }
+            return Ok(Some(DirEntry { directory: self.directory.clone(), name, len, ino,
+                kind: self.buffer[start + 18] }));
+        }
+        Ok(None)
+    }
+}
+
+impl DirEntry {
+    pub fn ino(&self) -> u64 { self.ino }
+    pub fn file_name(&self) -> (&[u8; 256], usize) { (&self.name, self.len) }
+
+    pub fn path<const M: usize>(&self, out: &mut [u8; M]) -> Result<usize, isize> {
+        let n = self.directory.len;
+        let sep = n > 0 && self.directory.prefix[n - 1] != b'/';
+        let offset = if sep { n + 1 } else { n };
+        if offset + self.len > M { return Err(-36); }
+        let mut i = 0usize;
+        while i < n { out[i] = self.directory.prefix[i]; i += 1; }
+        if sep { out[n] = b'/'; }
+        i = 0;
+        while i < self.len { out[offset + i] = self.name[i]; i += 1; }
+        Ok(offset + self.len)
+    }
+
+    pub async fn metadata(&self) -> Result<Metadata, isize> {
+        yield_now().await;
+        let mut stat = [0u8; 144];
+        // AT_SYMLINK_NOFOLLOW. name includes a NUL, stat holds the Linux x86-64 layout.
+        let rc = unsafe { os::newfstatat(self.directory.file.fd, &raw const self.name[0],
+            &raw mut stat[0], 256, self.len + 1) };
+        decode(&stat, rc)
+    }
+
+    pub async fn file_type(&self) -> Result<FileType, isize> {
+        if self.kind != 0 { return Ok(FileType(self.kind)); }
+        match self.metadata().await { Ok(m) => Ok(m.file_type()), Err(e) => Err(e) }
+    }
+}

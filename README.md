@@ -790,3 +790,16 @@ notification handle for tasks on the same driver. Move a clone into
 borrow. Borrowed and owned waiters share the 32 registration slots and
 one stored permit. Dropping a selected waiter reassigns a single wake.
 Broadcasts cover futures already created, even before their first poll.
+
+### Directory entries
+
+`fs::read_dir(path).await` opens a Linux directory. Call
+`next_entry().await` until `Ok(None)`. The iterator skips dot and dot-dot
+and preserves filesystem order. It yields before each 4096-byte refill.
+Dropping a pending read leaves the next visible entry available.
+Each `DirEntry` shares the open descriptor and can still call
+`metadata().await` after the iterator is dropped. Both metadata and
+`file_type().await` describe the link itself for symlinks. Use
+`file_name()` for raw bytes and length (up to 255 bytes), `ino()` for
+the inode, or `path(&mut out)` for a joined path. A short path buffer
+returns -36 without changing it. Filesystem calls run on the driver.

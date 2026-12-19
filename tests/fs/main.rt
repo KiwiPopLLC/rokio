@@ -108,7 +108,7 @@ async fn links() -> u8 {
     if let Err(_) = fs::remove_file(src).await { return 60; }
     match fs::try_exists(soft).await { Ok(false) => {}, _ => return 61 }
     match fs::try_exists(hard).await { Ok(true) => {}, _ => return 62 }
-    0
+    entries().await
 }
 
 async fn buffered() -> u8 {
@@ -134,4 +134,46 @@ async fn buffered() -> u8 {
     match reader.read(&mut pair).await { Ok(1) => {}, _ => return 84 }
     if pair[0] != 89 { return 85; }
     match reader.read(&mut pair).await { Ok(0) => 0, _ => 86 }
+}
+
+async fn entries() -> u8 {
+    use core::Option::{Some, None};
+    match fs::read_dir(b".rokio-fs-test/a/b/hard").await { Err(-20) => {}, _ => return 87 }
+    match fs::read_dir(b".rokio-fs-test/a/b/src").await { Err(-2) => {}, _ => return 88 }
+    let mut dir = match fs::read_dir(b".rokio-fs-test/a/b/").await { Ok(d) => d, _ => return 89 };
+    let mut seen = 0u8;
+    loop {
+        let item = match dir.next_entry().await {
+            Ok(Some(e)) => e, Ok(None) => break, _ => return 90,
+        };
+        let (name, len) = item.file_name();
+        let mut path = [0u8; 32];
+        let n = match item.path(&mut path) { Ok(n) => n, _ => return 91 };
+        let prefix = b".rokio-fs-test/a/b/";
+        if n != 19 + len { return 92; }
+        let mut i = 0usize;
+        while i < 19 { if path[i] != prefix[i] { return 93; } i += 1; }
+        while i < n { if path[i] != name[i - 19] { return 94; } i += 1; }
+        let mut small = [1u8; 2];
+        match item.path(&mut small) { Err(-36) => {}, _ => return 95 }
+        if small[0] != 1 { return 96; }
+        let kind = match item.file_type().await { Ok(k) => k, _ => return 97 };
+        let meta = match item.metadata().await { Ok(m) => m, _ => return 98 };
+        if item.ino() != meta.ino() { return 99; }
+        if kind.is_symlink() && meta.is_symlink() && name[0] == b's' && len == 4 { seen |= 1; }
+        else if kind.is_file() && meta.is_file() && name[0] == b'h' && len == 4 { seen |= 2; }
+        else if kind.is_file() && meta.is_file() && name[0] == b'd' && len == 3 { seen |= 4; }
+        else { return 100; }
+    }
+    if seen != 7 { return 101; }
+    match dir.next_entry().await { Ok(None) => {}, _ => return 102 }
+    let child = {
+        let mut parent = match fs::read_dir(b".rokio-fs-test/a").await { Ok(d) => d, _ => return 103 };
+        match parent.next_entry().await { Ok(Some(e)) => e, _ => return 104 }
+    };
+    match child.metadata().await { Ok(m) => if !m.file_type().is_dir() { return 105; }, _ => return 106 }
+    let mut full = [0u8; 19];
+    match child.path(&mut full) { Ok(18) => {}, _ => return 107 }
+    if full[16] != b'/' || full[17] != b'b' { return 108; }
+    0
 }

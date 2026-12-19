@@ -48,7 +48,7 @@ pub use lock::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 pub use lock::{OwnedMutex, OwnedMutexGuard, OwnedRwLock, OwnedRwLockReadGuard, OwnedRwLockWriteGuard};
 pub mod mpsc;
 pub mod oneshot;
-mod shared;
+pub(crate) mod shared;
 mod subscribers;
 pub mod watch;
 pub mod broadcast;

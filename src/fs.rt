@@ -391,3 +391,6 @@ impl crate::io::AsyncSeek for File {
         Poll::Ready(if rc < 0 { Err(rc) } else { Ok(rc as u64) })
     }
 }
+
+mod directory;
+pub use directory::{read_dir, ReadDir, DirEntry, FileType};
