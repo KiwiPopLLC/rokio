@@ -1,0 +1,60 @@
+use rokio::io::{AsyncRead, AsyncWrite, AsyncBufRead, AsyncReadExt, AsyncWriteExt, AsyncBufReadExt,
+    AsyncSeekExt, SeekFrom, BufReader, BufStream, repeat, empty, copy_buf, duplex};
+use super::Writer;
+
+#[derive(Drop)]
+struct Interrupt { ready: bool }
+
+impl AsyncRead for Interrupt {
+    fn poll_read<const N: usize>(&mut self, _cx: &mut Context<'_>, buf: &mut [u8; N])
+        -> Poll<Result<usize, isize>> {
+        self.ready = !self.ready;
+        if self.ready { return Poll::Ready(Err(-4)); }
+        let mut i = 0usize;
+        while i < N { buf[i] = 42; i += 1; }
+        Poll::Ready(Ok(N))
+    }
+}
+
+impl AsyncWrite for Interrupt {
+    fn poll_write<const N: usize>(&mut self, _cx: &mut Context<'_>, _buf: &[u8; N],
+        _offset: usize, _len: usize) -> Poll<Result<usize, isize>> {
+        self.ready = !self.ready;
+        if self.ready { Poll::Ready(Err(-4)) } else { Poll::Ready(Ok(1)) }
+    }
+}
+
+pub async fn run() -> u8 {
+    let mut r = BufReader::<_, 8>::new(repeat(42)).take(2);
+    match r.fill_buf().await { Ok(2) => {}, _ => return 201 }
+    if let Ok(_) = r.buffered_byte(2) { return 202; }
+    r.consume(20);
+    if r.limit() != 0 { return 203; }
+    r.set_limit(2);
+    let mut chain = r.chain(empty()).chain(BufReader::<_, 2>::new(repeat(42)).take(2));
+    let mut dest = Writer { n: 0, flushed: false, closed: false, block: true, zero: true };
+    match copy_buf(&mut chain, &mut dest).await { Err(-32) => {}, _ => return 204 }
+    match chain.fill_buf().await { Ok(2) => {}, _ => return 205 }
+    dest.zero = false;
+    if let Ok(_) = rokio::time::timeout(0, copy_buf(&mut chain, &mut dest)).await { return 219; }
+    match chain.fill_buf().await { Ok(2) => {}, _ => return 220 }
+    match copy_buf(&mut chain, &mut dest).await { Ok(4) => {}, _ => return 206 }
+    if dest.n != 4 || !dest.flushed { return 207; }
+    let mut src = BufReader::<_, 2>::new(Interrupt { ready: false }).take(4);
+    let mut dst = Interrupt { ready: false };
+    match copy_buf(&mut src, &mut dst).await { Ok(4) => {}, _ => return 208 }
+    let mut discard = empty();
+    match discard.seek(SeekFrom::Start(50)).await { Ok(0) => {}, _ => return 209 }
+    match discard.write(b"ab", 2).await { Ok(2) => {}, _ => return 210 }
+    let (a, mut b) = match duplex(8) { Ok(pair) => pair, _ => return 211 };
+    let mut stream = BufStream::<_, 4, 4>::new(a);
+    if let Err(_) = stream.write_all(b"ok", 2).await { return 212; }
+    if let Err(_) = b.write_all(b"hi\n!", 4).await { return 213; }
+    let mut line = [0u8; 4];
+    let mut len = 0usize;
+    match stream.read_line(&mut line, &mut len).await { Ok(3) => {}, _ => return 214 }
+    if line[0] != b'h' || line[2] != 10 { return 215; }
+    if let Err(_) = stream.flush().await { return 216; }
+    match b.read_u16().await { Ok(28523) => {}, _ => return 217 }
+    match stream.read_u8().await { Ok(33) => 0, _ => 218 }
+}

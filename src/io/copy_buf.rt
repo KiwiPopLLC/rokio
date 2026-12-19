@@ -1,0 +1,76 @@
+//! Consume only bytes accepted by the destination, even on cancellation.
+use super::{AsyncBufRead, AsyncWrite};
+
+pub struct CopyBuf<'a, R, W> {
+    reader: &'a mut R,
+    writer: &'a mut W,
+    total: u64,
+    dirty: bool,
+    eof: bool,
+}
+
+pub fn copy_buf<'a, R: AsyncBufRead, W: AsyncWrite>(reader: &'a mut R, writer: &'a mut W) -> CopyBuf<'a, R, W> {
+    CopyBuf { reader, writer, total: 0, dirty: false, eof: false }
+}
+
+impl<'a, R, W> Drop for CopyBuf<'a, R, W> {
+    fn drop(&mut self) {}
+}
+
+impl<'a, R: AsyncBufRead, W: AsyncWrite> Future for CopyBuf<'a, R, W> {
+    type Output = Result<u64, isize>;
+
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if !self.eof {
+            let available = match self.reader.poll_fill_buf(cx) {
+                Poll::Ready(Ok(n)) => n,
+                Poll::Ready(Err(-4)) => { cx.wake_by_ref(); return Poll::Pending; }
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => {
+                    // The peer may need our buffered output before sending more.
+                    if self.dirty {
+                        match self.writer.poll_flush(cx) {
+                            Poll::Ready(Ok(())) => self.dirty = false,
+                            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                            Poll::Pending => {},
+                        }
+                    }
+                    return Poll::Pending;
+                }
+            };
+            if available > 0 {
+                // The bootstrap writer accepts arrays, not borrowed slices.
+                let mut buf = [0u8; 256];
+                let mut n = 0usize;
+                while n < available && n < 256 {
+                    buf[n] = match self.reader.buffered_byte(n) {
+                        Ok(b) => b, Err(e) => return Poll::Ready(Err(e)),
+                    };
+                    n += 1;
+                }
+                if self.total > 18446744073709551615u64 - n as u64 { return Poll::Ready(Err(-75)); }
+                match self.writer.poll_write(cx, &buf, 0, n) {
+                    Poll::Pending => return Poll::Pending,
+                    Poll::Ready(Err(-4)) => {},
+                    Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                    Poll::Ready(Ok(0)) => return Poll::Ready(Err(-32)),
+                    Poll::Ready(Ok(written)) => {
+                        if written > n { return Poll::Ready(Err(-22)); }
+                        self.total += written as u64;
+                        self.reader.consume(written);
+                        self.dirty = true;
+                    }
+                }
+                cx.wake_by_ref();
+                return Poll::Pending;
+            }
+            self.eof = true;
+        }
+        match self.writer.poll_flush(cx) {
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(self.total)),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+    fn finish(pin self) {}
+}

@@ -696,3 +696,21 @@ record. See [the compiled reader tests](tests/io/lines.rt).
 ending and returns the number of bytes added. Invalid UTF-8 leaves the
 logical length unchanged. Canceling this operation can consume bytes
 without advancing the length. Use `lines` for cancellation-safe framing.
+
+### Composing buffered streams
+
+`BufStream::<_, 4096, 1024>::new(socket)` buffers reads and writes
+independently. The two capacities are compile-time byte counts.
+Reading does not flush pending output. Flush before awaiting a reply or
+calling `into_inner`, which discards both buffers. A `BufReader` forwards
+writes and a `BufWriter` forwards reads when the inner type supports them.
+
+`take` and `chain` preserve `AsyncBufRead` for buffered inputs. At its limit,
+`take` returns EOF without polling the source. Reset the limit to expose
+the remaining bytes. `empty()` also accepts writes and seeks to zero.
+
+`io::copy_buf(&mut reader, &mut writer).await` consumes only accepted
+bytes. It retries interrupted reads and writes, flushes at EOF and when
+input stalls, and returns -32 on a zero write. Cancellation leaves unsent
+input in the reader. The array-based writer requires a temporary copy of
+at most 256 bytes per poll. See [the adapter tests](tests/io/adapters.rt).

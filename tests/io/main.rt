@@ -1,3 +1,4 @@
+mod adapters;
 mod lines;
 mod memory;
 use rokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader, BufWriter, AsyncRead, AsyncWrite, AsyncReadExt, AsyncWriteExt, copy, empty, repeat, sink};
@@ -45,6 +46,7 @@ impl AsyncWrite for Writer {
 }
 
 async fn exercise() -> u8 {
+    match rokio::time::timeout(1000, adapters::run()).await { Ok(0) => {}, Ok(n) => return n, _ => return 200 }
     let rc = lines::run().await;
     if rc != 0 { return rc; }
     match rokio::time::timeout(1000, memory::run()).await { Ok(0) => {}, Ok(n) => return n, _ => return 190 }
