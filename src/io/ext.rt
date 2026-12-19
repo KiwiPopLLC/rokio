@@ -1,10 +1,13 @@
 use super::{AsyncRead, AsyncWrite, AsyncReadExt, AsyncWriteExt};
 
-#[derive(Drop)]
 pub struct ReadExact<'a, R, const N: usize> {
     pub(crate) reader: &'a mut R,
     pub(crate) buf: &'a mut [u8; N],
     pub(crate) filled: usize,
+}
+
+impl<'a, R, const N: usize> Drop for ReadExact<'a, R, N> {
+    fn drop(&mut self) {}
 }
 
 impl<'a, R: AsyncRead, const N: usize> Future for ReadExact<'a, R, N> {
@@ -29,11 +32,14 @@ impl<'a, R: AsyncRead, const N: usize> Future for ReadExact<'a, R, N> {
     fn finish(pin self) {}
 }
 
-#[derive(Drop)]
 pub struct Write<'a, W, const N: usize> {
     pub(crate) writer: &'a mut W,
     pub(crate) buf: &'a [u8; N],
     pub(crate) len: usize,
+}
+
+impl<'a, W, const N: usize> Drop for Write<'a, W, N> {
+    fn drop(&mut self) {}
 }
 
 impl<'a, W: AsyncWrite, const N: usize> Future for Write<'a, W, N> {
@@ -52,8 +58,11 @@ impl<'a, W: AsyncWrite, const N: usize> Future for Write<'a, W, N> {
     fn finish(pin self) {}
 }
 
-#[derive(Drop)]
 pub struct Flush<'a, W> { pub(crate) writer: &'a mut W }
+
+impl<'a, W> Drop for Flush<'a, W> {
+    fn drop(&mut self) {}
+}
 
 impl<'a, W: AsyncWrite> Future for Flush<'a, W> {
     type Output = Result<(), isize>;
@@ -63,8 +72,11 @@ impl<'a, W: AsyncWrite> Future for Flush<'a, W> {
     fn finish(pin self) {}
 }
 
-#[derive(Drop)]
 pub struct Shutdown<'a, W> { pub(crate) writer: &'a mut W }
+
+impl<'a, W> Drop for Shutdown<'a, W> {
+    fn drop(&mut self) {}
+}
 
 impl<'a, W: AsyncWrite> Future for Shutdown<'a, W> {
     type Output = Result<(), isize>;

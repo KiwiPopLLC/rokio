@@ -97,6 +97,10 @@ fn locks() -> u8 {
 }
 
 fn main() -> u8 {
+    let barrier = rendezvous();
+    if barrier != 0 { return barrier; }
+    let result = notifications();
+    if result != 0 { return result; }
     let s = match Semaphore::new(0) { Ok(s) => s, Err(_) => return 7 };
     match Runtime::new().spawn(release(&s)).block_on(timeout(2000, check(&s))) {
         Ok(Ok(0)) => {}, Ok(Ok(n)) => return n, _ => return 8,
@@ -107,4 +111,66 @@ fn main() -> u8 {
         Ok(Ok(0)) => {}, Ok(Ok(n)) => return n, _ => return 36,
     }
     locks()
+}
+
+async fn wake(signal: &rokio::sync::Notify) {
+    sleep(5).await;
+    signal.notify_one();
+}
+
+fn notifications() -> u8 {
+    let n = match rokio::sync::Notify::new() { Ok(n) => n, Err(_) => return 40 };
+    n.notify_one();
+    n.notify_one();
+    let mut saved = n.notified();
+    if let Ok(true) = saved.enable() {} else { return 41; }
+    let mut second = n.notified();
+    {
+        let mut first = n.notified();
+        if let Ok(false) = first.enable() {} else { return 42; }
+        if let Ok(false) = second.enable() {} else { return 43; }
+        n.notify_one();
+        if let Ok(false) = second.enable() {} else { return 44; }
+    }
+    if let Ok(true) = second.enable() {} else { return 45; }
+    let mut a = n.notified();
+    let mut b = n.notified();
+    a.enable();
+    b.enable();
+    n.notify_last();
+    if let Ok(true) = b.enable() {} else { return 46; }
+    let mut late = n.notified();
+    n.notify_waiters();
+    if let Ok(true) = a.enable() {} else { return 47; }
+    if let Ok(true) = late.enable() {} else { return 48; }
+    match Runtime::new().spawn(wake(&n)).block_on(timeout(500, n.notified())) {
+        Ok(Ok(Ok(()))) => 0, _ => 49,
+    }
+}
+
+async fn rounds(barrier: &rokio::sync::Barrier, leaders: &mut usize) {
+    let mut i = 0usize;
+    while i < 5 {
+        match barrier.wait().await {
+            Ok(result) => if result.is_leader() { *leaders += 1; },
+            Err(_) => { *leaders = 100; return; }
+        }
+        i += 1;
+    }
+}
+
+fn rendezvous() -> u8 {
+    if let Ok(_) = rokio::sync::Barrier::new(34) { return 61; }
+    let single = match rokio::sync::Barrier::new(0) { Ok(b) => b, Err(_) => return 62 };
+    match rokio::block_on(single.wait()) {
+        Ok(Ok(r)) => if !r.is_leader() { return 63; }, _ => return 64,
+    }
+    let b = match rokio::sync::Barrier::new(2) { Ok(b) => b, Err(_) => return 65 };
+    let mut left = 0usize;
+    let mut right = 0usize;
+    if let Err(_) = Runtime::new().spawn(rounds(&b, &mut left)).spawn(rounds(&b, &mut right)).run() {
+        return 66;
+    }
+    if left + right != 5 { return 67; }
+    0
 }

@@ -43,6 +43,8 @@ impl AsyncWrite for Writer {
 }
 
 async fn exercise() -> u8 {
+    let result = numbers().await;
+    if result != 0 { return result; }
     let mut reader = ShortReader { next: 0, pause: true };
     let mut bytes = [255u8; 5];
     match reader.read_exact(&mut bytes).await { Ok(5) => {}, _ => return 1 }
@@ -83,4 +85,34 @@ async fn exercise() -> u8 {
 
 fn main() -> u8 {
     match rokio::block_on(exercise()) { Ok(code) => code, Err(_) => 99 }
+}
+
+#[derive(Drop)]
+struct Capture { data: [u8; 32], len: usize }
+
+impl AsyncWrite for Capture {
+    fn poll_write<const N: usize>(&mut self, _cx: &mut Context<'_>, bytes: &[u8; N],
+        offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+        if self.len == 32 || offset >= N || len == 0 { return Poll::Ready(Err(-22)); }
+        self.data[self.len] = bytes[offset];
+        self.len += 1;
+        Poll::Ready(Ok(1))
+    }
+}
+
+async fn numbers() -> u8 {
+    let mut reader = ShortReader { next: 0, pause: true };
+    match reader.read_u16().await { Ok(1) => {}, _ => return 51 }
+    match reader.read_i16_le().await { Ok(770) => {}, _ => return 52 }
+    match reader.read_u32().await { Ok(0x04050607) => {}, _ => return 53 }
+    match reader.read_u8().await { Err(-61) => {}, _ => return 54 }
+    let mut negative = repeat(255);
+    match negative.read_i128_le().await { Ok(-1) => {}, _ => return 55 }
+    let mut capture = Capture { data: [0u8; 32], len: 0 };
+    if let Err(_) = capture.write_i16(-2).await { return 56; }
+    if let Err(_) = capture.write_u32_le(0x01020304).await { return 57; }
+    if let Err(_) = capture.write_f32(f32::from_bits(0x80000000)).await { return 58; }
+    if capture.len != 10 || capture.data[0] != 255 || capture.data[1] != 254 { return 59; }
+    if capture.data[2] != 4 || capture.data[5] != 1 || capture.data[6] != 128 { return 60; }
+    0
 }

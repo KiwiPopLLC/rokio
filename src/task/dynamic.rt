@@ -134,10 +134,11 @@ fn poll_job<F, T>(p: *mut Header, turn: &mut Turn, closing: bool) -> bool
     // can access disjoint header fields during poll or frame destruction.
     let job = p as *mut Job<F, T>;
     unsafe {
+        let frame = mem::pin_unchecked(&mut (*job).frame);
         if closing || (*p).abort {
-            (*job).frame.cancel(turn);
+            frame.cancel(turn);
         } else {
-            match (*job).frame.step(turn) {
+            match frame.step(turn) {
                 Poll::Pending => return false,
                 Poll::Ready(value) => {
                     if (*p).attached { (*job).shared.output = Ok(value); }

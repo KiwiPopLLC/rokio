@@ -4,8 +4,8 @@ Rokio is a single-threaded async runtime for [Rattle](https://github.com/anthrop
 Its first use case is a loopback TCP server that keeps serving other clients
 while one is idle or slow to read.
 
-**Experimental.** Use trusted local inputs on x86-64 Linux. The reference
-compiler produces an unproved executable. This build has no production
+**Experimental.** Use trusted local inputs on x86-64 Linux. The build uses the self-hosted
+Rattle compiler with `--unproved`. This build has no production
 safety guarantees.
 
 ## A scoped runtime
@@ -180,6 +180,14 @@ limits. Guards and refutable patterns are unsupported.
 
 ### Synchronization
 
+`Notify::new()` creates a single-permit event. Use `notified().await` to
+wait, `notify_one()` for FIFO, `notify_last()` for LIFO, and
+`notify_waiters()` for all existing futures. Repeated unclaimed permits
+coalesce. `enable()` registers before polling. Up to 32 waiters can be
+registered at once. Canceling a selected waiter transfers its single wake.
+`Barrier::new(n)` supports up to 33 participants with 32 parked waits.
+Each round elects one leader. Cancellation leaves the arrival counted.
+
 ```rattle
 use rokio::sync::Mutex;
 
@@ -334,6 +342,11 @@ async fn update() -> bool {
 
 ### Stream I/O
 
+`AsyncReadExt` and `AsyncWriteExt` include signed and unsigned 8–128 bit
+integers and binary32 and binary64 floats. Use `read_u32().await` for
+big-endian values or `write_u32_le(value).await` for little-endian.
+A short read at EOF returns `-61`. Cancellation can consume or send a prefix.
+
 ```rattle
 use rokio::io::{AsyncReadExt, copy, repeat, sink};
 
@@ -412,53 +425,39 @@ cancellation and stream reuse.
 
 ## Build and test
 
-All executable source, including the tests, is Rattle. The [crates](crates)
-file lists crate roots and their dependencies in the format read by the
-[pinned Rattle Stage 0 compiler](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/reference/stage0).
+Use the [self-hosted Rattle compiler at 3237c1496](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle#building-from-source).
+Bootstrap it once in a separate checkout and put its `rattle/build` directory
+on `PATH`. The stock compiler recognizes the Linux calls in
+[bootstrap/os/lib.rt](bootstrap/os/lib.rt).
 
-### Compiler setup
+From the repository root, run the following in Bash. Each manifest lists
+the crate name, source root and dependencies in build order. The command
+converts those rows to Rattle's `name=root,dependency,...` arguments.
+Only the local `core` and `os` crates may declare language items, intrinsics
+and system calls.
 
-The pinned compiler only exposes a subset of the Linux syscall table. In
-a separate compiler checkout, extend the system call name list in
-`rattle/reference/src/Encoding/Lang.antt` (the list that contains `getdents64`)
-with the additional names declared in [bootstrap/os/lib.rt](bootstrap/os/lib.rt).
-Each name is the quoted value of a `system_call` attribute. Keep the existing
-entries, including `read`, `write` and `close`. The required additions are
+```bash
+manifest=crates
+mapfile -t inputs < <(sed 's/ /=/; s/ /,/g' "$manifest")
+rattle build --unproved --crate-name app --output ./test-app \
+    --library-crates core,os "${inputs[@]}" && ./test-app
+```
 
-`eventfd2`, `epoll_create1`, `epoll_ctl_add`, `epoll_ctl_del`,
-`epoll_wait`, `clock_gettime`, `socket`,
-`bind`, `listen`, `getsockname`,
-`accept4_no_address`, `sendto`, `connect`,
-`getsockopt_error`, `poll`, `shutdown`,
-`getpeername`, `recvfrom`, `recvfrom_no_address`,
-`getsockopt_nodelay`, `setsockopt_nodelay`, `getsockopt_reuseaddr`,
-`setsockopt_reuseaddr`, `getsockopt_broadcast`, `setsockopt_broadcast`,
-`getsockopt_keepalive`, `setsockopt_keepalive`, `getsockopt_ip_ttl`,
-`setsockopt_ip_ttl`, `getsockopt_rcvbuf`, `setsockopt_rcvbuf`,
-`getsockopt_sndbuf`, `setsockopt_sndbuf`.
-
-Build AnTT for that revision. Set `ANTT` to its absolute executable path
-and `X86_MODEL` to the checkout’s `x86-model` directory. Use paths without
-spaces and a fresh `WORK` directory for each build. Point `SKIPPED` and
-`UNCOMPILED` at an empty file so unsupported items fail the build.
-
-From the repository root, invoke the compiler as
-`stage0.sh --unproved crates ./test-app`. Check that the compiler reports
-`skipped`, `uncompiled` and `stubs` are empty. Run `./test-app` on x86-64
-Linux or `qemu-x86_64 -cpu max ./test-app` on ARM Linux. A zero exit
-status means the tests passed. Stage 0 does not verify source contracts
-or borrowing. Use trusted local fixtures only.
+The smoke test prints `DFD` and exits with status zero. For repeated builds
+add `--watch` after `build` and run `./test-app` in another terminal after
+each successful build. The compiler keeps the build state in memory.
+This workflow skips proofs. Use trusted local fixtures only.
 
 The bootstrap core also exposes the loader's immutable NUL-separated
 argument and environment bytes as `core::process::arguments()` and
 `core::process::variables()`. These are the initial process strings.
-The accessors use the Stage 0 inputs intrinsic. `len()` counts all bytes
+The accessors use the `inputs` intrinsic. `len()` counts all bytes
 including terminators and `byte(index)` returns zero outside the region.
 No additional system calls are needed.
 
 ### Test programs
 
-Use each manifest in place of `crates` with a fresh work directory.
+Set `manifest` to the desired filename and repeat the commands above.
 
 | Manifest | Program |
 | --- | --- |

@@ -13,6 +13,7 @@ mod udp;
 pub use udp::UdpSocket;
 
 #[repr(C)]
+#[derive(Drop)]
 struct Address { family: u16, port: u16, ip: u32, padding: u64 }
 
 fn swap(port: u16) -> u16
@@ -55,7 +56,7 @@ impl ToSocketAddrs for u16 {
     fn to_socket_addrs(self) -> SocketAddr { SocketAddr::new([127u8, 0, 0, 1], self) }
 }
 
-struct Socket { fd: u32 }
+pub(crate) struct Socket { fd: u32 }
 
 fn unit(rc: isize) -> Result<(), isize> { if rc < 0 { Err(rc) } else { Ok(()) } }
 fn size(rc: isize) -> Result<usize, isize> { if rc < 0 { Err(rc) } else { Ok(rc as usize) } }
@@ -151,6 +152,7 @@ impl<'a> Future for Accept<'a> {
 }
 
 #[repr(C)]
+#[derive(Drop)]
 struct PollFd { fd: u32, events: u16, revents: u16 }
 
 #[derive(Drop)]

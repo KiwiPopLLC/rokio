@@ -1,4 +1,4 @@
-// Minimal language items for the Stage 0 build, isolated from the library.
+// Minimal language items for the self-hosted build, isolated from the library.
 #[lang = "prelude"]
 pub mod prelude {
     pub use crate::{Future, Poll, Context, Drop, Result};
@@ -10,6 +10,7 @@ pub mod prelude {
 pub enum Option<T> { None, Some(T) }
 
 #[lang = "poll"]
+#[derive(Drop)]
 pub enum Poll<T> { Pending, Ready(T) }
 #[derive(Drop)]
 pub enum Result<T, E> { Ok(T), Err(E) }
@@ -35,6 +36,7 @@ pub enum Wait {
 }
 
 #[lang = "context"]
+#[derive(Drop)]
 pub struct Context<'a>(pub &'a mut Wait);
 
 impl<'a> Context<'a> {
@@ -60,25 +62,20 @@ pub trait Copy {}
 #[lang = "unpin"]
 pub trait Unpin {}
 
-impl Drop for u8 { fn drop(&mut self) {} }
-impl Drop for u16 { fn drop(&mut self) {} }
-impl Drop for u32 { fn drop(&mut self) {} }
-impl Drop for u64 { fn drop(&mut self) {} }
-impl Drop for usize { fn drop(&mut self) {} }
-impl Drop for isize { fn drop(&mut self) {} }
-impl Drop for bool { fn drop(&mut self) {} }
-impl<'a, T> Drop for &'a T { fn drop(&mut self) {} }
-impl<'a, T> Drop for &'a mut T { fn drop(&mut self) {} }
-
 // Field names produced by derive macros borrow static UTF-8 bytes.
 #[macro_export]
 macro_rules! stringify {
     ($field:ident) => { builtin # stringify };
 }
+
+#[lang = "non_null"]
+pub struct NonNull<T>;
+impl<T> Copy for NonNull<T> {}
+
 #[lang = "ref_slice"]
 #[derive(Copy)]
 pub struct RefSlice<'a, T> {
-    data: *const T,
+    data: NonNull<T>,
     len: usize,
 }
 #[lang = "ref_str"]
@@ -92,6 +89,14 @@ impl<'a> RefStr<'a> {
 }
 
 pub mod mem {
+    #[intrinsic = "retype"]
+    unsafe fn retype<A, B>(value: A) -> B;
+
+    /// The caller must keep the value in place until it is dropped.
+    pub unsafe fn pin_unchecked<T>(reference: &mut T) -> &pin mut T {
+        unsafe { retype(reference) }
+    }
+
     #[intrinsic = "size_of"]
     pub fn size_of<T>() -> usize;
     #[intrinsic = "align_of"]
@@ -147,15 +152,6 @@ pub mod ops {
         fn deref_mut(&mut self) -> &mut Self::Target;
     }
 }
-
-impl Drop for u128 { fn drop(&mut self) {} }
-impl Drop for i8 { fn drop(&mut self) {} }
-impl Drop for i16 { fn drop(&mut self) {} }
-impl Drop for i32 { fn drop(&mut self) {} }
-impl Drop for i64 { fn drop(&mut self) {} }
-impl Drop for i128 { fn drop(&mut self) {} }
-impl Drop for f32 { fn drop(&mut self) {} }
-impl Drop for f64 { fn drop(&mut self) {} }
 
 // Same-size, bit-preserving conversions, including signed zero and the
 // payload of a NaN. Each typed wrapper accepts every input bit pattern.

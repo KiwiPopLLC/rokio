@@ -51,3 +51,8 @@ mod shared;
 mod subscribers;
 pub mod watch;
 pub mod broadcast;
+
+pub mod notify;
+pub use notify::Notify;
+mod barrier;
+pub use barrier::{Barrier, BarrierWaitResult};

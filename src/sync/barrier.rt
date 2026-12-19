@@ -1,0 +1,43 @@
+//! Reusable rendezvous. As in Tokio, canceling a wait leaves its arrival counted.
+use core::UnsafeCell;
+use super::Notify;
+
+#[derive(Drop)]
+pub struct Barrier {
+    parties: usize,
+    arrived: UnsafeCell<usize>,
+    wake: Notify,
+}
+
+#[derive(Copy, Drop)]
+pub struct BarrierWaitResult { leader: bool }
+
+impl BarrierWaitResult {
+    pub fn is_leader(&self) -> bool { self.leader }
+}
+
+impl Barrier {
+    pub fn new(n: usize) -> Result<Barrier, isize> {
+        // One participant releases all the others without parking.
+        if n > 33 { return Err(-28); }
+        let wake = match Notify::new() { Ok(v) => v, Err(e) => return Err(e) };
+        Ok(Barrier { parties: if n == 0 { 1 } else { n }, arrived: UnsafeCell::new(0), wake })
+    }
+
+    pub async fn wait(&self) -> Result<BarrierWaitResult, isize> {
+        // Only this thread accesses the count. No borrow crosses suspension.
+        let count = unsafe { *self.arrived.get() };
+        if count + 1 == self.parties {
+            unsafe { *self.arrived.get() = 0; }
+            self.wake.notify_waiters();
+            return Ok(BarrierWaitResult { leader: true });
+        }
+        let mut wait = self.wake.notified();
+        if let Err(e) = wait.enable() { return Err(e); }
+        unsafe { *self.arrived.get() = count + 1; }
+        match wait.await {
+            Ok(()) => Ok(BarrierWaitResult { leader: false }),
+            Err(e) => Err(e),
+        }
+    }
+}

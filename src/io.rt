@@ -42,7 +42,90 @@ pub trait AsyncWrite {
     }
 }
 
+// Build the result in an unsigned accumulator so signed values retain their
+// two's-complement representation, including the minimum of each width.
+macro_rules! read_integer {
+    ($name:ident, $ty:ty, $width:literal, $little:literal) => {
+        async fn $name(&mut self) -> Result<$ty, isize> {
+            let mut buf = [0u8; $width];
+            if let Err(e) = self.read_exact(&mut buf).await { return Err(e); }
+            let mut value = 0u128;
+            let mut i = 0usize;
+            while i < $width {
+                let index = if $little { $width - 1 - i } else { i };
+                value = (value << 8) | buf[index] as u128;
+                i += 1;
+            }
+            Ok(value as $ty)
+        }
+    };
+}
+
+macro_rules! write_integer {
+    ($name:ident, $ty:ty, $width:literal, $little:literal) => {
+        async fn $name(&mut self, value: $ty) -> Result<(), isize> {
+            let mut buf = [0u8; $width];
+            let mut bits = value as u128;
+            let mut i = 0usize;
+            while i < $width {
+                let index = if $little { i } else { $width - 1 - i };
+                buf[index] = (bits & 255) as u8;
+                bits = bits >> 8;
+                i += 1;
+            }
+            self.write_all(&buf, $width).await
+        }
+    };
+}
+
 pub trait AsyncReadExt: AsyncRead {
+    read_integer!(read_u8, u8, 1, false);
+    read_integer!(read_i8, i8, 1, false);
+    read_integer!(read_u16, u16, 2, false);
+    read_integer!(read_u16_le, u16, 2, true);
+    read_integer!(read_i16, i16, 2, false);
+    read_integer!(read_i16_le, i16, 2, true);
+    read_integer!(read_u32, u32, 4, false);
+    read_integer!(read_u32_le, u32, 4, true);
+    read_integer!(read_i32, i32, 4, false);
+    read_integer!(read_i32_le, i32, 4, true);
+    read_integer!(read_u64, u64, 8, false);
+    read_integer!(read_u64_le, u64, 8, true);
+    read_integer!(read_i64, i64, 8, false);
+    read_integer!(read_i64_le, i64, 8, true);
+    read_integer!(read_u128, u128, 16, false);
+    read_integer!(read_u128_le, u128, 16, true);
+    read_integer!(read_i128, i128, 16, false);
+    read_integer!(read_i128_le, i128, 16, true);
+
+    async fn read_f32(&mut self) -> Result<f32, isize> {
+        match self.read_u32().await {
+            Ok(bits) => Ok(f32::from_bits(bits)),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn read_f32_le(&mut self) -> Result<f32, isize> {
+        match self.read_u32_le().await {
+            Ok(bits) => Ok(f32::from_bits(bits)),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn read_f64(&mut self) -> Result<f64, isize> {
+        match self.read_u64().await {
+            Ok(bits) => Ok(f64::from_bits(bits)),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn read_f64_le(&mut self) -> Result<f64, isize> {
+        match self.read_u64_le().await {
+            Ok(bits) => Ok(f64::from_bits(bits)),
+            Err(e) => Err(e),
+        }
+    }
+
     fn read<'a, const N: usize>(&'a mut self, buf: &'a mut [u8; N]) -> Read<'a, Self, N> {
         Read { reader: self, buf }
     }
@@ -62,6 +145,41 @@ pub trait AsyncReadExt: AsyncRead {
 impl<R: AsyncRead> AsyncReadExt for R {}
 
 pub trait AsyncWriteExt: AsyncWrite {
+    write_integer!(write_u8, u8, 1, false);
+    write_integer!(write_i8, i8, 1, false);
+    write_integer!(write_u16, u16, 2, false);
+    write_integer!(write_u16_le, u16, 2, true);
+    write_integer!(write_i16, i16, 2, false);
+    write_integer!(write_i16_le, i16, 2, true);
+    write_integer!(write_u32, u32, 4, false);
+    write_integer!(write_u32_le, u32, 4, true);
+    write_integer!(write_i32, i32, 4, false);
+    write_integer!(write_i32_le, i32, 4, true);
+    write_integer!(write_u64, u64, 8, false);
+    write_integer!(write_u64_le, u64, 8, true);
+    write_integer!(write_i64, i64, 8, false);
+    write_integer!(write_i64_le, i64, 8, true);
+    write_integer!(write_u128, u128, 16, false);
+    write_integer!(write_u128_le, u128, 16, true);
+    write_integer!(write_i128, i128, 16, false);
+    write_integer!(write_i128_le, i128, 16, true);
+
+    async fn write_f32(&mut self, value: f32) -> Result<(), isize> {
+        self.write_u32(value.to_bits()).await
+    }
+
+    async fn write_f32_le(&mut self, value: f32) -> Result<(), isize> {
+        self.write_u32_le(value.to_bits()).await
+    }
+
+    async fn write_f64(&mut self, value: f64) -> Result<(), isize> {
+        self.write_u64(value.to_bits()).await
+    }
+
+    async fn write_f64_le(&mut self, value: f64) -> Result<(), isize> {
+        self.write_u64_le(value.to_bits()).await
+    }
+
     fn write<'a, const N: usize>(&'a mut self, buf: &'a [u8; N], len: usize) -> Write<'a, Self, N> {
         Write { writer: self, buf, len }
     }
@@ -79,10 +197,13 @@ pub trait AsyncWriteExt: AsyncWrite {
 
 impl<W: AsyncWrite> AsyncWriteExt for W {}
 
-#[derive(Drop)]
 pub struct Read<'a, R, const N: usize> {
     reader: &'a mut R,
     buf: &'a mut [u8; N],
+}
+
+impl<'a, R, const N: usize> Drop for Read<'a, R, N> {
+    fn drop(&mut self) {}
 }
 
 impl<'a, R: AsyncRead, const N: usize> Future for Read<'a, R, N> {
@@ -95,12 +216,15 @@ impl<'a, R: AsyncRead, const N: usize> Future for Read<'a, R, N> {
     fn finish(pin self) {}
 }
 
-#[derive(Drop)]
 pub struct WriteAll<'a, W, const N: usize> {
     writer: &'a mut W,
     buf: &'a [u8; N],
     len: usize,
     sent: usize,
+}
+
+impl<'a, W, const N: usize> Drop for WriteAll<'a, W, N> {
+    fn drop(&mut self) {}
 }
 
 impl<'a, W: AsyncWrite, const N: usize> Future for WriteAll<'a, W, N> {

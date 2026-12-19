@@ -1,4 +1,4 @@
-//! Immutable NUL-separated strings supplied by the Stage 0 loader.
+//! Immutable NUL-separated strings supplied by the loader.
 //! No pointer, mutable reference or unbounded C string escapes this module.
 #[intrinsic = "inputs"]
 unsafe fn inputs() -> *const [*const u8; 6];
@@ -7,6 +7,7 @@ fn address<T>(p: *const T) -> usize;
 #[intrinsic = "with_addr"]
 fn at<T>(p: *const T, addr: usize) -> *mut T;
 
+#[derive(Drop)]
 pub struct Block { start: *const u8, len: usize }
 
 impl Block {

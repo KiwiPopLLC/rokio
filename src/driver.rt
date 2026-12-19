@@ -6,8 +6,10 @@ const NO_TIMEOUT: u32 = 4294967295;
 // Linux x86-64 epoll_event is packed. Three u32 words have exactly its
 // 12-byte layout, including the low and high halves of the data field.
 #[repr(C)]
+#[derive(Drop)]
 struct Event { flags: u32, fd: u32, high: u32 }
 
+#[derive(Drop)]
 pub struct Turn {
     ep: u32,
     event: isize,

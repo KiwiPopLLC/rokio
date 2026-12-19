@@ -1,0 +1,164 @@
+//! A single stored permit and up to 32 registered waiters on one driver.
+use core::UnsafeCell;
+use super::Signal;
+
+#[derive(Copy, Drop)]
+enum Wake { Waiting, First, Last, All }
+
+#[derive(Copy, Drop)]
+struct Entry { id: u64, wake: Wake }
+
+#[derive(Drop)]
+struct State {
+    permit: bool,
+    generation: u64,
+    next: u64,
+    entries: [Entry; 32],
+    len: usize,
+    readable: bool,
+    error: isize,
+}
+
+impl State {
+    fn give(&mut self, last: bool) {
+        let mut i = 0usize;
+        while i < self.len {
+            let index = if last { self.len - 1 - i } else { i };
+            if let Wake::Waiting = self.entries[index].wake {
+                self.entries[index].wake = if last { Wake::Last } else { Wake::First };
+                return;
+            }
+            i += 1;
+        }
+        self.permit = true;
+    }
+
+    fn refresh(&mut self, signal: &Signal) {
+        let mut i = 0usize;
+        while i < self.len {
+            if let Wake::Waiting = self.entries[i].wake { i += 1; } else { break; }
+        }
+        let ready = i < self.len;
+        if ready != self.readable {
+            match signal.set(ready) {
+                Ok(()) => self.readable = ready,
+                Err(e) => self.error = e,
+            }
+        }
+    }
+
+    fn remove(&mut self, index: usize) {
+        self.len -= 1;
+        let mut i = index;
+        while i < self.len {
+            self.entries[i] = self.entries[i + 1];
+            i += 1;
+        }
+    }
+}
+
+// Access to state is synchronous. No borrow spans a poll of user code.
+#[derive(Drop)]
+pub struct Notify { state: UnsafeCell<State>, signal: Signal }
+
+impl Notify {
+    pub fn new() -> Result<Notify, isize> {
+        let signal = match Signal::new() { Ok(s) => s, Err(e) => return Err(e) };
+        let state = State {
+            permit: false, generation: 0, next: 1, len: 0, readable: false, error: 0,
+            entries: [Entry { id: 0, wake: Wake::Waiting }; 32],
+        };
+        Ok(Notify { state: UnsafeCell::new(state), signal })
+    }
+
+    pub fn notified(&self) -> Notified<'_> {
+        let generation = unsafe { (*self.state.get()).generation };
+        Notified { notify: self, generation, id: 0, done: false }
+    }
+
+    fn give(&self, last: bool) {
+        let state = unsafe { &mut *self.state.get() };
+        state.give(last);
+        state.refresh(&self.signal);
+    }
+
+    pub fn notify_one(&self) { self.give(false); }
+    pub fn notify_last(&self) { self.give(true); }
+
+    pub fn notify_waiters(&self) {
+        let state = unsafe { &mut *self.state.get() };
+        // Also wake futures created before this call but not yet registered.
+        if state.generation == 18446744073709551615 { state.error = -75; }
+        else { state.generation += 1; }
+        let mut i = 0usize;
+        while i < state.len {
+            if let Wake::Waiting = state.entries[i].wake { state.entries[i].wake = Wake::All; }
+            i += 1;
+        }
+        state.refresh(&self.signal);
+    }
+}
+
+pub struct Notified<'a> { notify: &'a Notify, generation: u64, id: u64, done: bool }
+
+impl<'a> Notified<'a> {
+    pub fn enable(&mut self) -> Result<bool, isize> {
+        if self.done { return Ok(true); }
+        let state = unsafe { &mut *self.notify.state.get() };
+        if state.error != 0 { return Err(state.error); }
+        if self.id != 0 {
+            let mut i = 0usize;
+            while i < state.len && state.entries[i].id != self.id { i += 1; }
+            if i == state.len { return Err(-22); }
+            if let Wake::Waiting = state.entries[i].wake { return Ok(false); }
+            state.remove(i);
+            self.id = 0;
+            state.refresh(&self.notify.signal);
+        } else if self.generation == state.generation {
+            if !state.permit {
+                if state.len == 32 { return Err(-28); }
+                if state.next == 18446744073709551615 { return Err(-75); }
+                self.id = state.next;
+                state.next += 1;
+                state.entries[state.len] = Entry { id: self.id, wake: Wake::Waiting };
+                state.len += 1;
+                return Ok(false);
+            }
+            state.permit = false;
+        }
+        self.done = true;
+        Ok(true)
+    }
+}
+
+impl<'a> Drop for Notified<'a> {
+    fn drop(&mut self) {
+        if self.id == 0 { return; }
+        let state = unsafe { &mut *self.notify.state.get() };
+        let mut i = 0usize;
+        while i < state.len && state.entries[i].id != self.id { i += 1; }
+        if i == state.len { return; }
+        let wake = state.entries[i].wake;
+        state.remove(i);
+        // A canceled single wake goes to the next eligible waiter.
+        match wake {
+            Wake::First => state.give(false),
+            Wake::Last => state.give(true),
+            _ => {},
+        }
+        state.refresh(&self.notify.signal);
+    }
+}
+
+impl<'a> Future for Notified<'a> {
+    type Output = Result<(), isize>;
+
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match self.enable() {
+            Ok(true) => Poll::Ready(Ok(())),
+            Err(e) => Poll::Ready(Err(e)),
+            Ok(false) => { self.notify.signal.wait(cx); Poll::Pending }
+        }
+    }
+    fn finish(pin self) {}
+}
