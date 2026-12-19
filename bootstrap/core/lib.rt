@@ -3,7 +3,7 @@ pub mod any;
 
 #[lang = "prelude"]
 pub mod prelude {
-    pub use crate::{Future, Poll, Context, Drop, Result};
+    pub use crate::{Clone, Future, Poll, Context, Drop, Result};
     pub use crate::Result::{Ok, Err};
 }
 
@@ -254,5 +254,111 @@ pub fn empty_slots<T, const N: usize>() -> [Option<T>; N] {
             i += 1;
         }
         mem::load(base as *const [Option<T>; N])
+    }
+}
+
+// Compatibility with modules that also build against the standard core.
+pub mod marker { pub use crate::Copy; }
+pub mod option { pub use crate::Option; }
+pub mod cell { pub use crate::UnsafeCell; }
+
+// The compiler inserts calls to these handlers for checked indexing
+// and arithmetic. Terminate on failure before the invalid operation.
+pub mod panicking {
+    #[derive(Copy, Drop)]
+    pub enum Location { Unknown, At(&'static [u64; 32], u64) }
+    #[intrinsic = "abort"]
+    pub fn abort() -> !;
+    #[lang = "checked_index"]
+    #[track_caller]
+    pub const fn check_bound(index: usize, len: usize) {
+        if index >= len { abort(); }
+    }
+    #[lang = "failed_operator"]
+    pub const fn failed_operator(reason: u8) -> ! { abort() }
+    pub const fn failed_operator_at(reason: u8, file: &'static [u64; 32], number: u64) -> ! { abort() }
+}
+
+#[intrinsic = "wrapping_add"]
+#[lang = "wrapping_add"]
+pub fn wrapping_add<T>(left: T, right: T) -> T;
+#[intrinsic = "wrapping_sub"]
+#[lang = "wrapping_sub"]
+pub fn wrapping_sub<T>(left: T, right: T) -> T;
+#[intrinsic = "overflowing_mul"]
+#[lang = "overflowing_mul"]
+pub fn overflowing_mul<T, Pair>(left: T, right: T) -> Pair;
+#[intrinsic = "truncating_cast"]
+#[lang = "truncating_cast"]
+pub fn truncating_cast<From, To>(value: From) -> To;
+#[intrinsic = "rounding_cast"]
+#[lang = "rounding_cast"]
+pub fn rounding_cast<From, To>(value: From) -> To;
+
+// The Rust dialect lowers wide operators to checked trait calls.
+#[lang = "add"]
+pub trait Add<Rhs = Self> { type Output; fn add(self, rhs: Rhs) -> Self::Output; }
+#[lang = "sub"]
+pub trait Sub<Rhs = Self> { type Output; fn sub(self, rhs: Rhs) -> Self::Output; }
+#[lang = "mul"]
+pub trait Mul<Rhs = Self> { type Output; fn mul(self, rhs: Rhs) -> Self::Output; }
+#[lang = "div"]
+pub trait Div<Rhs = Self> { type Output; fn div(self, rhs: Rhs) -> Self::Output; }
+#[lang = "rem"]
+pub trait Rem<Rhs = Self> { type Output; fn rem(self, rhs: Rhs) -> Self::Output; }
+#[lang = "neg"]
+pub trait Neg { type Output; fn neg(self) -> Self::Output; }
+
+#[intrinsic = "overflowing_add"]
+fn overflowing_add<T, Pair>(left: T, right: T) -> Pair;
+#[intrinsic = "overflowing_sub"]
+fn overflowing_sub<T, Pair>(left: T, right: T) -> Pair;
+
+macro_rules! wide {
+    ($ty:ty, $op:ident, $method:ident, $checked:ident) => {
+        impl $op for $ty {
+            type Output = $ty;
+            fn $method(self, rhs: $ty) -> $ty {
+                let pair = $checked::<$ty, ($ty, bool)>(self, rhs);
+                if pair.1 { panicking::abort(); }
+                pair.0
+            }
+        }
+    };
+}
+wide!(u128, Add, add, overflowing_add);
+wide!(u128, Mul, mul, overflowing_mul);
+wide!(i128, Add, add, overflowing_add);
+wide!(i128, Sub, sub, overflowing_sub);
+
+impl Neg for i128 {
+    type Output = i128;
+    fn neg(self) -> i128 { Sub::sub(0i128, self) }
+}
+impl Div for u128 {
+    type Output = u128;
+    fn div(self, rhs: u128) -> u128 {
+        if rhs == 0 { panicking::abort(); }
+        self / rhs
+    }
+}
+impl Rem for u128 {
+    type Output = u128;
+    fn rem(self, rhs: u128) -> u128 {
+        if rhs == 0 { panicking::abort(); }
+        self % rhs
+    }
+}
+
+pub trait Clone { fn clone(&self) -> Self; }
+
+// The bootstrap target is Linux x86-64. Both conversions preserve all bits.
+pub mod convert {
+    pub trait TryFrom<T> { fn try_from(value: T) -> Result<Self, ()>; }
+    impl TryFrom<u64> for usize {
+        fn try_from(value: u64) -> Result<Self, ()> { Ok(value as usize) }
+    }
+    impl TryFrom<i64> for isize {
+        fn try_from(value: i64) -> Result<Self, ()> { Ok(value as isize) }
     }
 }
