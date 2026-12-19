@@ -12,7 +12,7 @@ impl Id {
 }
 
 #[derive(Copy, Drop)]
-pub struct JoinError { id: Id, code: isize }
+pub struct JoinError { pub(super) id: Id, pub(super) code: isize }
 impl JoinError {
     pub fn id(&self) -> Id { self.id }
     pub fn is_cancelled(&self) -> bool { self.code == -125 }
@@ -222,6 +222,7 @@ pub(crate) fn shutdown(turn: &mut Turn) {
         run(p, turn, true);
         release(p);
     }
+    super::blocking::drain();
     unsafe {
         (*CURRENT.get()).closing = false;
         (*CURRENT.get()).running = false;
@@ -235,13 +236,18 @@ fn failed<T: Drop>(id: Id, code: isize) -> JoinHandle<T> {
     JoinHandle { ptr: 0 as *mut Shared<T>, error: JoinError { id, code } }
 }
 
+pub(super) fn reserve_id() -> Result<Id, JoinError> {
+    // Only the driver calls this, before handing work to any worker.
+    let q = unsafe { &mut *CURRENT.get() };
+    if !q.running || q.closing { return Err(JoinError { id: Id { value: 0 }, code: -6 }); }
+    if q.last == 18446744073709551615 { return Err(JoinError { id: Id { value: 0 }, code: -75 }); }
+    q.last += 1;
+    Ok(Id { value: q.last })
+}
+
 pub fn spawn<F: Future + Drop + 'static>(future: F) -> JoinHandle<F::Output>
     where F::Output: Drop + 'static {
-    let q = unsafe { &mut *CURRENT.get() };
-    if !q.running || q.closing { return failed(Id { value: 0 }, -6); }
-    if q.last == 18446744073709551615 { return failed(Id { value: 0 }, -75); }
-    q.last += 1;
-    let id = Id { value: q.last };
+    let id = match reserve_id() { Ok(id) => id, Err(e) => return failed(e.id, e.code) };
     let n = bytes::<F, F::Output>();
     if n == 0 { return failed(id, -75); }
     let signal = match Signal::new() { Ok(s) => s, Err(e) => return failed(id, e) };
@@ -256,7 +262,7 @@ pub fn spawn<F: Future + Drop + 'static>(future: F) -> JoinHandle<F::Output>
     // The fresh mapping is private, page aligned and large enough for the
     // concrete job. This is the only move of the frame before its first poll.
     unsafe { mem::store(p as *mut Job<F, F::Output>, Job { shared, frame: task(future) }); }
-    q.changed = true;
+    unsafe { (*CURRENT.get()).changed = true; }
     push(p as *mut Header);
     JoinHandle { ptr: p as *mut Shared<F::Output>, error: JoinError { id, code: -125 } }
 }

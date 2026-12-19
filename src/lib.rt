@@ -1,4 +1,4 @@
-//! Single-threaded scoped execution for Rattle.
+//! Current-thread scoped execution and native blocking workers for Rattle.
 mod driver;
 pub mod time;
 pub mod task;

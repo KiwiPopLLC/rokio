@@ -1,0 +1,94 @@
+use core::{worker, UnsafeCell};
+use rokio::task::{spawn_blocking, yield_now};
+use rokio::time::timeout;
+
+// All cross-thread test state is atomic. The worker cannot return until
+// the driver has polled a timer and explicitly opened the gate.
+static GATE: UnsafeCell<u32> = UnsafeCell::new(0);
+static DROPPED: UnsafeCell<u32> = UnsafeCell::new(0);
+
+fn gated(n: u32) -> u32 {
+    unsafe {
+        worker::store(GATE.get(), 1);
+        while worker::load(GATE.get()) == 1 { worker::wait(GATE.get(), 1); }
+    }
+    n + 1
+}
+fn increment(n: u32) -> u32 { n + 1 }
+
+struct Mark {}
+impl Drop for Mark {
+    fn drop(&mut self) {
+        loop {
+            let n = unsafe { worker::load(DROPPED.get()) };
+            if unsafe { worker::compare_exchange(DROPPED.get(), n, n + 1) } == n { return; }
+        }
+    }
+}
+fn echo(value: Mark) -> Mark { value }
+
+async fn exercise() -> u8 {
+    let mut task = unsafe { spawn_blocking(gated, 41) };
+    while unsafe { worker::load(GATE.get()) } == 0 {
+        if task.is_finished() { return 70; }
+        yield_now().await;
+    }
+    task.abort();
+    let other = unsafe { spawn_blocking(increment, 5) };
+    let distinct = task.id().as_u64() != other.id().as_u64();
+    let concurrent = match other.await { Ok(6) => true, _ => false };
+    let pending = match timeout(3, &mut task).await { Err(_) => true, _ => false };
+    unsafe { worker::store(GATE.get(), 2); }
+    worker::wake_all(GATE.get());
+    if !distinct || !concurrent || !pending { return 71; }
+    match task.await { Ok(42) => {}, _ => return 72 }
+    let mut i = 0usize;
+    while i < 48 {
+        let handle = unsafe { spawn_blocking(echo, Mark {}) };
+        if i % 2 == 0 { handle.abort(); }
+        if i % 3 != 0 {
+            match handle.await {
+                Ok(_) => {},
+                Err(e) => if !e.is_cancelled() || i % 2 != 0 { return 73; },
+            }
+        }
+        i += 1;
+    }
+    0
+}
+
+pub fn run() -> u8 {
+    match rokio::block_on(saturation()) { Ok(0) => {}, Ok(n) => return n, _ => return 81 }
+    let outside = unsafe { spawn_blocking(increment, 7) };
+    match rokio::block_on(outside) {
+        Ok(Err(e)) => if e.raw_os_error() != -6 { return 74; }, _ => return 75,
+    }
+    match rokio::block_on(exercise()) { Ok(0) => {}, Ok(n) => return n, _ => return 76 }
+    if unsafe { worker::load(DROPPED.get()) } != 48 { return 77; }
+    0
+}
+
+// Detaching a handle must not release its worker slot until work finishes.
+static HOLD: UnsafeCell<u32> = UnsafeCell::new(0);
+fn hold(n: u32) -> u32 {
+    unsafe {
+        while worker::load(HOLD.get()) == 0 { worker::wait(HOLD.get(), 0); }
+    }
+    n
+}
+
+async fn saturation() -> u8 {
+    let mut i = 0u32;
+    while i < 64 {
+        let handle = unsafe { spawn_blocking(hold, i) };
+        if handle.is_finished() { break; }
+        i += 1;
+    }
+    let extra = unsafe { spawn_blocking(increment, 0) };
+    let rejected = extra.is_finished();
+    // Release detached workers on every exit, including resource failures.
+    unsafe { worker::store(HOLD.get(), 1); }
+    worker::wake_all(HOLD.get());
+    if i != 64 || !rejected { return 78; }
+    match extra.await { Err(e) => if e.raw_os_error() == -11 { 0 } else { 79 }, _ => 80 }
+}

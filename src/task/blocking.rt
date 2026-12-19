@@ -1,0 +1,175 @@
+//! Blocking work runs off the driver. Only a worker and its handle share
+//! the mapping. Neither holds a reference to the entire job after spawn.
+use super::{dynamic, Id, JoinError};
+use crate::sync::Signal;
+use core::{mem, worker, UnsafeCell};
+
+static ACTIVE: UnsafeCell<u32> = UnsafeCell::new(0);
+const LIMIT: u32 = 64;
+const QUEUED: u32 = 0;
+const RUNNING: u32 = 1;
+const ABORTED: u32 = 2;
+const DONE: u32 = 3;
+
+#[derive(Drop)]
+struct Job<A, T> {
+    state: u32,
+    released: u32,
+    signal: Signal,
+    work: fn(A) -> T,
+    input: Result<A, ()>,
+    output: Result<T, ()>,
+}
+
+pub struct BlockingJoinHandle<A: Drop, T: Drop> {
+    job: *mut Job<A, T>,
+    error: JoinError,
+}
+
+fn pages<A, T>() -> usize {
+    let n = mem::size_of::<Job<A, T>>();
+    if n > 18446744073709547520 || mem::align_of::<Job<A, T>>() > 4096 { return 0; }
+    ((n + 4095) / 4096) * 4096
+}
+
+// Only the driver increments. Any worker can retire, including during spawn.
+fn change(add: bool) -> bool {
+    let p = ACTIVE.get();
+    loop {
+        let before = unsafe { worker::load(p) };
+        if add && before >= LIMIT { return false; }
+        let after = if add { before + 1 } else { before - 1 };
+        if unsafe { worker::compare_exchange(p, before, after) } == before {
+            if after == 0 { worker::wake_all(p); }
+            return true;
+        }
+    }
+}
+
+pub(super) fn drain() {
+    let p = ACTIVE.get();
+    loop {
+        let count = unsafe { worker::load(p) };
+        if count == 0 { return; }
+        // The permanent counter cannot disappear between load and wait.
+        unsafe { worker::wait(p, count); }
+    }
+}
+
+unsafe fn destroy<A: Drop, T: Drop>(p: *mut Job<A, T>) {
+    // No outstanding owner. Drop the signal and any unread payload once.
+    unsafe {
+        mem::drop_in_place(p);
+        mem::unmap_pages(p as *mut u8, pages::<A, T>());
+    }
+}
+
+unsafe fn release<A: Drop, T: Drop>(p: *mut Job<A, T>) {
+    // The second release synchronizes with the first owner's last use.
+    unsafe {
+        if worker::compare_exchange(&raw mut (*p).released, 0, 1) == 1 { destroy(p); }
+    }
+}
+
+// End the argument's scope before publishing completion. This also drops
+// the argument of a job aborted before the worker could claim it.
+unsafe fn execute<A: Drop, T: Drop>(p: *mut Job<A, T>) {
+    unsafe {
+        let arg = mem::replace(&mut (*p).input, Err(()));
+        if worker::compare_exchange(&raw mut (*p).state, QUEUED, RUNNING) == QUEUED {
+            if let Ok(a) = arg {
+                let work = (*p).work;
+                (*p).output = Ok(work(a));
+            }
+        }
+    }
+}
+
+unsafe fn run<A: Drop, T: Drop>(p: *mut Job<A, T>) {
+    // The worker alone moves input out. DONE publishes the output before
+    // signaling epoll. The worker reference keeps the descriptor open.
+    unsafe {
+        execute(p);
+        worker::store(&raw mut (*p).state, DONE);
+        (*p).signal.set(true);
+        release(p);
+    }
+    change(false);
+}
+
+fn failed<A: Drop, T: Drop>(error: JoinError) -> BlockingJoinHandle<A, T> {
+    BlockingJoinHandle { job: 0 as *mut Job<A, T>, error }
+}
+
+/// Safety: call from the driver. The callback, owned argument, output and
+/// their destructors must be safe on either thread. They must not touch
+/// driver-local state or depend on the executor making progress at shutdown.
+pub unsafe fn spawn_blocking<A: Drop + 'static, T: Drop + 'static>(
+    work: fn(A) -> T, arg: A,
+) -> BlockingJoinHandle<A, T> {
+    let id = match dynamic::reserve_id() { Ok(id) => id, Err(e) => return failed(e) };
+    let n = pages::<A, T>();
+    if n == 0 { return failed(JoinError { id, code: -75 }); }
+    let signal = match Signal::new() { Ok(s) => s, Err(e) => return failed(JoinError { id, code: e }) };
+    let p = unsafe { mem::map_pages(n) } as *mut Job<A, T>;
+    if mem::addr(p) == 0 { return failed(JoinError { id, code: -12 }); }
+    // The mapping is private and page aligned. Both ownership shares
+    // exist before the native thread can run, even if it finishes first.
+    unsafe {
+        mem::store(p, Job { state: QUEUED, released: 0, signal, work, input: Ok(arg), output: Err(()) });
+        if !change(true) {
+            destroy(p);
+            return failed(JoinError { id, code: -11 });
+        }
+        if !worker::spawn(run::<A, T>, p, 0) {
+            destroy(p);
+            change(false);
+            return failed(JoinError { id, code: -11 });
+        }
+    }
+    BlockingJoinHandle { job: p, error: JoinError { id, code: -125 } }
+}
+
+impl<A: Drop, T: Drop> BlockingJoinHandle<A, T> {
+    pub fn id(&self) -> Id { self.error.id }
+    pub fn is_finished(&self) -> bool {
+        mem::addr(self.job) == 0 || unsafe { worker::load(&raw const (*self.job).state) } == DONE
+    }
+    pub fn abort(&self) {
+        if mem::addr(self.job) != 0 {
+            unsafe { worker::compare_exchange(&raw mut (*self.job).state, QUEUED, ABORTED); }
+        }
+    }
+    fn result(&self, cx: &mut Context<'_>) -> Poll<Result<T, JoinError>> {
+        if mem::addr(self.job) == 0 { return Poll::Ready(Err(self.error)); }
+        // The handle owns this reference through polling. Only this
+        // thread takes the output and only after observing DONE.
+        unsafe {
+            if !self.is_finished() {
+                (*self.job).signal.wait(cx);
+                return Poll::Pending;
+            }
+            match mem::replace(&mut (*self.job).output, Err(())) {
+                Ok(v) => Poll::Ready(Ok(v)), Err(_) => Poll::Ready(Err(self.error)),
+            }
+        }
+    }
+}
+
+impl<A: Drop, T: Drop> Drop for BlockingJoinHandle<A, T> {
+    fn drop(&mut self) {
+        if mem::addr(self.job) != 0 { unsafe { release(self.job); } }
+    }
+}
+
+impl<A: Drop, T: Drop> Future for BlockingJoinHandle<A, T> {
+    type Output = Result<T, JoinError>;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> { self.result(cx) }
+    fn finish(pin self) {}
+}
+
+impl<'a, A: Drop, T: Drop> Future for &'a mut BlockingJoinHandle<A, T> {
+    type Output = Result<T, JoinError>;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> { self.result(cx) }
+    fn finish(pin self) {}
+}

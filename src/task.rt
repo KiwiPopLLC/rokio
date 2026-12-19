@@ -61,3 +61,6 @@ impl<F: Future + Drop> Task<F> {
         Poll::Pending
     }
 }
+
+mod blocking;
+pub use blocking::{spawn_blocking, BlockingJoinHandle};

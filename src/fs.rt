@@ -1,5 +1,5 @@
-//! Linux x86-64 regular files. Operations yield before synchronous syscalls.
-//! Use local files only. There is no background blocking pool.
+//! Linux x86-64 regular files. Opening paths, path metadata and sync
+//! operations use native workers. Byte I/O still runs on the driver.
 use crate::io::{AsyncRead, AsyncWrite, AsyncReadExt, AsyncWriteExt, SeekFrom};
 use crate::task::yield_now;
 
@@ -46,13 +46,22 @@ fn word(stat: &[u8; 144], at: usize) -> u64 {
     size
 }
 
-async fn stat_at<const N: usize>(name: &[u8; N], flags: u32) -> Result<Metadata, isize> {
-    yield_now().await;
-    let p = match path(name) { Ok(v) => v, Err(e) => return Err(e) };
+#[derive(Drop)]
+struct PathOp { name: [u8; 4096], len: usize, flags: u32, mode: u32 }
+
+fn stat_path(op: PathOp) -> Result<Metadata, isize> {
     let mut stat = [0u8; 144];
-    // The NUL-terminated path and complete stat output stay live through the call.
-    let rc = unsafe { os::newfstatat(CWD, &raw const p[0], &raw mut stat[0], flags, N + 1) };
+    // The worker owns the terminated path and complete stat output.
+    let rc = unsafe { os::newfstatat(CWD, &raw const op.name[0], &raw mut stat[0], op.flags, op.len) };
     decode(&stat, rc)
+}
+
+async fn stat_at<const N: usize>(name: &[u8; N], flags: u32) -> Result<Metadata, isize> {
+    let name = match path(name) { Ok(v) => v, Err(e) => return Err(e) };
+    let op = PathOp { name, len: N + 1, flags, mode: 0 };
+    // Only owned bytes and plain metadata cross the thread boundary.
+    let job = unsafe { crate::task::spawn_blocking(stat_path, op) };
+    match job.await { Ok(result) => result, Err(e) => Err(e.raw_os_error()) }
 }
 
 pub async fn metadata<const N: usize>(name: &[u8; N]) -> Result<Metadata, isize> {
@@ -136,17 +145,31 @@ impl OpenOptions {
 
     pub async fn open<const N: usize>(&self, name: &[u8; N]) -> Result<File, isize> {
         let flags = match self.flags() { Ok(v) => v, Err(e) => return Err(e) };
-        yield_now().await;
-        let p = match path(name) { Ok(v) => v, Err(e) => return Err(e) };
-        // The path includes a final zero and the returned descriptor is uniquely owned.
-        let fd = unsafe { os::openat(CWD, &raw const p[0], flags, self.permissions, N + 1) };
-        if fd < 0 { return Err(fd); }
-        let file = File { fd: fd as u32, ready: false };
-        let info = match file.stat() { Ok(v) => v, Err(e) => return Err(e) };
-        if info.is_dir() { return Err(-21); }
-        if !info.is_file() { return Err(-22); }
-        Ok(file)
+        let name = match path(name) { Ok(v) => v, Err(e) => return Err(e) };
+        let op = PathOp { name, len: N + 1, flags, mode: self.permissions };
+        // The worker owns the path and transfers its unique fd on success.
+        // A detached result closes the descriptor on the last release.
+        let job = unsafe { crate::task::spawn_blocking(open_path, op) };
+        match job.await { Ok(result) => result, Err(e) => Err(e.raw_os_error()) }
     }
+}
+
+fn open_path(op: PathOp) -> Result<File, isize> {
+    // The path includes a final zero and the returned descriptor is uniquely owned.
+    let fd = unsafe { os::openat(CWD, &raw const op.name[0], op.flags, op.mode, op.len) };
+    if fd < 0 { return Err(fd); }
+    let file = File { fd: fd as u32, ready: false };
+    let info = match file.stat() { Ok(v) => v, Err(e) => return Err(e) };
+    if info.is_dir() { return Err(-21); }
+    if !info.is_file() { return Err(-22); }
+    Ok(file)
+}
+
+fn sync_file(request: (File, bool)) -> Result<(), isize> {
+    let (file, data_only) = request;
+    // The worker owns this duplicate even when the caller cancels.
+    if data_only { done(unsafe { os::fdatasync(file.fd) }) }
+    else { done(unsafe { os::fsync(file.fd) }) }
 }
 
 pub struct File { fd: u32, ready: bool }
@@ -200,17 +223,15 @@ impl File {
         done(unsafe { os::ftruncate(self.fd, len as usize) })
     }
 
-    pub async fn sync_all(&self) -> Result<(), isize> {
-        yield_now().await;
-        // The descriptor remains owned for the duration of fsync.
-        done(unsafe { os::fsync(self.fd) })
+    async fn sync(&self, data_only: bool) -> Result<(), isize> {
+        let file = match self.try_clone().await { Ok(f) => f, Err(e) => return Err(e) };
+        // File owns its descriptor and its destructor only calls close.
+        let job = unsafe { crate::task::spawn_blocking(sync_file, (file, data_only)) };
+        match job.await { Ok(result) => result, Err(e) => Err(e.raw_os_error()) }
     }
 
-    pub async fn sync_data(&self) -> Result<(), isize> {
-        yield_now().await;
-        // The descriptor remains owned for the duration of fdatasync.
-        done(unsafe { os::fdatasync(self.fd) })
-    }
+    pub async fn sync_all(&self) -> Result<(), isize> { self.sync(false).await }
+    pub async fn sync_data(&self) -> Result<(), isize> { self.sync(true).await }
 
     fn turn(&mut self, cx: &mut Context<'_>) -> bool {
         if self.ready { self.ready = false; return true; }

@@ -1,6 +1,6 @@
 # Rokio
 
-Rokio is a single-threaded async runtime for [Rattle](https://github.com/anthropics/rattle).
+Rokio is a current-thread async runtime with native blocking workers for [Rattle](https://github.com/anthropics/rattle).
 Its first use case is a loopback TCP server that keeps serving other clients
 while one is idle or slow to read.
 
@@ -478,14 +478,52 @@ The module also provides `metadata`, `symlink_metadata`, `try_exists`,
 `io::copy`, preserves the nine ordinary permission bits and rejects a
 destination referring to the same inode with `-22`.
 
-Use trusted local paths. Rokio yields between file operations but calls
-the kernel on the driver thread. Slow disk I/O can delay other tasks and
-timeouts. There is no blocking pool. Cancellation releases owned descriptors
-and can leave completed writes, truncations or created directories in place.
-Directory enumeration and recursive removal remain unsupported.
+Use trusted local paths. File opens, path-based metadata queries and
+`File::sync_data` / `sync_all` run on native workers. Sync operations
+duplicate the descriptor so cancellation cannot close it under the worker.
+Other operations including byte reads, writes and directory enumeration
+still issue synchronous syscalls on the driver and can delay timers. A
+canceled open can still create or truncate a file. Recursive removal is
+unsupported.
 The [filesystem test](tests/fs/main.rt) requires a writable current directory
 and creates its own temporary `.rokio-fs-test` directory. It fails if the
 directory already exists.
+
+## Blocking work
+
+```rattle
+fn square(n: u32) -> u32 { n * n }
+
+async fn compute() -> Result<u32, rokio::task::JoinError> {
+    // Only a function of an owned integer runs on this worker.
+    let handle = unsafe { rokio::task::spawn_blocking(square, 6) };
+    handle.await
+}
+```
+
+Like [Tokio spawn_blocking](https://docs.rs/tokio/latest/tokio/task/fn.spawn_blocking.html),
+a started job runs to completion even after `abort()`. Aborting before
+the worker claims the input can cancel the job. Dropping the handle
+detaches the work. Await `&mut handle` to keep it after a timeout. A
+runtime waits for all its workers at shutdown, including detached jobs.
+Workers must be able to finish independently of the async driver.
+
+The bootstrap core lacks thread transfer checks for Rokio's driver-local
+types. Calling `spawn_blocking` is **unsafe**. Call from the driver only.
+The function, input, output and destructors must be safe on either thread
+and must never access the async scheduler, channels, task IDs or other
+driver-local state from a worker. The function takes one owned argument
+instead of a capturing closure. Both input and output must be static.
+`BlockingJoinHandle<A, T>` provides `id`, `is_finished` and `abort`.
+Async futures continue to run on one driver thread.
+
+Each job has a native thread, an eventfd and one page-rounded mapping.
+Up to 64 jobs may run concurrently. There is no waiting queue or worker
+reuse. Exhausting slots or failing to start a native thread returns a join
+error with code `-11`. Spawning outside the runtime returns `-6`. The
+[worker tests](tests/spawn/blocking.rt) need room for 64 native threads.
+They check simultaneous progress, cancellation, capacity, join errors,
+detached cleanup and shutdown. Builds require the updated bootstrap core.
 
 ## Clocks and deadlines
 
