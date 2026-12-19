@@ -1,0 +1,77 @@
+//! Move a blocking function to a dedicated OS thread. The only shared
+//! resource is the kernel socket pair. No worker touches the async queue.
+use core::{mem, Wait};
+
+pub(crate) struct Endpoint { pub(crate) fd: u32 }
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        // Each endpoint owns exactly one live descriptor.
+        unsafe { os::close(self.fd); }
+    }
+}
+
+#[derive(Drop)]
+struct Job { work: fn(u64) -> u64, input: u64, fd: u32 }
+
+unsafe fn run(p: *mut Job) {
+    // Ownership transferred on successful spawn. Copy all fields before
+    // releasing the single page. The caller owns the opposite endpoint.
+    let work = unsafe { (*p).work };
+    let input = unsafe { (*p).input };
+    let sender = Endpoint { fd: unsafe { (*p).fd } };
+    unsafe { mem::unmap_pages(p as *mut u8, 4096); }
+    let result = work(input);
+    deliver(sender, result);
+}
+
+pub(crate) fn deliver(sender: Endpoint, result: u64) {
+    loop {
+        // One local u64 in a single packet. MSG_NOSIGNAL handles cancellation.
+        let rc = unsafe { os::send(sender.fd, &raw const result as *const u8, 8, 16384, 0 as *const u8, 0) };
+        if rc != -4 { break; }
+    }
+}
+
+#[derive(Drop)]
+pub struct BlockingTask { pub(crate) receiver: Endpoint }
+
+/// Safety: work must be thread-safe and independent of Rokio's driver,
+/// including its task queue. It may outlive the handle and the runtime.
+pub unsafe fn spawn_blocking(work: fn(u64) -> u64, input: u64) -> Result<BlockingTask, isize> {
+    let mut pair = [0u32; 2];
+    // AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, two int outputs.
+    let rc = unsafe { os::socketpair(1, 526341, 0, &raw mut pair as *mut u8) };
+    if rc < 0 { return Err(rc); }
+    let receiver = Endpoint { fd: pair[0] };
+    // Job holds only a function pointer, a u64 and a descriptor.
+    let page = unsafe { mem::map_pages(4096) };
+    if mem::addr(page) == 0 {
+        unsafe { os::close(pair[1]); }
+        return Err(-12);
+    }
+    let p = page as *mut Job;
+    // Private, aligned mapping until spawn succeeds. Failure starts no worker.
+    unsafe { mem::store(p, Job { work, input, fd: pair[1] }); }
+    if !unsafe { core::spawn_thread(run, p, 0) } {
+        unsafe { mem::unmap_pages(page, 4096); os::close(pair[1]); }
+        return Err(-11);
+    }
+    Ok(BlockingTask { receiver })
+}
+
+impl Future for BlockingTask {
+    type Output = Result<u64, isize>;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut value = 0u64;
+        let fd = self.receiver.fd;
+        // The complete output fits in the live, aligned u64.
+        let n = unsafe { os::read(fd, &raw mut value as *mut u8, 8) };
+        if n == 8 { return Poll::Ready(Ok(value)); }
+        if n == -11 { *cx.0 = Wait::Io(fd, 1); }
+        else if n == -4 { cx.wake_by_ref(); }
+        else if n < 0 { return Poll::Ready(Err(n)); }
+        else { return Poll::Ready(Err(-32)); }
+        Poll::Pending
+    }
+    fn finish(pin self) {}
+}

@@ -1,0 +1,31 @@
+// The worker scans its own queue at index 0, then rotates through [1, end).
+// The submitting thread rotates through [0, end).
+#[total]
+pub(crate) fn advance(index: usize, first: usize, end: usize) -> usize
+    requires { first ≤ index }
+    requires { index < end }
+    ensures { first ≤ result }
+    ensures { result < end }
+    ensures { index + 1 ≡ end → result ≡ first }
+    ensures { index + 1 < end → result ≡ index + 1 }
+{
+    if index + 1 == end { first } else { index + 1 }
+}
+
+// Slot zero belongs to this driver. A scan visits the other slots in
+// cyclic order starting at victim. A one-driver pool only uses turn zero.
+#[total]
+pub(crate) fn queue_at(turn: usize, victim: usize, count: usize) -> usize
+    requires { count ≤ 16 }
+    requires { turn < count }
+    requires { 1 ≤ victim }
+    requires { 1 < count → victim < count }
+    ensures { result < count }
+    ensures { result ≡ 0 ↔ turn ≡ 0 }
+    ensures { 0 < turn → victim + turn ≤ count → result + 1 ≡ victim + turn }
+    ensures { 0 < turn → count < victim + turn → result + count ≡ victim + turn }
+{
+    if turn == 0 { return 0; }
+    let offset = victim + turn;
+    if offset <= count { offset - 1 } else { offset - count }
+}

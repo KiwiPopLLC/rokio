@@ -1,0 +1,57 @@
+use rokio::net::{lookup_host, UdpSocket};
+
+async fn serve(mut server: UdpSocket, bad: bool) -> u8 {
+    let mut buf = [0u8; 512];
+    let addr = match server.recv_from(&mut buf).await {
+        Ok((25, addr)) => addr, _ => return 71,
+    };
+    if buf[12] != 2 || buf[15] != 4 || buf[19] != b't' || (buf[22] != 1 && buf[22] != 28) { return 72; }
+    buf[2] = 129;
+    buf[3] = 128;
+    buf[7] = 1;
+    if bad { buf[0] = buf[0] ^ 1; }
+    let rr = [192u8,12,0,1,0,1,0,0,0,60,0,4,192,0,2,3];
+    let mut i = 0usize;
+    while i < 16 { buf[25 + i] = rr[i]; i += 1; }
+    if buf[22] == 28 {
+        buf[28] = 28;
+        buf[36] = 16;
+        buf[37] = 32;
+        buf[38] = 1;
+        buf[39] = 13;
+        buf[40] = 184;
+        buf[52] = 9;
+        return match server.send_to(&buf, 53, addr).await { Ok(53) => 0, _ => 82 };
+    }
+    match server.send_to(&buf, 41, addr).await { Ok(41) => 0, _ => 73 }
+}
+
+pub async fn check(bad: bool) -> u8 {
+    let server = match UdpSocket::bind(0).await { Ok(s) => s, _ => return 74 };
+    let addr = match server.local_addr() { Ok(a) => a, _ => return 75 };
+    match lookup_host(b"a..b", 80, addr).await { Err(-22) => {}, _ => return 76 }
+    let (sent, result) = rokio::future::join(serve(server, bad), lookup_host(b"db.test", 5432, addr)).await;
+    if sent != 0 { return sent; }
+    if bad { return match result { Err(-71) => 0, _ => 77 }; }
+    match result {
+        Ok(a) => if a.ip()[0] == 192 && a.ip()[3] == 3 && a.port() == 5432 { 0 } else { 78 },
+        Err(_) => 79,
+    }
+}
+
+pub async fn aaaa() -> u8 {
+    let mut ip = [0u8; 16];
+    ip[15] = 1;
+    let server = match UdpSocket::bind(rokio::net::SocketAddr::new_v6(ip, 0, 0)).await {
+        Ok(s) => s, _ => return 83,
+    };
+    let addr = match server.local_addr() { Ok(v) => v, _ => return 84 };
+    let request = rokio::net::lookup_host_v6(b"db.test", 5432, addr);
+    let (sent, result) = rokio::future::join(serve(server, false), request).await;
+    if sent != 0 { return sent; }
+    let answer = match result { Ok(v) => v, _ => return 85 };
+    match answer.ipv6() {
+        Ok(v) => if v[0] == 32 && v[15] == 9 && answer.port() == 5432 { 0 } else { 86 },
+        _ => 87,
+    }
+}

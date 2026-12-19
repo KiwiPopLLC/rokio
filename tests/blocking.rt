@@ -1,0 +1,23 @@
+use rokio::task::spawn_blocking;
+
+fn worker(id: u64) -> u64 {
+    // This syscall returns the calling thread ID without accessing memory.
+    if unsafe { os::gettid() } as u64 == id { return 0; }
+    18446744073709551615u64
+}
+
+async fn check() -> u8 {
+    let id = unsafe { os::gettid() } as u64;
+    // Worker uses no driver state or references.
+    let a = match unsafe { spawn_blocking(worker, id) } { Ok(t) => t, _ => return 1 };
+    let b = match unsafe { spawn_blocking(worker, id) } { Ok(t) => t, _ => return 2 };
+    match a.await { Ok(18446744073709551615) => {}, _ => return 3 }
+    match b.await { Ok(18446744073709551615) => {}, _ => return 4 }
+    0
+}
+
+fn main() -> u8 {
+    match rokio::block_on(rokio::time::timeout(2000, check())) {
+        Ok(Ok(code)) => code, _ => 5,
+    }
+}

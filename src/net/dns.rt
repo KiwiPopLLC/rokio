@@ -1,0 +1,114 @@
+//! Single-question DNS over a connected UDP socket.
+use super::{SocketAddr, UdpSocket};
+
+fn question<const N: usize>(host: &[u8; N], packet: &mut [u8; 512]) -> Result<usize, isize> {
+    if N == 0 || N > 253 { return Err(-22); }
+    packet[2] = 1; // recursion desired
+    packet[5] = 1;
+    let mut slot = 12usize;
+    let mut i = 0usize;
+    while i < N {
+        let b = host[i];
+        let pos = 13 + i;
+        let size = pos - slot - 1;
+        if b == b'.' {
+            if size == 0 || host[i - 1] == b'-' { return Err(-22); }
+            packet[slot] = size as u8;
+            slot = pos;
+        } else {
+            if size == 63 || !((b >= b'a' && b <= b'z') || (b >= b'A' && b <= b'Z')
+                || (b >= b'0' && b <= b'9') || (size > 0 && b == b'-')) { return Err(-22); }
+            packet[pos] = b;
+        }
+        i += 1;
+    }
+    if slot == 12 + N || host[N - 1] == b'-' { return Err(-22); }
+    packet[slot] = (12 + N - slot) as u8;
+    packet[15 + N] = 1; // A
+    packet[17 + N] = 1; // IN
+    Ok(18 + N)
+}
+
+fn short(data: &[u8; 513], pos: usize) -> usize {
+    (data[pos] as usize) * 256 + data[pos + 1] as usize
+}
+
+fn answer(query: &[u8; 512], end: usize, data: &[u8; 513], n: usize, port: u16)
+    -> Result<SocketAddr, isize> {
+    if n > 512 { return Err(-90); }
+    if n < end || data[0] != query[0] || data[1] != query[1]
+        || data[2] & 248 != 128 || short(data, 4) != 1 { return Err(-71); }
+    if data[2] & 2 != 0 { return Err(-90); }
+    let mut i = 12usize;
+    while i < end {
+        if data[i] != query[i] { return Err(-71); }
+        i += 1;
+    }
+    let code = data[3] & 15;
+    if code == 3 { return Err(-2); }
+    if code != 0 { return Err(-5); }
+    if short(data, 6) == 0 { return Err(-2); }
+    // Accept only the exact question owner, literal or compressed to byte 12.
+    if i + 2 > n { return Err(-71); }
+    if data[i] == 192 && data[i + 1] == 12 { i += 2; }
+    else {
+        let mut j = 12usize;
+        while j < end - 4 {
+            if i == n || data[i] != query[j] { return Err(-71); }
+            i += 1;
+            j += 1;
+        }
+    }
+    if i + 10 > n { return Err(-71); }
+    let kind = query[end - 3] as usize;
+    if short(data, i) != kind || short(data, i + 2) != 1 { return Err(-95); }
+    if kind == 28 {
+        if short(data, i + 8) != 16 || i + 26 > n { return Err(-71); }
+        let mut bytes = [0u8; 16];
+        let mut j = 0usize;
+        while j < 16 { bytes[j] = data[i + 10 + j]; j += 1; }
+        return Ok(SocketAddr::new_v6(bytes, port, 0));
+    }
+    if short(data, i + 8) != 4 || i + 14 > n { return Err(-71); }
+    i += 10;
+    Ok(SocketAddr::new([data[i], data[i + 1], data[i + 2], data[i + 3]], port))
+}
+
+/// Resolve the first direct A record using a caller-selected resolver.
+/// Apply time::timeout for a deadline. Dropping the future closes its socket.
+pub async fn lookup_host<const N: usize>(host: &[u8; N], port: u16, resolver: SocketAddr)
+    -> Result<SocketAddr, isize> {
+    lookup(host, port, resolver, false).await
+}
+
+/// Resolve the first direct AAAA record. The resolver can use either family.
+pub async fn lookup_host_v6<const N: usize>(host: &[u8; N], port: u16, resolver: SocketAddr)
+    -> Result<SocketAddr, isize> {
+    lookup(host, port, resolver, true).await
+}
+
+async fn lookup<const N: usize>(host: &[u8; N], port: u16, resolver: SocketAddr, v6: bool)
+    -> Result<SocketAddr, isize> {
+    let mut query = [0u8; 512];
+    let len = match question(host, &mut query) { Ok(len) => len, Err(e) => return Err(e) };
+    if v6 { query[len - 3] = 28; }
+    // Fill just the transaction ID. GRND_NONBLOCK keeps the driver responsive.
+    let random = unsafe { os::getrandom(&raw mut query[0], 2, 1) };
+    if random < 0 { return Err(random); }
+    if random != 2 { return Err(-5); }
+    let any = if resolver.is_ipv6() { SocketAddr::new_v6([0u8; 16], 0, 0) }
+        else { SocketAddr::new([0, 0, 0, 0], 0) };
+    let mut socket = match UdpSocket::bind(any).await {
+        Ok(s) => s, Err(e) => return Err(e),
+    };
+    if let Err(e) = socket.connect(resolver).await { return Err(e); }
+    match socket.send(&query, len).await {
+        Ok(n) => if n != len { return Err(-5); },
+        Err(e) => return Err(e),
+    }
+    let mut data = [0u8; 513];
+    match socket.recv(&mut data).await {
+        Ok(n) => answer(&query, len, &data, n, port),
+        Err(e) => Err(e),
+    }
+}

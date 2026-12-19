@@ -1,0 +1,181 @@
+//! A pool of thread-local async drivers. Only numeric messages cross
+//! threads. Each future is constructed and pinned on its selected worker.
+use core::{mem, Wait};
+use crate::task::{spawn, BlockingTask};
+use crate::task::blocking::{Endpoint, deliver};
+use crate::runtime::Runtime;
+
+mod rotation;
+
+#[derive(Drop)]
+pub struct MultiThread {
+    senders: Queues,
+    next: usize,
+}
+
+struct Queues {
+    fds: [u32; 16],
+    count: usize,
+}
+
+fn pair() -> Result<[u32; 2], isize> {
+    let mut sockets = [0u32; 2];
+    // Two int outputs for AF_UNIX SOCK_SEQPACKET, nonblocking and CLOEXEC.
+    let rc = unsafe { os::socketpair(1, 526341, 0, &raw mut sockets as *mut u8) };
+    if rc < 0 { return Err(rc); }
+    Ok(sockets)
+}
+
+impl Queues {
+    fn empty() -> Self { Queues { fds: [0u32; 16], count: 0 } }
+
+    fn push(&mut self, fd: u32) {
+        self.fds[self.count] = fd;
+        self.count += 1;
+    }
+
+    fn for_worker(&self, local: usize) -> Result<Self, isize> {
+        let mut queues = Self::empty();
+        let mut index = local;
+        while queues.count < self.count {
+            // F_DUPFD_CLOEXEC. Each driver owns independent references to
+            // the same packet queues, including during partial startup.
+            let fd = unsafe { os::fcntl_dupfd_cloexec(self.fds[index], 1030, 0) };
+            if fd < 0 { return Err(fd); }
+            queues.push(fd as u32);
+            index = rotation::advance(index, 0, self.count);
+        }
+        Ok(queues)
+    }
+}
+
+#[derive(Drop)]
+struct Launch<F> { make: fn(u64) -> F, queues: Queues }
+
+#[derive(Drop)]
+struct Receive<'a> { queues: &'a Queues, victim: usize }
+
+impl<'a> Future for Receive<'a> {
+    type Output = Result<([u64; 2], usize), ()>;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut msg = [0u64; 2];
+        let mut wait = core::Interests {
+            fds: [0u32; 16], flags: [1u32; 16], len: 0, deadline: 18446744073709551615,
+        };
+        let mut i = 0usize;
+        while i < self.queues.count {
+            let index = rotation::queue_at(i, self.victim, self.queues.count);
+            let fd = self.queues.fds[index];
+            // SOCK_SEQPACKET hands the complete request and its reply fd
+            // to exactly one reader. A competing reader may have won.
+            let n = unsafe { os::read(fd, &raw mut msg as *mut u8, 16) };
+            if n == 16 {
+                let victim = if index == 0 { self.victim }
+                    else { rotation::advance(index, 1, self.queues.count) };
+                return Poll::Ready(Ok((msg, victim)));
+            }
+            if n == -4 { cx.wake_by_ref(); return Poll::Pending; }
+            if n == -11 {
+                wait.fds[wait.len] = fd;
+                wait.len += 1;
+            }
+            // EOF is permanent. Never park on a drained queue.
+            i += 1;
+        }
+        if wait.len == 0 { return Poll::Ready(Err(())); }
+        *cx.0 = Wait::Many(wait);
+        Poll::Pending
+    }
+    fn finish(pin self) {}
+}
+
+async fn execute<F: Future<Output = u64> + Drop>(work: F, sender: Endpoint) {
+    let result = work.await;
+    deliver(sender, result);
+}
+
+async fn dispatch<F: Future<Output = u64> + Drop + 'static>(queues: Queues, make: fn(u64) -> F) {
+    let mut victim = 1usize;
+    loop {
+        let next = Receive { queues: &queues, victim };
+        let (msg, following) = match next.await { Ok(m) => m, Err(_) => return };
+        victim = following;
+        // Ownership of the reply endpoint moves with each accepted message.
+        let reply = Endpoint { fd: msg[1] as u32 };
+        let _ = spawn(execute(make(msg[0]), reply));
+        crate::task::yield_now().await;
+    }
+}
+
+unsafe fn worker<F: Future<Output = u64> + Drop + 'static>(job: *mut Launch<F>) {
+    // Unique ownership of a page containing just the factory and queue descriptors.
+    let make = unsafe { (*job).make };
+    let queues = unsafe { mem::replace(&mut (*job).queues, Queues::empty()) };
+    unsafe { mem::unmap_pages(job as *mut u8, 4096); }
+    // EOF stops new work. run drains submitted tasks and their children.
+    let _ = Runtime::new().spawn(dispatch(queues, make)).run();
+}
+
+impl MultiThread {
+    /// Safety: make and all its futures must be safe to run concurrently
+    /// on distinct threads. Do not share driver-local handles or globals.
+    pub unsafe fn new<F: Future<Output = u64> + Drop + 'static>(
+        count: usize, make: fn(u64) -> F,
+    ) -> Result<MultiThread, isize> {
+        if count == 0 || count > 16 { return Err(-22); }
+        let mut pool = MultiThread { senders: Queues::empty(), next: 0 };
+        let mut readers = Queues::empty();
+        while readers.count < count {
+            let fds = match pair() { Ok(v) => v, Err(e) => return Err(e) };
+            pool.senders.push(fds[0]);
+            readers.push(fds[1]);
+        }
+        let mut local = 0usize;
+        while local < count {
+            let queues = match readers.for_worker(local) { Ok(q) => q, Err(e) => return Err(e) };
+            let page = unsafe { mem::map_pages(4096) };
+            if mem::addr(page) == 0 { return Err(-12); }
+            // The page fits a function pointer, 16 descriptors and a count.
+            // Only a successful launch transfers ownership to the new thread.
+            let p = page as *mut Launch<F>;
+            unsafe { mem::store(p, Launch { make, queues }); }
+            if !unsafe { core::spawn_thread(worker::<F>, p, 0) } {
+                unsafe {
+                    let _ = mem::replace(&mut (*p).queues, Queues::empty());
+                    mem::unmap_pages(page, 4096);
+                }
+                return Err(-11);
+            }
+            local += 1;
+        }
+        Ok(pool)
+    }
+
+    pub fn spawn(&mut self, input: u64) -> Result<BlockingTask, isize> {
+        let sockets = match pair() { Ok(v) => v, Err(e) => return Err(e) };
+        let receiver = Endpoint { fd: sockets[0] };
+        let msg = [input, sockets[1] as u64];
+        let fd = self.senders.fds[self.next];
+        loop {
+            // Atomic packet, no borrowed state. Suppress SIGPIPE on worker exit.
+            let rc = unsafe { os::send(fd, &raw const msg as *const u8, 16, 16384, 0 as *const u8, 0) };
+            if rc == -4 { continue; }
+            if rc != 16 {
+                unsafe { os::close(sockets[1]); }
+                return Err(if rc < 0 { rc } else { -32 });
+            }
+            self.next = rotation::advance(self.next, 0, self.senders.count);
+            return Ok(BlockingTask { receiver });
+        }
+    }
+}
+
+impl Drop for Queues {
+    fn drop(&mut self) {
+        while self.count > 0 {
+            self.count -= 1;
+            // Each descriptor is owned once, including on setup failure.
+            unsafe { os::close(self.fds[self.count]); }
+        }
+    }
+}
