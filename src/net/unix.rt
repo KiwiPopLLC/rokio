@@ -10,17 +10,21 @@ pub struct SocketAddr {
 
 impl SocketAddr {
     pub fn from_pathname<const N: usize>(path: &[u8; N]) -> Result<Self, isize> {
-        if N == 0 { return Err(-22); }
-        if N > 107 { return Err(-36); }
+        Self::from_pathname_prefix(path, N)
+    }
+
+    pub fn from_pathname_prefix<const N: usize>(path: &[u8; N], len: usize) -> Result<Self, isize> {
+        if len == 0 || len > N { return Err(-22); }
+        if len > 107 { return Err(-36); }
         let mut raw = [0u8; 110];
         raw[0] = 1;
         let mut i = 0usize;
-        while i < N {
+        while i < len {
             if path[i] == 0 { return Err(-22); }
             raw[2 + i] = path[i];
             i += 1;
         }
-        Ok(SocketAddr { raw, len: N + 3 })
+        Ok(SocketAddr { raw, len: len + 3 })
     }
 
     pub fn from_abstract_name<const N: usize>(name: &[u8; N]) -> Result<Self, isize> {

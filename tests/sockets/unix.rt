@@ -36,6 +36,8 @@ async fn pathname(listener: &UnixListener) -> u8 {
 pub async fn run() -> u8 {
     let code = datagrams().await;
     if code != 0 { return code; }
+    match SocketAddr::from_pathname_prefix(b"a", 2) { Err(-22) => {}, _ => return 201 }
+    match SocketAddr::from_pathname_prefix(b"a\0", 1) { Ok(_) => {}, _ => return 202 }
     match UnixListener::bind(b"a\0b") { Err(-22) => {}, _ => return 158 }
     match UnixListener::bind(&[65u8; 108]) { Err(-36) => {}, _ => return 159 }
     let (a, b) = match UnixStream::pair() { Ok(pair) => pair, _ => return 160 };

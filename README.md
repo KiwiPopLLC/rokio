@@ -660,7 +660,9 @@ Send calls take a buffer and a byte count. Zero-length datagrams are
 messages. Receiving into a short buffer discards the rest of the message.
 
 Pathnames are nonempty byte arrays without NUL, up to 107 bytes. The
-caller owns cleanup of the filesystem entry. For a Linux abstract name,
+caller owns cleanup of the filesystem entry. Use
+`net::unix::SocketAddr::from_pathname_prefix(&buf, len)` to select a
+nonempty prefix of a larger buffer. For a Linux abstract name,
 use `net::unix::SocketAddr::from_abstract_name` with up to 107 bytes,
 including any embedded NUL. Pass the address by reference to
 `UnixListener::bind_addr`, `UnixStream::connect_addr` or a datagram
