@@ -9,6 +9,8 @@ const WRITABLE: u32 = 4;
 const MSG_NOSIGNAL: u32 = 16384;
 const MSG_PEEK: u32 = 2;
 mod options;
+mod addr;
+pub use addr::{Resolve, SocketAddrs, lookup_host};
 mod udp;
 pub use udp::UdpSocket;
 
@@ -113,8 +115,8 @@ pub struct TcpListener { socket: Socket }
 pub struct TcpStream { socket: Socket }
 
 impl TcpListener {
-    pub async fn bind<A: ToSocketAddrs + Drop>(addr: A) -> Result<TcpListener, isize> {
-        listen(addr.to_socket_addrs())
+    pub async fn bind<A: Resolve + Drop>(addr: A) -> Result<TcpListener, isize> {
+        match addr.resolve() { Ok(a) => listen(a), Err(e) => Err(e) }
     }
 
     pub fn bind_loopback(port: u16) -> Result<TcpListener, isize> {
@@ -189,8 +191,8 @@ impl TcpSocket {
         match Socket::new(1) { Ok(socket) => Ok(TcpSocket { socket }), Err(e) => Err(e) }
     }
 
-    pub fn bind<A: ToSocketAddrs>(&self, address: A) -> Result<(), isize> {
-        self.socket.bind(address.to_socket_addrs())
+    pub fn bind<A: Resolve>(&self, address: A) -> Result<(), isize> {
+        self.socket.bind(match address.resolve() { Ok(a) => a, Err(e) => return Err(e) })
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr, isize> { self.socket.address(false) }
@@ -202,9 +204,9 @@ impl TcpSocket {
         Ok(TcpListener { socket: self.socket })
     }
 
-    pub async fn connect<A: ToSocketAddrs + Drop>(self, address: A) -> Result<TcpStream, isize> {
+    pub async fn connect<A: Resolve + Drop>(self, address: A) -> Result<TcpStream, isize> {
         let socket = self.socket;
-        let addr = address.to_socket_addrs().native();
+        let addr = match address.resolve() { Ok(a) => a, Err(e) => return Err(e) }.native();
         let rc = unsafe { os::connect(socket.fd, &raw const addr as *const u8, 16) };
         if rc == -115 {
             let ready = Readiness { fd: socket.fd, flags: WRITABLE };
@@ -234,7 +236,7 @@ impl TcpStream {
         TcpStream::connect(port).await
     }
 
-    pub async fn connect<A: ToSocketAddrs + Drop>(address: A) -> Result<TcpStream, isize> {
+    pub async fn connect<A: Resolve + Drop>(address: A) -> Result<TcpStream, isize> {
         let sock = match TcpSocket::new_v4() { Ok(s) => s, Err(e) => return Err(e) };
         sock.connect(address).await
     }

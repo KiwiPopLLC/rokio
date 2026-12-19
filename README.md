@@ -136,8 +136,19 @@ The [TCP test](tests/net/main.rt) uses these paths together.
 | `io::AsyncWriteExt` | `write`, `write_all`, `flush`, `shutdown` | Use an explicit length for the borrowed array prefix |
 
 Pass a `u16` for IPv4 loopback or use `SocketAddr::new([127u8, 0, 0, 1], port)`
-for a numeric IPv4 address. All examples and tests stay on loopback. There
-is no DNS resolution or IPv6 support. Pass zero to `TcpListener::bind` to request an available port. The resulting
+for a numeric IPv4 address. TCP and UDP methods also accept
+`b"127.0.0.1:8080"`, `b"localhost:8080"`, `(b"localhost", 8080u16)`,
+`([127u8, 0, 0, 1], 8080u16)` and borrowed addresses. The fallible
+`Resolve` trait also accepts existing `ToSocketAddrs` implementations.
+`net::lookup_host(address).await` yields a cursor whose `next()`
+returns one IPv4 address, then None. The only recognized hostname is
+localhost (case insensitive), mapped directly to 127.0.0.1. There is no
+DNS resolution or IPv6 support. `SocketAddr::from_str` accepts numeric
+addresses only. Use four decimal octets without leading zeros and a
+decimal port in 0 through 65535. Invalid inputs return -22. All socket
+tests use loopback for network traffic.
+
+Pass zero to `TcpListener::bind` to request an available port. The resulting
 `local_addr()` gives a `SocketAddr` with `ip()` and `port()`. See the
 [echo server](examples/echo/main.rt) for four workers sharing a listener.
 The original `bind_loopback` (synchronous), `connect_loopback` and `local_port`

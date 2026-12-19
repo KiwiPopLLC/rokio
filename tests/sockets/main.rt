@@ -2,7 +2,37 @@ use rokio::net::{SocketAddr, TcpSocket, TcpStream, UdpSocket};
 use rokio::runtime::Runtime;
 use rokio::time::timeout;
 
+async fn addresses() -> u8 {
+    use rokio::net::lookup_host;
+    let mut addrs = match lookup_host(b"192.0.2.1:65535").await { Ok(v) => v, _ => return 70 };
+    match addrs.next() {
+        core::Option::Some(a) => if a.port() != 65535 || a.ip()[2] != 2 { return 71; },
+        _ => return 72,
+    }
+    if let core::Option::Some(_) = addrs.next() { return 73; }
+    if let Ok(_) = lookup_host(b"127.0.0.1:65536").await { return 74; }
+    if let Ok(_) = lookup_host(b"127.0.0.1:").await { return 75; }
+    if let Ok(_) = lookup_host(b"127.0.0.1").await { return 76; }
+    if let Ok(_) = lookup_host(b"256.0.0.1:42").await { return 77; }
+    if let Ok(_) = SocketAddr::from_str(b"localhost:80") { return 78; }
+    if let Ok(_) = SocketAddr::from_str(b"127.00.0.1:1") { return 79; }
+    if let Ok(_) = SocketAddr::from_str(b"127.0..1:1") { return 80; }
+    match SocketAddr::from_str(b"127.0.0.1:00080") {
+        Ok(v) => if v.port() != 80 { return 81; }, _ => return 82,
+    }
+    let a = match UdpSocket::bind(b"localhost:0").await { Ok(s) => s, _ => return 83 };
+    let mut b = match UdpSocket::bind(([127u8,0,0,1], 0u16)).await { Ok(s) => s, _ => return 84 };
+    let dest = match b.local_addr() { Ok(v) => v, _ => return 85 };
+    if let Err(_) = a.try_send_to(b"a", 1, &dest) { return 86; }
+    let mut buf = [0u8; 1];
+    match b.recv(&mut buf).await { Ok(1) => {}, _ => return 87 }
+    match a.try_send_to(b"a", 1, b"127.0.0.1:-1") { Err(-22) => {}, _ => return 88 }
+    0
+}
+
 async fn udp() -> u8 {
+    let code = addresses().await;
+    if code != 0 { return code; }
     let mut a = match UdpSocket::bind(0).await { Ok(s) => s, Err(_) => return 1 };
     let mut b = match UdpSocket::bind(SocketAddr::new([127u8, 0, 0, 1], 0)).await {
         Ok(s) => s, Err(_) => return 2,
@@ -48,7 +78,7 @@ async fn tcp() -> u8 {
     if let Err(_) = socket.bind(0) { return 40; }
     let listener = match socket.listen(4) { Ok(s) => s, Err(_) => return 41 };
     let addr = match listener.local_addr() { Ok(a) => a, Err(_) => return 42 };
-    let mut a = match TcpStream::connect(addr).await { Ok(s) => s, Err(_) => return 43 };
+    let mut a = match TcpStream::connect((b"LOCALHOST", addr.port())).await { Ok(s) => s, Err(_) => return 43 };
     let mut b = match listener.accept().await { Ok(s) => s, Err(_) => return 44 };
     match a.peer_addr() { Ok(p) => if p.port() != addr.port() { return 45; }, Err(_) => return 46 }
     if let Err(_) = a.set_nodelay(true) { return 47; }

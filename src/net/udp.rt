@@ -1,23 +1,23 @@
 //! Nonblocking IPv4 datagrams. A successful send is one datagram, including
 //! empty payloads. Short receive buffers discard the remainder of a datagram.
-use super::{SocketAddr, Socket, ToSocketAddrs, Readiness, unit, size,
+use super::{SocketAddr, Socket, Resolve, Readiness, unit, size,
             READABLE, WRITABLE, MSG_PEEK, MSG_NOSIGNAL};
 
 #[derive(Drop)]
 pub struct UdpSocket { pub(crate) socket: Socket }
 
 impl UdpSocket {
-    pub async fn bind<A: ToSocketAddrs + Drop>(address: A) -> Result<UdpSocket, isize> {
+    pub async fn bind<A: Resolve + Drop>(address: A) -> Result<UdpSocket, isize> {
         let socket = match Socket::new(2) { Ok(s) => s, Err(e) => return Err(e) };
-        if let Err(e) = socket.bind(address.to_socket_addrs()) { return Err(e); }
+        if let Err(e) = socket.bind(match address.resolve() { Ok(a) => a, Err(e) => return Err(e) }) { return Err(e); }
         Ok(UdpSocket { socket })
     }
 
     pub fn local_addr(&self) -> Result<SocketAddr, isize> { self.socket.address(false) }
     pub fn peer_addr(&self) -> Result<SocketAddr, isize> { self.socket.address(true) }
 
-    pub async fn connect<A: ToSocketAddrs + Drop>(&mut self, address: A) -> Result<(), isize> {
-        let addr = address.to_socket_addrs().native();
+    pub async fn connect<A: Resolve + Drop>(&mut self, address: A) -> Result<(), isize> {
+        let addr = match address.resolve() { Ok(a) => a, Err(e) => return Err(e) }.native();
         // IPv4 sockaddr_in lives through this datagram peer selection.
         unit(unsafe { os::connect(self.socket.fd, &raw const addr as *const u8, 16) })
     }
@@ -34,9 +34,9 @@ impl UdpSocket {
         self.socket.send(data, len)
     }
 
-    pub fn try_send_to<const N: usize, A: ToSocketAddrs>(&self, data: &[u8; N], len: usize, address: A)
+    pub fn try_send_to<const N: usize, A: Resolve>(&self, data: &[u8; N], len: usize, address: A)
         -> Result<usize, isize> {
-        let addr = address.to_socket_addrs().native();
+        let addr = match address.resolve() { Ok(a) => a, Err(e) => return Err(e) }.native();
         if len > N { return Err(-22); }
         // The payload prefix and 16-byte destination are borrowed until return.
         size(unsafe { os::send(self.socket.fd, &raw const *data as *const u8,
@@ -53,10 +53,10 @@ impl UdpSocket {
         }
     }
 
-    pub async fn send_to<const N: usize, A: ToSocketAddrs + Drop>(
+    pub async fn send_to<const N: usize, A: Resolve + Drop>(
         &mut self, data: &[u8; N], len: usize, address: A,
     ) -> Result<usize, isize> {
-        let dest = address.to_socket_addrs();
+        let dest = match address.resolve() { Ok(a) => a, Err(e) => return Err(e) };
         loop {
             match self.try_send_to(data, len, dest) {
                 Err(-11) => if let Err(e) = self.writable().await { return Err(e); },
