@@ -1,3 +1,6 @@
+mod task_local;
+pub use task_local::{LocalKey, AccessError};
+pub mod futures { pub use super::task_local::TaskLocalFuture; }
 use core::Wait;
 use crate::driver::Turn;
 

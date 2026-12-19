@@ -1,0 +1,126 @@
+use rokio::task::{yield_now, spawn_blocking};
+use core::Option::{Some, None};
+
+#[derive(Drop)]
+struct Label { id: u32 }
+
+rokio::task_local! {
+    static NUMBER: u32;
+    pub static FLAG: bool;
+    static LABEL: Label
+}
+
+fn label_id(label: &Label) -> u32 { label.id }
+fn read_now() -> u32 { match NUMBER.try_get() { Ok(n) => n, _ => 0 } }
+fn nested(v: &u32) -> u32 {
+    if read_now() != *v { return 0; }
+    *v
+}
+fn sync() -> u32 {
+    if NUMBER.sync_scope(12, read_now) != 12 { return 0; }
+    match NUMBER.with(nested) { Ok(n) => n, _ => 0 }
+}
+
+async fn read() -> u32 {
+    let before = read_now();
+    yield_now().await;
+    if before != read_now() { return 999; }
+    rokio::time::sleep(1).await;
+    match NUMBER.try_with(nested) { Ok(n) => n, _ => 0 }
+}
+
+async fn inside() -> u8 {
+    if read_now() != 7 { return 201; }
+    match FLAG.get() { Ok(true) => {}, _ => return 202 }
+    match LABEL.try_with(label_id) { Ok(42) => {}, _ => return 203 }
+    let a = rokio::spawn(NUMBER.scope(1, read()));
+    let b = rokio::spawn(NUMBER.scope(2, read()));
+    let unscoped = rokio::spawn(read());
+    if NUMBER.scope(3, read()).await != 3 { return 204; }
+    if NUMBER.sync_scope(4, sync) != 4 || read_now() != 7 { return 205; }
+    match a.await { Ok(1) => {}, _ => return 206 }
+    match b.await { Ok(2) => {}, _ => return 207 }
+    match unscoped.await { Ok(0) => {}, _ => return 208 }
+    if read_now() != 7 { return 209; }
+    0
+}
+
+// Only the current-thread driver accesses these test observations.
+static DROPPED: core::UnsafeCell<u32> = core::UnsafeCell::new(0);
+static POLLED: core::UnsafeCell<u32> = core::UnsafeCell::new(0);
+
+struct Observe { ready: bool }
+impl Drop for Observe {
+    fn drop(&mut self) { unsafe { *DROPPED.get() = read_now(); } }
+}
+impl Future for Observe {
+    type Output = ();
+    fn poll(&pin mut self, _cx: &mut Context<'_>) -> Poll<()> {
+        unsafe { *POLLED.get() = read_now(); }
+        if self.ready { Poll::Ready(()) } else { Poll::Pending }
+    }
+    fn finish(pin self) {}
+}
+
+async fn cleanup() -> u8 {
+    NUMBER.scope(8, Observe { ready: true }).await;
+    if unsafe { *DROPPED.get() != 8 || *POLLED.get() != 8 } { return 210; }
+    let task = rokio::spawn(NUMBER.scope(9, Observe { ready: false }));
+    while unsafe { *POLLED.get() != 9 } { yield_now().await; }
+    task.abort();
+    match task.await { Err(e) => if !e.is_cancelled() { return 211; }, _ => return 212 }
+    if unsafe { *DROPPED.get() } != 9 || read_now() != 7 { return 213; }
+    0
+}
+
+// Project a pinned wrapper to take the value before its first poll.
+#[derive(Drop)]
+struct Take<F: Drop> {
+    pin inner: rokio::task::futures::TaskLocalFuture<u32, F>,
+    taken: bool,
+}
+impl<F: Future<Output = u32> + Drop> Future for Take<F> {
+    type Output = u32;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<u32> {
+        if !self.taken {
+            match self.inner.take_value() { Some(10) => {}, _ => return Poll::Ready(101) }
+            match self.inner.take_value() { None => {}, _ => return Poll::Ready(102) }
+            self.taken = true;
+        }
+        self.inner.poll(cx)
+    }
+    fn finish(pin self) {}
+}
+
+// Only integers cross threads. No worker touches the driver observations.
+fn worker(n: u32) -> u32 {
+    if read_now() != 0 { return 900; }
+    let result = NUMBER.sync_scope(n, sync);
+    if read_now() != 0 { return 901; }
+    result
+}
+
+async fn exercise() -> u8 {
+    let result = FLAG.scope(true, LABEL.scope(Label { id: 42 }, inside())).await;
+    if result != 0 { return result; }
+    if let Ok(_) = FLAG.get() { return 214; }
+    if let Ok(_) = LABEL.with(label_id) { return 215; }
+    let rc = cleanup().await; if rc != 0 { return rc; }
+    let empty = Take { inner: NUMBER.scope(10, read()), taken: false };
+    if empty.await != 0 || read_now() != 7 { return 216; }
+    let a = unsafe { spawn_blocking(worker, 20) };
+    let b = unsafe { spawn_blocking(worker, 21) };
+    match a.await { Ok(20) => {}, _ => return 217 }
+    match b.await { Ok(21) => {}, _ => return 218 }
+    if read_now() != 7 { return 219; }
+    0
+}
+
+pub fn run() -> u8 {
+    if NUMBER.sync_scope(6, sync) != 6 || read_now() != 0 { return 220; }
+    match rokio::block_on(NUMBER.scope(7, exercise())) {
+        Ok(0) => {}, Ok(n) => return n, _ => return 221,
+    }
+    if let Ok(_) = NUMBER.try_get() { return 222; }
+    0
+}

@@ -1,3 +1,4 @@
+mod scoped;
 mod shutdown;
 mod local;
 mod blocking;
@@ -135,6 +136,7 @@ async fn exercise() -> u8 {
 }
 
 fn main() -> u8 {
+    let scoped = scoped::run(); if scoped != 0 { return scoped; }
     let local = local::run(); if local != 0 { return local; }
     let workers = blocking::run(); if workers != 0 { return workers; }
     let stop = shutdown::run(); if stop != 0 { return stop; }

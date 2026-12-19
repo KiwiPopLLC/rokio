@@ -1083,6 +1083,45 @@ The [I/O tests](tests/io/main.rt) follow Tokio's
 and [text](https://github.com/tokio-rs/tokio/blob/acee732/tokio/tests/io_read_to_string.rs)
 cases with fixed storage and signed Linux errors.
 
+### Task-local values
+
+Use [`task_local!`](https://docs.rs/tokio/latest/tokio/macro.task_local.html)
+at module scope. A key holds a separate value for every scoped future.
+
+```rust
+rokio::task_local! {
+    static REQUEST_ID: u32;
+}
+
+async fn read_id() -> Result<u32, rokio::task::AccessError> {
+    rokio::task::yield_now().await;
+    REQUEST_ID.try_get()
+}
+
+async fn example() -> bool {
+    match REQUEST_ID.scope(42, read_id()).await {
+        Ok(42) => true, _ => false,
+    }
+}
+```
+
+`task::LocalKey<T>::scope` owns its value in a
+`task::futures::TaskLocalFuture<T, F>`. The wrapper installs a borrowed
+view during each poll and while dropping the inner future, including
+on abort. It restores the previous binding before returning control.
+Spawning a separate task or blocking callback does not copy the binding.
+Nested scopes temporarily shadow it. Pinned `take_value()` returns an
+`Option<T>` and leaves the key unavailable inside that wrapper, even if
+there is an outer binding. The key uses one pointer slot per native thread.
+
+`sync_scope` takes a function pointer. `with` and `try_with` pass a
+shared reference to a function pointer, and `get` and `try_get` copy a
+`Copy` value. All four accessors return `Result<R, AccessError>` because
+the bootstrap does not unwind panics. The borrowed callback cannot return
+a reference to the value. Rokio permits synchronous nested installation
+during a shared lookup. Tokio can panic for this reentrant use.
+See the [task-local tests](tests/spawn/scoped.rt).
+
 ### Local task sets
 
 `task::LocalSet` owns a separate queue on the current thread. You can
