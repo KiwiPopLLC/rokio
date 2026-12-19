@@ -41,7 +41,7 @@ impl Drop for Signal {
 }
 
 mod semaphore;
-pub use semaphore::{Semaphore, SemaphorePermit, Acquire, AcquireError, TryAcquireError};
+pub use semaphore::{OwnedSemaphore, OwnedSemaphorePermit, Semaphore, SemaphorePermit, Acquire, AcquireError, TryAcquireError};
 
 mod lock;
 pub use lock::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};

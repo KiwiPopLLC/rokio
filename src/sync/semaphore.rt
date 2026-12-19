@@ -182,3 +182,87 @@ impl<'a> Future for Acquire<'a> {
     }
     fn finish(pin self) {}
 }
+
+use super::shared::Shared;
+
+/// Single-driver analogue of Arc<Semaphore>. Each handle owns one reference.
+#[derive(Drop)]
+pub struct OwnedSemaphore { inner: Shared<'static, Semaphore> }
+
+impl Semaphore {
+    pub fn into_owned(self) -> Result<OwnedSemaphore, isize> {
+        match Shared::owned(self) { Ok(inner) => Ok(OwnedSemaphore { inner }), Err(e) => Err(e) }
+    }
+}
+
+impl core::ops::Deref for OwnedSemaphore {
+    type Target = Semaphore;
+    fn deref(&self) -> &Semaphore { &*self.inner }
+}
+
+impl OwnedSemaphore {
+    pub fn new(permits: usize) -> Result<Self, isize> {
+        match Semaphore::new(permits) { Ok(s) => s.into_owned(), Err(e) => Err(e) }
+    }
+
+    pub fn clone(&self) -> Self { OwnedSemaphore { inner: self.inner.clone() } }
+
+    pub fn try_acquire_owned(self) -> Result<OwnedSemaphorePermit, TryAcquireError> {
+        self.try_acquire_many_owned(1)
+    }
+
+    pub fn try_acquire_many_owned(self, count: usize) -> Result<OwnedSemaphorePermit, TryAcquireError> {
+        match self.inner.try_acquire_many(count) {
+            Ok(mut permit) => permit.count = 0,
+            Err(e) => return Err(e),
+        }
+        Ok(OwnedSemaphorePermit { semaphore: self, count })
+    }
+
+    pub async fn acquire_owned(self) -> Result<OwnedSemaphorePermit, AcquireError> {
+        self.acquire_many_owned(1).await
+    }
+
+    pub async fn acquire_many_owned(self, count: usize) -> Result<OwnedSemaphorePermit, AcquireError> {
+        // Borrowed acquisition handles FIFO ordering and cancellation. Transfer
+        // the count without returning it to the queue or changing state.held.
+        match self.inner.acquire_many(count).await {
+            Ok(mut permit) => permit.count = 0,
+            Err(e) => return Err(e),
+        }
+        Ok(OwnedSemaphorePermit { semaphore: self, count })
+    }
+}
+
+pub struct OwnedSemaphorePermit { semaphore: OwnedSemaphore, count: usize }
+
+impl OwnedSemaphorePermit {
+    pub fn num_permits(&self) -> usize { self.count }
+    pub fn semaphore(&self) -> &OwnedSemaphore { &self.semaphore }
+
+    pub fn split(&mut self, n: usize) -> Result<Self, TryAcquireError> {
+        if n > self.count { return Err(TryAcquireError::NoPermits); }
+        self.count -= n;
+        Ok(OwnedSemaphorePermit { semaphore: self.semaphore.clone(), count: n })
+    }
+
+    pub fn merge(&mut self, mut other: Self) -> Result<(), Self> {
+        // Live semaphores each own a distinct signal descriptor.
+        if self.semaphore.signal.fd != other.semaphore.signal.fd { return Err(other); }
+        self.count += other.count;
+        other.count = 0;
+        Ok(())
+    }
+
+    pub fn forget(mut self) {
+        let permit = SemaphorePermit { semaphore: &*self.semaphore, count: self.count };
+        self.count = 0;
+        permit.forget();
+    }
+}
+
+impl Drop for OwnedSemaphorePermit {
+    fn drop(&mut self) {
+        let _release = SemaphorePermit { semaphore: &*self.semaphore, count: self.count };
+    }
+}

@@ -729,3 +729,17 @@ keepidle and keepintvl (seconds), keepcnt (probes) and user_timeout
 (milliseconds), each with a matching setter. These extra controls support
 database connections without exposing raw descriptors. The
 [socket tests](tests/sockets/main.rt) exercise inheritance and invalid values.
+
+### Owned semaphore permits
+
+Use `OwnedSemaphore::new(n)` or `Semaphore::into_owned()` to move
+permits into spawned tasks on one driver. These fallible constructors
+allocate shared storage. The handle serves the role of Tokio's
+`Arc<Semaphore>` and dereferences to the same FIFO semaphore.
+
+`sem.clone().acquire_owned().await` and `acquire_many_owned(n)` consume
+a handle. The corresponding try_ methods return immediately. Canceling
+an acquisition removes its place in the queue. Dropping a permit returns
+its share unless `forget` consumed it. Splitting too many returns
+`TryAcquireError::NoPermits`. Merging a permit from another semaphore
+returns that permit unchanged. See [the owned-task tests](tests/owned/main.rt).

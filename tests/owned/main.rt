@@ -33,6 +33,8 @@ async fn listen(mut rx: broadcast::Receiver<'static, u32, 2>) -> u32 {
 }
 
 async fn check() -> u8 {
+    let permits = semaphore().await;
+    if permits != 0 { return permits; }
     let (tx, a) = match watch::owned_channel(1u32) { Ok(p) => p, _ => return 1 };
     let b = match tx.subscribe() { Ok(r) => r, _ => return 2 };
     let c = match a.clone() { Ok(r) => r, _ => return 3 };
@@ -199,4 +201,37 @@ async fn weak_senders() -> u8 {
     yield_now().await;
     release(receiver);
     match task.await { Ok(true) => 0, _ => 217 }
+}
+
+use rokio::sync::{OwnedSemaphore, OwnedSemaphorePermit, TryAcquireError, AcquireError};
+
+async fn hold_permit(p: OwnedSemaphorePermit) -> usize {
+    yield_now().await;
+    p.num_permits()
+}
+
+async fn semaphore() -> u8 {
+    let sem = match OwnedSemaphore::new(3) { Ok(v) => v, _ => return 220 };
+    {
+        let mut p = match sem.clone().acquire_many_owned(3).await { Ok(v) => v, _ => return 221 };
+        if let Ok(_) = p.split(4) { return 222; }
+        let s = match p.split(1) { Ok(v) => v, _ => return 223 };
+        if p.num_permits() != 2 || s.semaphore().available_permits() != 0 { return 224; }
+        if let Ok(_) = timeout(1, sem.clone().acquire_owned()).await { return 225; }
+        if let Err(_) = p.merge(s) { return 226; }
+        if p.num_permits() != 3 { return 227; }
+        match p.split(1) { Ok(v) => v.forget(), _ => return 228 }
+        let other = match OwnedSemaphore::new(1) { Ok(v) => v, _ => return 229 };
+        let foreign = match other.try_acquire_owned() { Ok(v) => v, _ => return 230 };
+        match p.merge(foreign) { Err(v) => if v.num_permits() != 1 { return 231; }, _ => return 232 }
+    }
+    if sem.available_permits() != 2 { return 233; }
+    let task = match sem.clone().try_acquire_many_owned(2) {
+        Ok(v) => rokio::spawn(hold_permit(v)), _ => return 234,
+    };
+    match sem.clone().try_acquire_owned() { Err(TryAcquireError::NoPermits) => {}, _ => return 235 }
+    match task.await { Ok(2) => {}, _ => return 236 }
+    if sem.available_permits() != 2 { return 237; }
+    sem.close();
+    match sem.acquire_owned().await { Err(AcquireError::Closed) => 0, _ => 238 }
 }
