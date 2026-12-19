@@ -86,6 +86,12 @@ pub unsafe fn spawn_blocking<A: Drop + 'static, T: Drop + 'static>(
     work: fn(A) -> T, arg: A,
 ) -> BlockingJoinHandle<A, T> {
     let id = match dynamic::reserve_id() { Ok(id) => id, Err(e) => return failed(e) };
+    unsafe { submit(id, work, arg) }
+}
+
+pub(super) unsafe fn submit<A: Drop + 'static, T: Drop + 'static>(
+    id: Id, work: fn(A) -> T, arg: A,
+) -> BlockingJoinHandle<A, T> {
     let n = pages::<A, T>();
     if n == 0 { return failed(JoinError { id, code: -75 }); }
     let signal = match Signal::new() { Ok(s) => s, Err(e) => return failed(JoinError { id, code: e }) };

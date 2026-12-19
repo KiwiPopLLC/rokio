@@ -110,6 +110,15 @@ current driver's wait-set limit. Task types may differ. `spawn` returns
 handles with `-125`. Cloned abort handles work even after detachment.
 Each queued or completed task counts toward `len()` until it is collected.
 
+The same set can mix futures with `unsafe { set.spawn_blocking(work, arg) }`
+and `unsafe { set.spawn_blocking_on(work, arg, &handle) }`. Both require
+the thread isolation guarantees of `task::spawn_blocking`. A saturated pool
+returns `-11` without adding a task. Aborting queued work skips its callback
+when a worker takes it. Running work finishes normally, so `shutdown` may
+wait for a blocking callback. Each such entry uses a driver task to observe
+worker completion. It counts in the live task metric, and its completion
+order reflects when the driver observed the result.
+
 `join_next` and `join_next_with_id` deliver completions in driver order.
 Canceling either pending wait leaves the collection intact. Use
 `try_join_next` or `try_join_next_with_id` for a nonblocking check.

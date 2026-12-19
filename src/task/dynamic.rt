@@ -1,6 +1,6 @@
 //! Runtime-owned tasks. The bootstrap executor has one thread and allows
 //! one active driver. No borrow of the queue spans user code, even Drop.
-use super::{task, Task};
+use super::{task, Task, BlockingJoinHandle};
 use crate::driver::Turn;
 use crate::sync::Signal;
 use core::{mem, UnsafeCell, Wait};
@@ -23,6 +23,7 @@ impl JoinError {
 // One mapping per task. The two C-layout prefixes are at offset zero.
 // The queue owns a reference until the frame has been destroyed. Each
 // handle owns another. Only JoinHandle<T> can move the output out.
+#[derive(Drop)]
 struct Header {
     id: Id,
     next: *mut Header,
@@ -32,6 +33,7 @@ struct Header {
     refs: usize,
     completion: u64,
     abort: bool,
+    cancel: fn(*mut Header),
     finished: bool,
     attached: bool,
 }
@@ -155,23 +157,48 @@ fn destroy<F: Future + Drop, T: Drop>(p: *mut Header) {
     }
 }
 
+fn success<T>(value: T) -> Result<T, ()> { Ok(value) }
+fn worker_result<T>(value: Result<T, JoinError>) -> Result<T, ()> {
+    match value { Ok(v) => Ok(v), Err(_) => Err(()) }
+}
+
+fn async_step<F: Future + Drop>(p: *mut Header, turn: &mut Turn, closing: bool) -> bool
+    where F::Output: Drop {
+    poll_job::<F, F::Output>(p, turn, closing, success::<F::Output>)
+}
+
+fn blocking_step<A: Drop, T: Drop>(p: *mut Header, turn: &mut Turn, closing: bool) -> bool {
+    poll_job::<BlockingJoinHandle<A, T>, T>(p, turn, closing, worker_result::<T>)
+}
+
+fn cancel_async(p: *mut Header) { unsafe { (*p).abort = true; } }
+
+fn cancel_blocking<A: Drop, T: Drop>(p: *mut Header) {
+    // Only the driver accesses this frame. Keep polling until the worker
+    // publishes either cancellation or the result of an already running job.
+    let job = p as *mut Job<BlockingJoinHandle<A, T>, T>;
+    unsafe {
+        if let Task::Live(handle, _) = &(*job).frame { handle.abort(); }
+    }
+}
+
 fn register<F, T>(p: *mut Header, turn: &mut Turn)
-    where F: Future<Output = T> + Drop, T: Drop {
+    where F: Future + Drop, T: Drop {
     unsafe { (*(p as *mut Job<F, T>)).frame.rearm(turn); }
 }
 
-fn poll_job<F, T>(p: *mut Header, turn: &mut Turn, closing: bool) -> bool
-    where F: Future<Output = T> + Drop, T: Drop {
+fn poll_job<F, T>(p: *mut Header, turn: &mut Turn, closing: bool, convert: fn(F::Output) -> Result<T, ()>) -> bool
+    where F: Future + Drop, T: Drop {
     // The scheduler owns p through the entire step, including cancellation.
     let previous = switch_id(unsafe { (*p).id });
-    let done = poll_frame::<F, T>(p, turn, closing);
+    let done = poll_frame::<F, T>(p, turn, closing, convert);
     switch_id(previous);
     if done { unsafe { (*CURRENT.get()).alive -= 1; } }
     done
 }
 
-fn poll_frame<F, T>(p: *mut Header, turn: &mut Turn, closing: bool) -> bool
-    where F: Future<Output = T> + Drop, T: Drop {
+fn poll_frame<F, T>(p: *mut Header, turn: &mut Turn, closing: bool, convert: fn(F::Output) -> Result<T, ()>) -> bool
+    where F: Future + Drop, T: Drop {
     // Only this callback accesses frame, at its original address. Handles
     // can access disjoint header fields during poll or frame destruction.
     let job = p as *mut Job<F, T>;
@@ -183,7 +210,8 @@ fn poll_frame<F, T>(p: *mut Header, turn: &mut Turn, closing: bool) -> bool
             match frame.step(turn) {
                 Poll::Pending => return false,
                 Poll::Ready(value) => {
-                    if (*p).attached { (*job).shared.output = Ok(value); }
+                    let output = convert(value);
+                    if (*p).attached { (*job).shared.output = output; }
                 }
             }
         }
@@ -272,26 +300,59 @@ pub(super) fn reserve_id() -> Result<Id, JoinError> {
 pub fn spawn<F: Future + Drop + 'static>(future: F) -> JoinHandle<F::Output>
     where F::Output: Drop + 'static {
     let id = match reserve_id() { Ok(id) => id, Err(e) => return failed(e.id, e.code) };
-    let n = bytes::<F, F::Output>();
-    if n == 0 { return failed(id, -75); }
-    let signal = match Signal::new() { Ok(s) => s, Err(e) => return failed(id, e) };
+    match allocate::<F, F::Output>(id, async_step::<F>, cancel_async) {
+        Ok((p, header, signal)) => enqueue(p, header, signal, future),
+        Err(e) => failed(id, e),
+    }
+}
+
+/// Reserve the driver frame before submitting work. Failed spawns must
+/// never leave a detached callback in the pool.
+pub(super) unsafe fn blocking_job<A: Drop + 'static, T: Drop + 'static>(
+    work: fn(A) -> T, arg: A,
+) -> JoinHandle<T> {
+    let id = match reserve_id() { Ok(id) => id, Err(e) => return failed(e.id, e.code) };
+    let (p, header, signal) = match allocate::<BlockingJoinHandle<A, T>, T>(
+        id, blocking_step::<A, T>, cancel_blocking::<A, T>,
+    ) {
+        Ok(v) => v, Err(e) => return failed(id, e),
+    };
+    let future = unsafe { super::blocking::submit(id, work, arg) };
+    if let Err(e) = future.started() {
+        unsafe { mem::unmap_pages(p, bytes::<BlockingJoinHandle<A, T>, T>()); }
+        return failed(id, e);
+    }
+    enqueue(p, header, signal, future)
+}
+
+fn allocate<F: Future + Drop, T: Drop>(
+    id: Id, step: fn(*mut Header, &mut Turn, bool) -> bool, cancel: fn(*mut Header),
+) -> Result<(*mut u8, Header, Signal), isize> {
+    let n = bytes::<F, T>();
+    if n == 0 { return Err(-75); }
+    let signal = match Signal::new() { Ok(s) => s, Err(e) => return Err(e) };
     let p = unsafe { mem::map_pages(n) };
-    if mem::addr(p) == 0 { return failed(id, -12); }
+    if mem::addr(p) == 0 { return Err(-12); }
     let header = Header {
-        id, next: 0 as *mut Header, step: poll_job::<F, F::Output>,
-        rearm: register::<F, F::Output>, destroy: destroy::<F, F::Output>,
+        id, next: 0 as *mut Header, step, cancel,
+        rearm: register::<F, T>, destroy: destroy::<F, T>,
         refs: 2, completion: 0, abort: false, finished: false, attached: true,
     };
+    Ok((p, header, signal))
+}
+
+fn enqueue<F: Future + Drop, T: Drop>(p: *mut u8, header: Header, signal: Signal, future: F) -> JoinHandle<T> {
+    let id = header.id;
     let shared = Shared { header, signal, output: Err(()) };
     // The fresh mapping is private, page aligned and large enough for the
     // concrete job. This is the only move of the frame before its first poll.
-    unsafe { mem::store(p as *mut Job<F, F::Output>, Job { shared, frame: task(future) }); }
+    unsafe { mem::store(p as *mut Job<F, T>, Job { shared, frame: task(future) }); }
     unsafe {
         (*CURRENT.get()).changed = true;
         (*CURRENT.get()).alive += 1;
     }
     push(p as *mut Header);
-    JoinHandle { ptr: p as *mut Shared<F::Output>, error: JoinError { id, code: -125 } }
+    JoinHandle { ptr: p as *mut Shared<T>, error: JoinError { id, code: -125 } }
 }
 
 fn finished(p: *mut Header) -> bool {
@@ -301,7 +362,8 @@ fn finished(p: *mut Header) -> bool {
 fn request_abort(p: *mut Header) {
     if !finished(p) {
         unsafe {
-            (*p).abort = true;
+            let cancel = (*p).cancel;
+            cancel(p);
             (*CURRENT.get()).changed = true;
         }
     }

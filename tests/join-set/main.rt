@@ -122,5 +122,75 @@ async fn capture() -> Result<rokio::runtime::Handle, rokio::runtime::TryCurrentE
 
 fn main() -> u8 {
     let stale = match rokio::block_on(capture()) { Ok(Ok(h)) => h, _ => return 98 };
+    let mut builder = rokio::runtime::Builder::new_current_thread();
+    let rt = match builder.max_blocking_threads(1).build() { Ok(v) => v, _ => return 96 };
+    match rt.block_on(timeout(2000, mixed(stale))) { Ok(Ok(0)) => {}, Ok(Ok(n)) => return n, _ => return 97 }
     match rokio::block_on(timeout(2000, checks(stale))) { Ok(Ok(n)) => n, _ => 99 }
+}
+
+use core::worker;
+static GATE: core::UnsafeCell<u32> = core::UnsafeCell::new(0);
+static CALLED: core::UnsafeCell<u32> = core::UnsafeCell::new(0);
+
+fn held(n: u32) -> u32 {
+    unsafe {
+        if worker::compare_exchange(GATE.get(), 0, 1) == 0 {
+            while worker::load(GATE.get()) == 1 { worker::wait(GATE.get(), 1); }
+        }
+    }
+    n + 1
+}
+fn queued(n: u8) -> u32 {
+    unsafe { worker::store(CALLED.get(), 1); }
+    n as u32
+}
+fn release() {
+    unsafe { worker::store(GATE.get(), 2); }
+    worker::wake_all(GATE.get());
+}
+struct Release {}
+impl Drop for Release { fn drop(&mut self) { release(); } }
+
+async fn mixed(stale: rokio::runtime::Handle) -> u8 {
+    let guard = Release {};
+    let rt = match rokio::runtime::Handle::current() { Ok(h) => h, _ => return 60 };
+    let mut set = JoinSet::new();
+    match unsafe { set.spawn_blocking_on(queued, 3u8, &stale) } { Err(-125) => {}, _ => return 61 }
+    let active = match unsafe { set.spawn_blocking(held, 41u32) } { Ok(h) => h, _ => return 62 };
+    while unsafe { worker::load(GATE.get()) } == 0 { yield_now().await; }
+    let waiting = match unsafe { set.spawn_blocking_on(queued, 7u8, &rt) } {
+        Ok(h) => h.clone(), _ => return 63,
+    };
+    active.abort();
+    waiting.abort();
+    if let Err(_) = set.spawn(first()) { return 64; }
+    match set.join_next().await { Some(Ok(11)) => {}, _ => return 65 }
+    if let Ok(_) = timeout(2, set.join_next()).await { return 66; }
+    if set.len() != 2 || active.is_finished() { return 67; }
+    release();
+    let mut completed = false;
+    let mut cancelled = false;
+    while !set.is_empty() {
+        match set.join_next_with_id().await {
+            Some(Ok((id, 42))) => completed = id.as_u64() == active.id().as_u64(),
+            Some(Err(e)) => cancelled = e.is_cancelled() && e.id().as_u64() == waiting.id().as_u64(),
+            _ => return 68,
+        }
+    }
+    if !completed || !cancelled || unsafe { worker::load(CALLED.get()) } != 0 { return 69; }
+    active.abort();
+    if let Err(_) = unsafe { set.spawn_blocking_on(queued, 12u8, &rt) } { return 70; }
+    match set.join_all().await {
+        Ok(mut out) => match out.next() { Some(12) => {}, _ => return 71 },
+        _ => return 72,
+    }
+    unsafe { worker::store(GATE.get(), 0); }
+    let mut shutdown = JoinSet::new();
+    if let Err(_) = unsafe { shutdown.spawn_blocking(held, 1u32) } { return 73; }
+    while unsafe { worker::load(GATE.get()) } == 0 { yield_now().await; }
+    if let Ok(_) = timeout(2, shutdown.shutdown()).await { return 74; }
+    release();
+    shutdown.shutdown().await;
+    if !shutdown.is_empty() { return 75; }
+    0
 }

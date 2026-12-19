@@ -44,7 +44,7 @@ impl Handle {
     pub fn id(&self) -> Id { self.id }
     pub fn runtime_flavor(&self) -> RuntimeFlavor { RuntimeFlavor::CurrentThread }
     pub fn metrics(&self) -> RuntimeMetrics { RuntimeMetrics { handle: *self } }
-    fn active(&self) -> bool { self.id.value == dynamic::current_runtime() }
+    pub(crate) fn active(&self) -> bool { self.id.value == dynamic::current_runtime() }
 
     pub fn spawn<F: Future + Drop + 'static>(&self, future: F) -> JoinHandle<F::Output>
         where F::Output: Drop + 'static {

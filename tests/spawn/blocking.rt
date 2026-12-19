@@ -106,7 +106,11 @@ async fn saturation() -> u8 {
         i += 1;
     }
     let extra = unsafe { spawn_blocking(increment, 0) };
-    let rejected = extra.is_finished();
+    let mut set = rokio::task::JoinSet::new();
+    let refused = match unsafe { set.spawn_blocking(ordered, 999u32) } {
+        Err(-11) => set.is_empty(), _ => false,
+    };
+    let rejected = extra.is_finished() && refused;
     let no_progress = unsafe { worker::load(ORDER.get()) } == 0;
     // Release the worker on every exit, including resource failures.
     unsafe { worker::store(HOLD.get(), 1); }
