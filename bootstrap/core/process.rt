@@ -1,4 +1,4 @@
-//! Immutable NUL-separated strings supplied by the loader.
+//! Initial process strings, terminal dimensions and standard output.
 //! No pointer, mutable reference or unbounded C string escapes this module.
 #[intrinsic = "inputs"]
 unsafe fn inputs() -> *const [*const u8; 6];
@@ -36,3 +36,29 @@ fn region(index: usize) -> Block
 
 pub fn arguments() -> Block { region(0) }
 pub fn variables() -> Block { region(1) }
+
+#[system_call = "ioctl_tiocgwinsz"]
+unsafe fn ioctl_tiocgwinsz(fd: u32, request: u32, buffer: *mut u8) -> isize;
+
+/// Linux x86-64 TIOCGWINSZ. Return columns and rows, including unset zeros.
+pub fn terminal_size(fd: u32) -> Result<(usize, usize), isize> {
+    let mut size = [0u8; 8];
+    // The kernel writes four little-endian u16 fields synchronously into
+    // the live eight-byte winsize buffer. Pixel dimensions are unused.
+    let rc = unsafe { ioctl_tiocgwinsz(fd, 21523, &raw mut size[0]) };
+    if rc < 0 { return Err(rc); }
+    let rows = size[0] as usize + 256 * size[1] as usize;
+    let cols = size[2] as usize + 256 * size[3] as usize;
+    Ok((cols, rows))
+}
+
+#[system_call = "write"]
+unsafe fn write(fd: u32, data: *const u8, len: usize) -> isize;
+
+/// Write one checked range to standard output. Preserve short writes and errno.
+pub fn stdout_write<const N: usize>(data: &[u8; N], start: usize, len: usize) -> isize {
+    if start > N || len > N - start { return -22; }
+    if len == 0 { return 0; }
+    // The nonempty range is within data and stays borrowed through write.
+    unsafe { write(1, &raw const data[start], len) }
+}

@@ -854,7 +854,13 @@ argument and environment bytes as `core::process::arguments()` and
 `core::process::variables()`. These are the initial process strings.
 The accessors use the `inputs` intrinsic. `len()` counts all bytes
 including terminators and `byte(index)` returns zero outside the region.
-No additional system calls are needed.
+Reading those strings requires no system calls.
+
+For compatibility with Rally, `core::process::terminal_size(fd)` returns
+the Linux terminal dimensions as (columns, rows) or a negative errno.
+`core::process::stdout_write(data, start, len)` performs one checked
+synchronous write and returns its byte count or a negative errno. Use
+Rokio's async stdout when blocking the driver would stall other tasks.
 
 ### Test programs
 
