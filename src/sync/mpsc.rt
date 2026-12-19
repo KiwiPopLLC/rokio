@@ -7,6 +7,8 @@ pub mod error {
     #[derive(Drop)]
     pub enum SendError<T> { Closed(T), Capacity(T), Io(T, isize) }
     #[derive(Drop)]
+    pub enum SendTimeoutError<T> { Timeout(T), Closed(T), Capacity(T), Io(T, isize) }
+    #[derive(Drop)]
     pub enum TrySendError<T> { Full(T), Closed(T), Io(T, isize) }
     #[derive(Drop)]
     pub enum TryRecvError { Empty, Disconnected, Io(isize) }
@@ -271,5 +273,127 @@ impl<'a, T, const N: usize> Sender<'a, T, N> {
             core::Option::Some(p) => Ok(p),
             core::Option::None => Err(SendError::Capacity(())),
         }
+    }
+}
+
+/// Owns the sender and one reserved slot. With owned_channel this can
+/// cross a spawn boundary without borrowing the task that reserved it.
+pub struct OwnedPermit<'a, T, const N: usize> {
+    sender: Sender<'a, T, N>,
+    active: bool,
+}
+
+impl<'a, T, const N: usize> OwnedPermit<'a, T, N> {
+    pub fn send(mut self, value: T) -> Sender<'a, T, N> where T: Drop {
+        // Transfer this permit's slot synchronously to the queue. The sender
+        // keeps the ring alive through both updates on the driver thread.
+        self.active = false;
+        unsafe { (*self.sender.channel.ring.get()).reserved -= 1; }
+        self.sender.channel.enqueue(value);
+        self.sender.clone()
+    }
+
+    pub fn release(self) -> Sender<'a, T, N> {
+        // Drop releases the slot and balances the temporary sender clone.
+        self.sender.clone()
+    }
+
+    pub fn same_channel(&self, other: &Self) -> bool {
+        self.sender.same_channel(&other.sender)
+    }
+
+    pub fn same_channel_as_sender(&self, sender: &Sender<'a, T, N>) -> bool {
+        self.sender.same_channel(sender)
+    }
+}
+
+impl<'a, T, const N: usize> Drop for OwnedPermit<'a, T, N> {
+    fn drop(&mut self) {
+        if self.active { self.sender.channel.release_slots(1); }
+    }
+}
+
+impl<'a, T, const N: usize> Receiver<'a, T, N> {
+    pub fn sender_strong_count(&self) -> usize {
+        // No suspension or callback during this driver-local snapshot.
+        unsafe { (*self.channel.ring.get()).senders }
+    }
+}
+
+impl<'a, T, const N: usize> Sender<'a, T, N> {
+    pub fn same_channel(&self, other: &Self) -> bool {
+        core::mem::addr(self.channel.ring.get()) == core::mem::addr(other.channel.ring.get())
+    }
+
+    pub async fn reserve_owned(self) -> Result<OwnedPermit<'a, T, N>, SendError<()>> {
+        match self.channel.spaces.acquire().await {
+            Ok(p) => self.channel.reserve_slots(p),
+            Err(AcquireError::Closed) => return Err(SendError::Closed(())),
+            Err(AcquireError::Capacity) => return Err(SendError::Capacity(())),
+            Err(AcquireError::Io(code)) => return Err(SendError::Io((), code)),
+        }
+        Ok(OwnedPermit { sender: self, active: true })
+    }
+
+    fn try_claim_slot(&self) -> Result<(), TryAcquireError> {
+        match self.channel.spaces.try_acquire() {
+            Ok(p) => { self.channel.reserve_slots(p); Ok(()) }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn try_reserve_owned(self) -> Result<OwnedPermit<'a, T, N>, TrySendError<Self>> {
+        match self.try_claim_slot() {
+            Ok(()) => {},
+            Err(TryAcquireError::Closed) => return Err(TrySendError::Closed(self)),
+            Err(TryAcquireError::NoPermits) => return Err(TrySendError::Full(self)),
+            Err(TryAcquireError::Io(code)) => return Err(TrySendError::Io(self, code)),
+        }
+        Ok(OwnedPermit { sender: self, active: true })
+    }
+}
+
+impl<'a, T: Drop, const N: usize> Sender<'a, T, N> {
+    /// A timeout cancels only the reservation and returns the unsent value.
+    pub async fn send_timeout(&self, value: T, duration: crate::time::Duration)
+        -> Result<(), error::SendTimeoutError<T>> {
+        match crate::time::timeout(duration, self.reserve()).await {
+            Ok(Ok(p)) => { p.send(value); Ok(()) }
+            Ok(Err(SendError::Closed(()))) => Err(error::SendTimeoutError::Closed(value)),
+            Ok(Err(SendError::Capacity(()))) => Err(error::SendTimeoutError::Capacity(value)),
+            Ok(Err(SendError::Io((), code))) => Err(error::SendTimeoutError::Io(value, code)),
+            Err(_) => Err(error::SendTimeoutError::Timeout(value)),
+        }
+    }
+}
+
+impl<'a, T: Copy + Drop, const N: usize> Receiver<'a, T, N> {
+    /// Wait only for the first item. After receiving it the rest of this
+    /// batch is synchronous, so cancellation never loses an item.
+    pub async fn recv_many<const M: usize>(&mut self, out: &mut [T; M], used: &mut usize, limit: usize)
+        -> Result<usize, RecvError> {
+        if *used > M { return Err(RecvError::Io(-22)); }
+        if limit == 0 { return Ok(0); }
+        if *used == M { return Err(RecvError::Io(-28)); }
+        let first = match self.recv().await {
+            Ok(value) => value,
+            Err(RecvError::Disconnected) => return Ok(0),
+            Err(e) => return Err(e),
+        };
+        out[*used] = first;
+        *used += 1;
+        let mut count = 1usize;
+        while count < limit && *used < M {
+            match self.try_recv() {
+                Ok(value) => {
+                    out[*used] = value;
+                    *used += 1;
+                    count += 1;
+                }
+                Err(TryRecvError::Io(code)) => return Err(RecvError::Io(code)),
+                _ => break,
+            }
+        }
+        Ok(count)
     }
 }

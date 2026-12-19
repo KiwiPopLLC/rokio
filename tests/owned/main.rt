@@ -110,6 +110,8 @@ async fn nested() -> u8 {
 }
 
 async fn run() -> u8 {
+    let rc = permits().await;
+    if rc != 0 { return rc; }
     if let Ok(_) = mpsc::owned_channel::<u32, 0>() { return 33; }
     if let Ok(_) = broadcast::owned_channel::<u32, 0>() { return 34; }
     let code = check().await;
@@ -121,4 +123,37 @@ async fn run() -> u8 {
 
 fn main() -> u8 {
     match rokio::block_on(timeout(3000, run())) { Ok(Ok(n)) => n, _ => 35 }
+}
+
+async fn deliver_reserved(permit: mpsc::OwnedPermit<'static, u32, 2>) -> bool {
+    yield_now().await;
+    let tx = permit.send(17);
+    tx.is_closed()
+}
+
+async fn permits() -> u8 {
+    let (tx, mut rx) = match mpsc::owned_channel::<u32, 2>() { Ok(p) => p, _ => return 180 };
+    let (other, _rx) = match mpsc::owned_channel::<u32, 2>() { Ok(p) => p, _ => return 181 };
+    let first = match tx.clone().reserve_owned().await { Ok(p) => p, _ => return 182 };
+    let second = match tx.clone().try_reserve_owned() { Ok(p) => p, _ => return 183 };
+    if !first.same_channel(&second) || first.same_channel_as_sender(&other) { return 184; }
+    if tx.capacity() != 0 || rx.sender_strong_count() != 3 { return 185; }
+    match tx.clone().try_reserve_owned() {
+        Err(mpsc::error::TrySendError::Full(back)) => if !back.same_channel(&tx) { return 186; },
+        _ => return 187,
+    }
+    if let Ok(_) = timeout(1, tx.clone().reserve_owned()).await { return 188; }
+    if rx.sender_strong_count() != 3 { return 189; }
+    let returned = second.release();
+    if returned.capacity() != 1 || returned.strong_count() != 3 { return 190; }
+    {
+        let _slot = match returned.reserve_owned().await { Ok(p) => p, _ => return 191 };
+    }
+    if tx.capacity() != 1 || rx.sender_strong_count() != 2 { return 192; }
+    rx.close();
+    let task = rokio::spawn(deliver_reserved(first));
+    match rx.recv().await { Ok(17) => {}, _ => return 193 }
+    match task.await { Ok(true) => {}, _ => return 194 }
+    if rx.sender_strong_count() != 1 { return 195; }
+    match tx.try_reserve_owned() { Err(mpsc::error::TrySendError::Closed(_)) => 0, _ => 196 }
 }

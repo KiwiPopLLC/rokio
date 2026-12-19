@@ -498,3 +498,21 @@ delimiter and returns the count added by this call. EOF returns zero when
 nothing was read. Cancellation preserves the updated length. On `-28`,
 the destination is full and the next byte remains buffered. An initial
 length outside the array returns `-22`.
+
+### Owned permits, timeouts and batch receives
+
+Use `tx.clone().reserve_owned().await` or `tx.clone().try_reserve_owned()`
+to reserve a slot and move the sender into an `OwnedPermit`. Only permits
+from `owned_channel` can outlive local channel storage. Both `send(value)`
+and `release()` return the sender. Dropping the permit releases the slot.
+Use `same_channel`, `same_channel_as_sender` and `sender_strong_count`
+to inspect channel identity and handle lifetime.
+
+`tx.send_timeout(value, duration).await` returns the original value if
+the channel closes, the reservation times out or the driver fails.
+`rx.recv_many(&mut out, &mut used, limit).await` appends to the caller's
+array and returns the number added. It waits for the first item only.
+A zero limit or a drained closed channel returns zero. A positive limit
+is capped at remaining array space. A full array returns `-28` before
+reading and an invalid starting length returns `-22`. Cancellation while
+waiting leaves both the queue and the caller's buffer unchanged.

@@ -48,6 +48,8 @@ async fn blocked(tx: Sender<'_, u32, 1>) -> u8 {
 }
 
 async fn drain() -> u8 {
+    let rc = batches().await;
+    if rc != 0 { return rc; }
     let code = reservations().await;
     if code != 0 { return code; }
     let mut storage = Storage::<u32, 2>::new();
@@ -115,4 +117,32 @@ async fn reservations() -> u8 {
         match rx2.try_recv() { Err(TryRecvError::Empty) => {}, _ => return 226 }
     }
     match rx2.try_recv() { Err(TryRecvError::Disconnected) => 0, _ => 227 }
+}
+
+async fn batches() -> u8 {
+    let mut storage = Storage::<u32, 3>::new();
+    let (tx, mut rx) = match channel(&mut storage) { Ok(pair) => pair, _ => return 230 };
+    let mut out = [99u32; 3];
+    let mut len = 1usize;
+    match rx.recv_many(&mut out, &mut len, 0).await { Ok(0) => {}, _ => return 231 }
+    if let Ok(_) = timeout(1, rx.recv_many(&mut out, &mut len, 2)).await { return 232; }
+    if len != 1 { return 233; }
+    let wait = rokio::time::Duration::from_millis(1);
+    if let Err(_) = tx.send_timeout(10, wait).await { return 234; }
+    if let Err(_) = tx.try_send(11) { return 235; }
+    if let Err(_) = tx.try_send(12) { return 236; }
+    match tx.send_timeout(13, wait).await {
+        Err(rokio::sync::mpsc::error::SendTimeoutError::Timeout(13)) => {}, _ => return 237,
+    }
+    match rx.recv_many(&mut out, &mut len, 3).await { Ok(2) => {}, _ => return 238 }
+    if out[0] != 99 || out[1] != 10 || out[2] != 11 || len != 3 { return 239; }
+    match rx.recv_many(&mut out, &mut len, 1).await { Err(RecvError::Io(-28)) => {}, _ => return 240 }
+    rx.close();
+    match tx.send_timeout(14, wait).await {
+        Err(rokio::sync::mpsc::error::SendTimeoutError::Closed(14)) => {}, _ => return 241,
+    }
+    len = 0;
+    match rx.recv_many(&mut out, &mut len, 3).await { Ok(1) => {}, _ => return 242 }
+    if out[0] != 12 || len != 1 { return 243; }
+    match rx.recv_many(&mut out, &mut len, 3).await { Ok(0) => 0, _ => 244 }
 }
