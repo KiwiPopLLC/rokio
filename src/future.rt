@@ -41,7 +41,7 @@ fn add(set: &mut Interests, wait: &Wait) -> bool {
     true
 }
 
-fn merge(a: &Wait, b: &Wait) -> Wait {
+pub(crate) fn merge(a: &Wait, b: &Wait) -> Wait {
     if let Wait::Failed(e) = a { return Wait::Failed(*e); }
     if let Wait::Failed(e) = b { return Wait::Failed(*e); }
     if let Wait::Runnable = a { return Wait::Runnable; }

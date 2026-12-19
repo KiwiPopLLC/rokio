@@ -292,3 +292,5 @@ pub trait AsyncSeekExt: AsyncSeek {
 impl<T: AsyncSeek> AsyncSeekExt for T {}
 
 pub use crate::sync::memory::{duplex, simplex, DuplexStream, SimplexReader, SimplexWriter};
+mod relay;
+pub use relay::{copy_bidirectional, copy_bidirectional_with_sizes, CopyBidirectional};

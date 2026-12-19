@@ -623,3 +623,12 @@ a blocked writer with -32, including for subsequent empty writes.
 Canceling a pending read or write leaves queued data unchanged. Canceling
 `write_all` can leave a prefix delivered. The endpoints run on one driver
 and yield after 64 nonempty poll attempts. See [stream tests](tests/io/memory.rt).
+
+`io::copy_bidirectional(&mut a, &mut b).await` returns the byte counts
+`(a_to_b, b_to_a)`. Each direction flushes and shuts down its destination
+at EOF while the reverse path can continue. The first I/O error ends
+the relay. Cancellation or failure can discard bytes already read.
+`copy_bidirectional_with_sizes` accepts two additional limits from 1
+through 8,192 and returns -22 for invalid limits. Both variants reserve
+two 8,192-byte buffers in the future. The [relay cases](tests/io/memory.rt)
+exercise loopback TCP, short writes, half-close and disconnected peers.
