@@ -1157,3 +1157,17 @@ FIFO named `test.fifo`. Without arguments the tests use anonymous pipes.
 The pinned compiler's Linux syscall table lacks fork, execve and wait4.
 Child-process spawning and Tokio's process-to-pipe conversions remain
 unsupported. Regular `fs::File` handles are separate from pipe descriptors.
+
+### Bootstrap thread-local records
+
+`#[thread_local] static SLOT: core::ThreadLocal<T>;` reserves a separate
+slot on each native thread. The unsafe `SLOT.get_or_init(initial)`
+returns a pointer valid only on that thread, until it exits. The first
+access initializes the slot. Later jobs on a reused worker see the same
+record. A replacement worker receives a fresh slot. Use only copyable
+records with no cleanup obligations. The bootstrap helper has no exit
+destructor. Never pass the pointer through a job result.
+
+This facility also supports Rastro's scoped subscribers. The async
+driver, its task queue and the blocking pool retain their existing
+ownership rules. See [worker lifecycle tests](tests/spawn/blocking.rt).

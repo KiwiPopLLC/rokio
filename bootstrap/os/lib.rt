@@ -153,3 +153,7 @@ pub unsafe fn ioctl_fionbio(fd: u32, request: u32, enable: *const u8) -> isize;
 pub unsafe fn readv(fd: u32, buffers: *mut u8, count: usize) -> isize;
 #[system_call = "writev"]
 pub unsafe fn writev(fd: u32, buffers: *const u8, count: usize) -> isize;
+#[system_call = "getpid"]
+pub unsafe fn getpid() -> isize;
+#[system_call = "gettid"]
+pub unsafe fn gettid() -> isize;

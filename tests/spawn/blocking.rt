@@ -161,6 +161,11 @@ async fn inspect(h: Handle) -> u8 {
     match first.await { Ok(4) => {}, _ => return 109 }
     match canceled.await { Err(e) => if !e.is_cancelled() { return 110; }, _ => return 111 }
     match next.await { Ok(6) => {}, _ => return 112 }
+    if exchange(20) != 73 { return 136; }
+    // A one-worker pool must see the same slot across both callbacks.
+    match unsafe { h.spawn_blocking(exchange, 45) }.await { Ok(73) => {}, _ => return 137 }
+    match unsafe { h.spawn_blocking(exchange, 46) }.await { Ok(45) => {}, _ => return 138 }
+    if exchange(21) != 20 { return 139; }
     let mut n = 0u32;
     while n < 200 {
         let work = unsafe { h.spawn_blocking(increment, n) };
@@ -195,12 +200,27 @@ fn handles() -> u8 {
     match rokio::block_on(stale(h)) { Ok(rc) => rc, _ => 127 }
 }
 
+#[thread_local]
+static SEQUENCE: core::ThreadLocal<u32>;
+
+// Only the current thread touches its counter. Return the previous value
+// by copy so no pointer to the worker stack or local storage escapes.
+fn exchange(value: u32) -> u32 {
+    unsafe {
+        let ptr = SEQUENCE.get_or_init(73);
+        let old = *ptr;
+        *ptr = value;
+        old
+    }
+}
+
 async fn reuse() -> u8 {
     let h = match Handle::current() { Ok(h) => h, _ => return 130 };
     let mut i = 0u32;
     while i < 4 {
-        let job = unsafe { h.spawn_blocking(increment, i) };
-        match job.await { Ok(v) => if v != i + 1 { return 131; }, _ => return 132 }
+        // Retiring the previous worker must also retire its slot.
+        let job = unsafe { h.spawn_blocking(exchange, i) };
+        match job.await { Ok(73) => {}, _ => return 132 }
         let mut retry = 0usize;
         while h.metrics().num_blocking_threads() != 0 {
             if retry == 100 { return 133; }

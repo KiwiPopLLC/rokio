@@ -209,3 +209,26 @@ impl char {
         Option::Some(unsafe { bit_cast(code) })
     }
 }
+
+/// A compiler-allocated slot per native thread. For bootstrap records
+/// without cleanup obligations only. Thread exit does not run Drop here.
+#[lang = "local"]
+pub struct ThreadLocal<T>(UnsafeCell<Option<UnsafeCell<T>>>);
+
+impl<T: Copy + Drop + 'static> ThreadLocal<T> {
+    /// The caller must access the slot only on the current thread, and
+    /// must never use the returned pointer after that thread exits.
+    pub unsafe fn get_or_init(&self, initial: T) -> *mut T {
+        // The compiler zero-initializes TLS. UnsafeCell hides T's niches,
+        // making the outer Option's zero tag None for every payload.
+        let slot = self.0.get();
+        unsafe {
+            if let Option::Some(value) = &*slot { return value.get(); }
+            mem::store(slot, Option::Some(UnsafeCell::new(initial)));
+            match &*slot {
+                Option::Some(value) => value.get(),
+                Option::None => 0 as *mut T,
+            }
+        }
+    }
+}
