@@ -1,0 +1,89 @@
+//! Operation budgets belong to a poll, including its inline children.
+//! Independently scheduled tasks enter with a fresh allowance.
+use core::UnsafeCell;
+
+const UNLIMITED: u8 = 255;
+#[thread_local]
+static LEFT: core::ThreadLocal<u8>;
+
+// The slot belongs to this native thread. No pointer or reference is
+// retained across user code, a poll or a suspension.
+fn remaining() -> u8 { unsafe { *LEFT.get_or_init(UNLIMITED) } }
+fn set(value: u8) { unsafe { *LEFT.get_or_init(UNLIMITED) = value; } }
+
+pub(crate) struct Scope { previous: u8 }
+fn enter(value: u8) -> Scope {
+    let previous = remaining();
+    set(value);
+    Scope { previous }
+}
+pub(crate) fn budget() -> Scope { enter(128) }
+impl Drop for Scope {
+    fn drop(&mut self) { set(self.previous); }
+}
+
+pub fn has_budget_remaining() -> bool { remaining() != 0 }
+
+/// Retain until the operation returns. On progress, commit the charge.
+pub struct RestoreOnPending { before: UnsafeCell<u8> }
+impl RestoreOnPending {
+    pub fn made_progress(&self) { unsafe { *self.before.get() = UNLIMITED; } }
+}
+impl Drop for RestoreOnPending {
+    fn drop(&mut self) {
+        let before = *self.before.get_mut();
+        if before != UNLIMITED { set(before); }
+    }
+}
+
+pub fn poll_proceed(cx: &mut Context<'_>) -> Poll<RestoreOnPending> {
+    let before = remaining();
+    if before == 0 {
+        cx.wake_by_ref();
+        return Poll::Pending;
+    }
+    if before != UNLIMITED { set(before - 1); }
+    Poll::Ready(RestoreOnPending { before: UnsafeCell::new(before) })
+}
+
+#[derive(Drop)]
+pub struct ConsumeBudget {}
+pub fn consume_budget() -> ConsumeBudget { ConsumeBudget {} }
+
+impl Future for ConsumeBudget {
+    type Output = ();
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<()> {
+        match poll_proceed(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(permit) => { permit.made_progress(); Poll::Ready(()) },
+        }
+    }
+    fn finish(pin self) {}
+}
+
+#[derive(Drop)]
+pub struct Coop<F> { pin inner: F }
+pub fn cooperative<F: Future + Drop>(inner: F) -> Coop<F> { Coop { inner } }
+impl<F: Future + Drop> Future for Coop<F> {
+    type Output = F::Output;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<F::Output> {
+        let permit = match poll_proceed(cx) { Poll::Pending => return Poll::Pending, Poll::Ready(v) => v };
+        match F::poll(&pin mut self.inner, cx) {
+            Poll::Ready(v) => { permit.made_progress(); Poll::Ready(v) },
+            Poll::Pending => Poll::Pending,
+        }
+    }
+    fn finish(pin self) {}
+}
+
+#[derive(Drop)]
+pub struct Unconstrained<F> { pin inner: F }
+pub fn unconstrained<F>(inner: F) -> Unconstrained<F> { Unconstrained { inner } }
+impl<F: Future + Drop> Future for Unconstrained<F> {
+    type Output = F::Output;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<F::Output> {
+        let scope = enter(UNLIMITED);
+        F::poll(&pin mut self.inner, cx)
+    }
+    fn finish(pin self) {}
+}

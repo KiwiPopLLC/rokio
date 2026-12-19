@@ -1,3 +1,5 @@
+pub mod coop;
+pub use coop::{consume_budget, unconstrained, Unconstrained};
 mod task_local;
 pub use task_local::{LocalKey, AccessError};
 pub mod futures { pub use super::task_local::TaskLocalFuture; }
@@ -52,6 +54,7 @@ impl<F: Future + Drop> Task<F> {
             if turn.ready(&*wait) {
                 *wait = Wait::Dormant;
                 let mut cx = Context(&mut *wait);
+                let scope = coop::budget();
                 if let Poll::Ready(out) = F::poll(future, &mut cx) {
                     // Drop the pinned frame in place. Even a wake issued
                     // during this poll cannot reach a completed future.

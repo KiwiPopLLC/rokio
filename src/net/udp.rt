@@ -62,6 +62,10 @@ impl UdpSocket {
     }
 
     pub async fn send<const N: usize>(&mut self, data: &[u8; N], len: usize) -> Result<usize, isize> {
+        crate::task::coop::cooperative(self.send_inner(data, len)).await
+    }
+
+    async fn send_inner<const N: usize>(&mut self, data: &[u8; N], len: usize) -> Result<usize, isize> {
         loop {
             match self.try_send(data, len) {
                 Err(-11) => if let Err(e) = self.writable().await { return Err(e); },
@@ -72,6 +76,12 @@ impl UdpSocket {
     }
 
     pub async fn send_to<const N: usize, A: Resolve + Drop>(
+        &mut self, data: &[u8; N], len: usize, address: A,
+    ) -> Result<usize, isize> {
+        crate::task::coop::cooperative(self.send_to_inner(data, len, address)).await
+    }
+
+    async fn send_to_inner<const N: usize, A: Resolve + Drop>(
         &mut self, data: &[u8; N], len: usize, address: A,
     ) -> Result<usize, isize> {
         let mut addresses = match super::lookup_host(address).await { Ok(v) => v, Err(e) => return Err(e) };
@@ -100,6 +110,11 @@ impl UdpSocket {
     }
 
     async fn receive_from<const N: usize>(&mut self, buf: &mut [u8; N], flags: u32)
+        -> Result<(usize, SocketAddr), isize> {
+        crate::task::coop::cooperative(self.receive_from_inner(buf, flags)).await
+    }
+
+    async fn receive_from_inner<const N: usize>(&mut self, buf: &mut [u8; N], flags: u32)
         -> Result<(usize, SocketAddr), isize> {
         loop {
             match self.receive(buf, flags) {

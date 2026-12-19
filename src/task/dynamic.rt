@@ -475,6 +475,16 @@ impl<T: Drop> JoinHandle<T> {
         Ok(())
     }
 
+    fn poll_join(&self, cx: &mut Context<'_>) -> Poll<Result<T, JoinError>> {
+        let permit = match super::coop::poll_proceed(cx) {
+            Poll::Ready(v) => v, Poll::Pending => return Poll::Pending,
+        };
+        match self.poll_result(cx) {
+            Poll::Ready(v) => { permit.made_progress(); Poll::Ready(v) },
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
     pub(super) fn poll_result(&self, cx: &mut Context<'_>) -> Poll<Result<T, JoinError>> {
         if mem::addr(self.ptr) == 0 { return Poll::Ready(Err(self.error)); }
         // One JoinHandle, at most one active waiter. Completion is sticky.
@@ -509,7 +519,7 @@ impl<T: Drop> Drop for JoinHandle<T> {
 impl<T: Drop> Future for JoinHandle<T> {
     type Output = Result<T, JoinError>;
     fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.poll_result(cx)
+        self.poll_join(cx)
     }
     fn finish(pin self) {}
 }
@@ -517,7 +527,7 @@ impl<T: Drop> Future for JoinHandle<T> {
 impl<'a, T: Drop> Future for &'a mut JoinHandle<T> {
     type Output = Result<T, JoinError>;
     fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.poll_result(cx)
+        self.poll_join(cx)
     }
     fn finish(pin self) {}
 }

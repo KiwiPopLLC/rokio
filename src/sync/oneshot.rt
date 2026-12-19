@@ -92,7 +92,13 @@ impl<'a, T> Future for Closed<'a, T> {
 
 impl<T> Channel<T> {
     fn poll_closed(&self, cx: &mut Context<'_>) -> Poll<()> {
-        if unsafe { !(*self.state.get()).receiving } { return Poll::Ready(()); }
+        let permit = match crate::task::coop::poll_proceed(cx) {
+            Poll::Ready(p) => p, Poll::Pending => return Poll::Pending,
+        };
+        if unsafe { !(*self.state.get()).receiving } {
+            permit.made_progress();
+            return Poll::Ready(());
+        }
         self.signal.wait(cx);
         Poll::Pending
     }
@@ -140,9 +146,12 @@ impl<'a, T: Drop> Drop for Receiver<'a, T> {
 impl<'a, T: Drop> Future for Receiver<'a, T> {
     type Output = Result<T, RecvError>;
     fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let permit = match crate::task::coop::poll_proceed(cx) {
+            Poll::Ready(p) => p, Poll::Pending => return Poll::Pending,
+        };
         match self.channel.take() {
-            Ok(value) => Poll::Ready(Ok(value)),
-            Err(TryRecvError::Closed) => Poll::Ready(Err(RecvError {})),
+            Ok(value) => { permit.made_progress(); Poll::Ready(Ok(value)) },
+            Err(TryRecvError::Closed) => { permit.made_progress(); Poll::Ready(Err(RecvError {})) },
             Err(TryRecvError::Empty) => {
                 self.channel.signal.wait(cx);
                 Poll::Pending

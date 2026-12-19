@@ -38,6 +38,7 @@ fn poll_local<F: Future + Drop>(p: *mut Header, wait: &mut Wait, closing: bool) 
         let frame = mem::pin_unchecked(&mut (*job).frame);
         if !closing && !(*p).abort {
             if let Task::Live(ref pin mut future, _) = *frame {
+                let scope = crate::task::coop::budget();
                 match F::poll(future, &mut Context(wait)) {
                     Poll::Pending => return false,
                     Poll::Ready(value) => if (*p).attached { (*job).shared.output = Ok(value); },

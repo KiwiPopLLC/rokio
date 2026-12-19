@@ -64,7 +64,22 @@ each task ID and collecting 64 replacements. Rokio passed with a
 32-descriptor process limit. The set now registers one shared eventfd.
 The default capacity stays at 16 for existing callers.
 
+## Cooperative scheduling
+
+Ran the two [upstream budget tests](https://github.com/tokio-rs/tokio/blob/acee7320aab8c8c1a359dd3eb1b87d17b0e8d03a/tokio/tests/coop_budget.rs)
+and compared [Rokio scheduling](tests/join-set/coop.rt) with Tokio on
+a current-thread runtime. Both gave a competing task seven polls while
+draining 1,000 ready tasks. Checks also covered 128 operations per poll,
+restoration on pending, unconstrained work, local tasks, a 259-item
+receive batch and semaphore acquisition. The UDP test checks 1,024
+loopback datagrams and progress of a competing task. Initial socket
+readiness can change the exact number of turns.
+
 ## Remaining differences
+
+* Automatic operation budgeting covers [selected APIs](README.md#cooperative-scheduling).
+  TCP, filesystem and other I/O can yield at different points from Tokio.
+  Use explicit budget checks for long-running computation.
 
 * Inline concurrency macros accept up to 16 futures. Selection supports
   simple bindings and common Option and Result patterns. Unbiased

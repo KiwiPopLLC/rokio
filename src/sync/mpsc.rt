@@ -216,6 +216,15 @@ impl<'a, T, const N: usize> Receiver<'a, T, N> {
     pub fn try_recv(&mut self) -> Result<T, TryRecvError> { self.channel.pop() }
 
     pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Result<T, RecvError>> {
+        let permit = match crate::task::coop::poll_proceed(cx) {
+            Poll::Ready(p) => p, Poll::Pending => return Poll::Pending,
+        };
+        let result = self.recv_inner(cx);
+        if let Poll::Ready(_) = &result { permit.made_progress(); }
+        result
+    }
+
+    fn recv_inner(&mut self, cx: &mut Context<'_>) -> Poll<Result<T, RecvError>> {
         match self.try_recv() {
             Ok(value) => Poll::Ready(Ok(value)),
             Err(TryRecvError::Disconnected) => Poll::Ready(Err(RecvError::Disconnected)),
@@ -457,12 +466,22 @@ impl<'a, T: Copy + Drop, const N: usize> Receiver<'a, T, N> {
 
     pub fn poll_recv_many<const M: usize>(&mut self, cx: &mut Context<'_>, out: &mut [T; M],
         used: &mut usize, limit: usize) -> Poll<Result<usize, RecvError>> {
+        let permit = match crate::task::coop::poll_proceed(cx) {
+            Poll::Ready(p) => p, Poll::Pending => return Poll::Pending,
+        };
+        let result = self.recv_many_inner(cx, out, used, limit);
+        if let Poll::Ready(_) = &result { permit.made_progress(); }
+        result
+    }
+
+    fn recv_many_inner<const M: usize>(&mut self, cx: &mut Context<'_>, out: &mut [T; M],
+        used: &mut usize, limit: usize) -> Poll<Result<usize, RecvError>> {
         if *used > M { return Poll::Ready(Err(RecvError::Io(-22))); }
         if limit == 0 { return Poll::Ready(Ok(0)); }
         if *used == M { return Poll::Ready(Err(RecvError::Io(-28))); }
         let mut count = 0usize;
         while count < limit && *used < M {
-            match self.poll_recv(cx) {
+            match self.recv_inner(cx) {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Err(RecvError::Disconnected)) => break,
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),

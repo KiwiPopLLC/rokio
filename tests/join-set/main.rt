@@ -1,3 +1,4 @@
+mod coop;
 use core::Option::{None, Some};
 use rokio::task::{JoinSet, yield_now};
 use rokio::time::{sleep, timeout};
@@ -121,6 +122,7 @@ async fn capture() -> Result<rokio::runtime::Handle, rokio::runtime::TryCurrentE
 }
 
 fn main() -> u8 {
+    let code = coop::run(); if code != 0 { return code; }
     match rokio::block_on(timeout(5000, reuse())) { Ok(Ok(0)) => {}, Ok(Ok(n)) => return n, _ => return 111 }
     match rokio::block_on(timeout(2000, wide())) { Ok(Ok(0)) => {}, Ok(Ok(n)) => return n, _ => return 93 }
     match rokio::block_on(timeout(2000, paired())) { Ok(Ok(0)) => {}, Ok(Ok(n)) => return n, Err(-28) => return 82, _ => return 83 }

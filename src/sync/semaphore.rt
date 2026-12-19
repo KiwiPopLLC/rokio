@@ -166,6 +166,12 @@ impl<'a> Future for Acquire<'a> {
         if self.count > Semaphore::MAX_PERMITS { return Poll::Ready(Err(AcquireError::Capacity)); }
         let first = if self.ticket == 0 { state.len == 0 } else { state.ids[0] == self.ticket };
         if self.count == 0 || (first && state.available >= self.count) {
+            // Defer taking the permits until this task can make progress.
+            // A queued waiter keeps its place if the budget is exhausted.
+            match crate::task::coop::poll_proceed(cx) {
+                Poll::Ready(permit) => permit.made_progress(),
+                Poll::Pending => return Poll::Pending,
+            }
             if self.ticket != 0 {
                 state.remove(self.ticket);
                 self.ticket = 0;

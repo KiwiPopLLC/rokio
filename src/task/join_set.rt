@@ -151,7 +151,13 @@ impl<T: Drop, const N: usize> JoinSetWithCapacity<T, N> {
 
     pub fn poll_join_next_with_id(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<(Id, T), JoinError>>> {
         if self.is_empty() { return Poll::Ready(None); }
-        if let Some(v) = self.try_join_next_with_id() { return Poll::Ready(Some(v)); }
+        let permit = match super::coop::poll_proceed(cx) {
+            Poll::Ready(v) => v, Poll::Pending => return Poll::Pending,
+        };
+        if let Some(v) = self.try_join_next_with_id() {
+            permit.made_progress();
+            return Poll::Ready(Some(v));
+        }
         // No completed entry remains. Only this driver can complete a
         // task, so clearing stale signals here cannot lose a concurrent wake.
         match &self.wake {

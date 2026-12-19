@@ -51,6 +51,43 @@ fn main() -> u8 {
 - `time::sleep(ms)` uses a monotonic deadline. The driver rounds the time
   left up to milliseconds just before calling `epoll_wait`.
 
+## Cooperative scheduling
+
+Each scheduled poll starts with 128 operations. Inline branches share
+the allowance. A spawned task or local task has its own allowance.
+When it runs out, the next participating operation wakes its task and
+returns pending. For CPU work, put `task::consume_budget().await` in
+the loop. Unlike `yield_now`, this normally continues immediately.
+
+```rattle
+async fn sum(values: &[u32; 1024]) -> u64 {
+    let mut total = 0u64;
+    let mut i = 0usize;
+    while i < 1024 {
+        total += values[i] as u64;
+        i += 1;
+        rokio::task::consume_budget().await;
+    }
+    total
+}
+```
+
+`task::coop::has_budget_remaining()` reports whether more work can proceed.
+Use `task::coop::cooperative(future)` to charge an otherwise unbudgeted
+future when ready. `task::unconstrained(future)` temporarily disables
+the checks during each inner poll and can starve other tasks.
+
+In a custom poll, call `task::coop::poll_proceed(cx)`. Return pending if
+it does. Otherwise keep the returned guard in that poll and call
+`made_progress()` on success. Dropping the guard without progress
+restores the prior budget. Never hold a guard across a suspension.
+
+Task joins, asynchronous UDP sends and receives, semaphore acquisition,
+oneshot delivery and closure, and bounded and unbounded MPSC receives
+participate. A receive batch costs one operation. Nonblocking
+`try_join_next` and `try_recv` remain synchronous. The runtime cannot
+preempt a loop that never reaches a budget check or suspension.
+
 ## Spawning from a running task
 
 ```rattle
