@@ -124,6 +124,14 @@ pub fn requested() -> bool {
 async fn lists() -> u8 {
     use rokio::net::lookup_host;
     let local = SocketAddr::new([127u8,0,0,1], 8080);
+    let mut padded = match lookup_host((b"localhost:bad", 9usize, 81u16)).await {
+        Ok(v) => v, _ => return 235,
+    };
+    match padded.next() { Some(a) => if a.port() != 81 || a.ip()[0] != 127 { return 236; }, _ => return 237 }
+    match lookup_host((b"::1", 4usize, 80u16)).await { Err(-22) => {}, _ => return 238 }
+    match lookup_host((b"unused", 0usize, 80u16)).await { Err(-22) => {}, _ => return 239 }
+    let mut v6 = match lookup_host((b"::1x", 3usize, 82u16)).await { Ok(v) => v, _ => return 240 };
+    match v6.next() { Some(a) => if a.port() != 82 || !a.is_ipv6() { return 241; }, _ => return 242 }
     let empty = [local; 0];
     let mut iter = match lookup_host(&empty).await { Ok(v) => v, _ => return 220 };
     if let Some(_) = iter.next() { return 221; }

@@ -173,7 +173,11 @@ for a numeric IPv4 address. TCP and UDP methods also accept
 `Resolve` trait also accepts existing `ToSocketAddrs` implementations.
 `net::lookup_host(address).await` returns a cursor over up to 16 addresses.
 Pass a hostname and port as `b"api.example.org:443"` or
-`(b"api.example.org", 443u16)`. A borrowed array of socket addresses,
+`(b"api.example.org", 443u16)`. With a padded buffer, pass
+`(&buffer, used, 443u16)` where `used` is a byte count of type `usize`.
+The resolver ignores the suffix and rejects zero or out-of-bounds lengths
+with `-22`. This form also accepts numeric IPv4 and IPv6 hosts.
+A borrowed array of socket addresses,
 a cursor with unconsumed results or an IPv6 octet tuple also works.
 TCP stream connect, listener bind, UDP bind and UDP connect try addresses
 in order until one succeeds. UDP send_to uses the first. Synchronous

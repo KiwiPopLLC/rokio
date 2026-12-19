@@ -178,19 +178,27 @@ impl<'a, const N: usize> Resolve for &'a [u8; N] {
     }
 }
 
-impl<'a, const N: usize> Resolve for (&'a [u8; N], u16) {
+// Prefix form for caller buffers whose allocation also contains padding.
+// Validate the length before either the numeric or deferred lookup path.
+impl<'a, const N: usize> Resolve for (&'a [u8; N], usize, u16) {
     fn addresses(self) -> Result<SocketAddrs, isize> {
         if let Ok(a) = self.resolve() { return Ok(SocketAddrs::one(a)); }
-        SocketAddrs::named(self.0, N, self.1)
+        SocketAddrs::named(self.0, self.1, self.2)
     }
     fn resolve(self) -> Result<SocketAddr, isize> {
+        if self.1 > N { return Err(-22); }
         let mut i = 0usize;
-        while i < N {
-            if self.0[i] == 58 { return ipv6(self.0, 0, N, self.1); }
+        while i < self.1 {
+            if self.0[i] == 58 { return ipv6(self.0, 0, self.1, self.2); }
             i += 1;
         }
-        match host(self.0, N, true) { Ok(ip) => Ok(SocketAddr::new(ip, self.1)), Err(e) => Err(e) }
+        match host(self.0, self.1, true) { Ok(ip) => Ok(SocketAddr::new(ip, self.2)), Err(e) => Err(e) }
     }
+}
+
+impl<'a, const N: usize> Resolve for (&'a [u8; N], u16) {
+    fn addresses(self) -> Result<SocketAddrs, isize> { (self.0, N, self.1).addresses() }
+    fn resolve(self) -> Result<SocketAddr, isize> { (self.0, N, self.1).resolve() }
 }
 
 #[derive(Drop)]
