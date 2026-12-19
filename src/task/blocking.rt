@@ -13,6 +13,7 @@ const DONE: u32 = 3;
 
 #[derive(Drop)]
 struct Job<A, T> {
+    id: Id,
     state: u32,
     released: u32,
     signal: Signal,
@@ -68,7 +69,9 @@ fn run<A: Drop, T: Drop>(raw: *mut u8, shared: *mut pool::Shared, cancel: bool) 
     // signaling epoll. The worker reference keeps the descriptor open.
     unsafe {
         if cancel { worker::compare_exchange(&raw mut (*p).state, QUEUED, ABORTED); }
+        let previous = dynamic::switch_id((*p).id);
         execute(p);
+        dynamic::switch_id(previous);
         worker::store(&raw mut (*p).state, DONE);
         pool::completed(shared, &(*p).signal);
         release(p);
@@ -81,7 +84,7 @@ pub(crate) fn failed<A: Drop, T: Drop>(error: JoinError) -> BlockingJoinHandle<A
 
 /// Safety: call from the driver. The callback, owned argument, output and
 /// their destructors must be safe on either thread. They must not touch
-/// driver-local state or depend on the executor making progress at shutdown.
+/// the submitting driver’s local state or depend on the executor making progress at shutdown.
 pub unsafe fn spawn_blocking<A: Drop + 'static, T: Drop + 'static>(
     work: fn(A) -> T, arg: A,
 ) -> BlockingJoinHandle<A, T> {
@@ -115,7 +118,7 @@ unsafe fn enqueue<A: Drop + 'static, T: Drop + 'static>(
     // The mapping is private and page aligned. Both ownership shares
     // exist before the native thread can run, even if it finishes first.
     unsafe {
-        mem::store(p, Job { state: QUEUED, released: 0, signal, work, input: Ok(arg), output: Err(()) });
+        mem::store(p, Job { id, state: QUEUED, released: 0, signal, work, input: Ok(arg), output: Err(()) });
         if let Err(code) = pool::submit(p as *mut u8, run::<A, T>, mandatory) {
             destroy(p);
             return failed(JoinError { id, code });

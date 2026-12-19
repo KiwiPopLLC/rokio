@@ -80,8 +80,10 @@ async fn parent() -> Result<u32, JoinError> {
   one event descriptor. The last handle can outlive the frame and retains
   this mapping. Join errors expose `raw_os_error()` for setup failures,
   including `-6` outside the running driver. Nested runtime entry returns
-  `-35`. This bootstrap supports one thread per process. There is no
-  panic unwinding or cross-thread task submission.
+  `-35`. Each native thread can drive one independent runtime at a
+  time. The task queue, active LocalSet, virtual clock and pool pointer
+  belong to that thread. Runtime and task IDs use process-wide counters.
+  There is no work stealing, panic unwinding or cross-thread task submission.
 
 ### Joining a group
 
@@ -612,8 +614,13 @@ Workers must be able to finish independently of the async driver.
 The bootstrap core lacks thread transfer checks for Rokio's driver-local
 types. Calling `spawn_blocking` is **unsafe**. Call from the driver only.
 The function, input, output and destructors must be safe on either thread
-and must never access the async scheduler, channels, task IDs or other
-driver-local state from a worker. The function takes one owned argument
+and must never access the submitting driver's scheduler, channels or
+other local state from a worker. A callback can read its own `task::id()`
+and drive a separate current-thread runtime with its own blocking pool.
+Unlike Tokio, workers do not inherit the submitting runtime's context.
+`Handle::try_current()` fails outside an independent driver and
+`Instant::now()` uses real time there, even when the parent clock is paused.
+Keep every driver-local object on the thread that created it. The function takes one owned argument
 instead of a capturing closure. Both input and output must be static.
 `BlockingJoinHandle<A, T>` provides `id`, `is_finished` and `abort`.
 Async futures continue to run on one driver thread.

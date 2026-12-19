@@ -26,11 +26,15 @@ pub struct Handle { id: Id }
 
 impl Id {
     pub(crate) fn new() -> Self {
-        // Like the driver queue, runtime construction is confined to
-        // the driver thread. Native callbacks cannot enter runtime APIs.
-        let n = unsafe { &mut *LAST.get() };
-        *n += 1;
-        Id { value: *n }
+        // Runtime and LocalSet IDs remain distinct across native threads.
+        unsafe {
+            loop {
+                let n = core::worker::load(LAST.get());
+                if core::worker::compare_exchange(LAST.get(), n, n + 1) == n {
+                    return Id { value: n + 1 };
+                }
+            }
+        }
     }
 }
 

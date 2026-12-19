@@ -1,5 +1,5 @@
-//! Runtime-owned tasks. The bootstrap executor has one thread and allows
-//! one active driver. No borrow of the queue spans user code, even Drop.
+//! Runtime-owned tasks. The bootstrap executor allows one active driver
+//! per native thread. No borrow of the queue spans user code, even Drop.
 pub mod local;
 use super::{task, Task, BlockingJoinHandle};
 use crate::driver::Turn;
@@ -54,6 +54,7 @@ struct Job<F, T> {
     pin frame: Task<F>,
 }
 
+#[derive(Copy, Drop)]
 struct Queue {
     head: *mut Header,
     tail: *mut Header,
@@ -64,23 +65,30 @@ struct Queue {
     closing: bool,
     changed: bool,
     current: Id,
-    last: u64,
     completed: u64,
 }
 
-static CURRENT: UnsafeCell<Queue> = UnsafeCell::new(Queue {
-    head: 0 as *mut Header, tail: 0 as *mut Header, len: 0,
-    runtime: 0, alive: 0, running: false, closing: false, changed: false, current: Id { value: 0 }, last: 0, completed: 0,
-});
+static LAST: UnsafeCell<u64> = UnsafeCell::new(0);
+#[thread_local]
+static CURRENT: core::ThreadLocal<Queue>;
 
-// Only the single active driver sets the current ID. Copy it without
+fn queue() -> *mut Queue {
+    // This pointer never leaves its native thread.
+    unsafe { CURRENT.get_or_init(Queue {
+        head: 0 as *mut Header, tail: 0 as *mut Header, len: 0,
+        runtime: 0, alive: 0, running: false, closing: false, changed: false,
+        current: Id { value: 0 }, completed: 0,
+    }) }
+}
+
+// Each driver or blocking worker sets its own ID. Copy it without
 // keeping a queue borrow across a poll or a user destructor.
-fn switch_id(next: Id) -> Id {
-    unsafe { mem::replace(&mut (*CURRENT.get()).current, next) }
+pub(super) fn switch_id(next: Id) -> Id {
+    unsafe { mem::replace(&mut (*queue()).current, next) }
 }
 
 pub fn try_id() -> core::Option<Id> {
-    let current = unsafe { (*CURRENT.get()).current };
+    let current = unsafe { (*queue()).current };
     if current.value == 0 { core::Option::None } else { core::Option::Some(current) }
 }
 
@@ -90,18 +98,18 @@ pub fn id() -> Result<Id, isize> {
 
 pub(crate) fn current_runtime() -> u64 {
     // No reference into the driver survives this lookup.
-    let q = unsafe { &*CURRENT.get() };
+    let q = unsafe { &*queue() };
     if q.running && !q.closing { q.runtime } else { 0 }
 }
 
 pub(crate) fn alive() -> usize {
     // Count a task while it is temporarily unlinked during polling.
     // An unread result can also set the current ID after task completion.
-    unsafe { (*CURRENT.get()).alive }
+    unsafe { (*queue()).alive }
 }
 
 pub(crate) fn enter(runtime: u64) -> bool {
-    let q = unsafe { &mut *CURRENT.get() };
+    let q = unsafe { &mut *queue() };
     if q.running { return false; }
     q.runtime = runtime;
     q.running = true;
@@ -113,7 +121,7 @@ pub(crate) fn enter(runtime: u64) -> bool {
 // unlinked before polling, so callbacks can enqueue without aliasing it.
 fn push(p: *mut Header) {
     unsafe {
-        let q = &mut *CURRENT.get();
+        let q = &mut *queue();
         (*p).next = 0 as *mut Header;
         if q.len == 0 { q.head = p; } else { (*q.tail).next = p; }
         q.tail = p;
@@ -123,7 +131,7 @@ fn push(p: *mut Header) {
 
 fn pop() -> *mut Header {
     unsafe {
-        let q = &mut *CURRENT.get();
+        let q = &mut *queue();
         let p = q.head;
         q.head = (*p).next;
         q.len -= 1;
@@ -196,7 +204,7 @@ fn poll_job<F, T>(p: *mut Header, turn: &mut Turn, closing: bool, convert: fn(F:
     let previous = switch_id(unsafe { (*p).id });
     let done = poll_frame::<F, T>(p, turn, closing, convert);
     switch_id(previous);
-    if done { unsafe { (*CURRENT.get()).alive -= 1; } }
+    if done { unsafe { (*queue()).alive -= 1; } }
     done
 }
 
@@ -229,8 +237,8 @@ fn complete<F, T>(job: *mut Job<F, T>) -> Result<(), isize> {
     let p = job as *mut Header;
     unsafe {
         // At most one completion per allocated ID. Spawn rejects ID overflow.
-        (*CURRENT.get()).completed += 1;
-        (*p).completion = (*CURRENT.get()).completed;
+        (*queue()).completed += 1;
+        (*p).completion = (*queue()).completed;
         (*p).finished = true;
         if (*p).attached {
             return (*job).shared.signal.set(true);
@@ -242,19 +250,19 @@ fn complete<F, T>(job: *mut Job<F, T>) -> Result<(), isize> {
 pub(crate) fn step(turn: &mut Turn) {
     // Snapshot the count. Children spawned during these polls get a fresh
     // turn, even when the parent immediately waits for that child.
-    let mut left = unsafe { (*CURRENT.get()).len };
+    let mut left = unsafe { (*queue()).len };
     while left > 0 && turn.error == 0 {
         let p = pop();
         let run = unsafe { (*p).step };
         if run(p, turn, false) { release(p); } else { push(p); }
         left -= 1;
     }
-    if unsafe { (*CURRENT.get()).len > 0 } { turn.active = true; }
+    if unsafe { (*queue()).len > 0 } { turn.active = true; }
 }
 
 pub(crate) fn rearm(turn: &mut Turn) {
     unsafe {
-        let mut p = (*CURRENT.get()).head;
+        let mut p = (*queue()).head;
         while mem::addr(p) != 0 {
             let arm = (*p).rearm;
             arm(p, turn);
@@ -264,7 +272,7 @@ pub(crate) fn rearm(turn: &mut Turn) {
 }
 
 pub(crate) fn wake(turn: &mut Turn) {
-    let q = unsafe { &mut *CURRENT.get() };
+    let q = unsafe { &mut *queue() };
     if q.changed {
         q.changed = false;
         turn.observe(&Wait::Runnable);
@@ -272,8 +280,8 @@ pub(crate) fn wake(turn: &mut Turn) {
 }
 
 pub(crate) fn shutdown(turn: &mut Turn, timeout: core::Option<u64>) {
-    unsafe { (*CURRENT.get()).closing = true; }
-    while unsafe { (*CURRENT.get()).len > 0 } {
+    unsafe { (*queue()).closing = true; }
+    while unsafe { (*queue()).len > 0 } {
         let p = pop();
         let run = unsafe { (*p).step };
         run(p, turn, true);
@@ -282,8 +290,8 @@ pub(crate) fn shutdown(turn: &mut Turn, timeout: core::Option<u64>) {
     super::blocking::drain(timeout);
     crate::time::reset();
     unsafe {
-        (*CURRENT.get()).closing = false;
-        (*CURRENT.get()).running = false;
+        (*queue()).closing = false;
+        (*queue()).running = false;
     }
 }
 
@@ -304,16 +312,21 @@ fn failed<T: Drop>(id: Id, code: isize) -> JoinHandle<T> {
 
 pub(super) fn reserve_id() -> Result<Id, JoinError> {
     // Only the driver calls this, before handing work to any worker.
-    let q = unsafe { &mut *CURRENT.get() };
+    let q = unsafe { &mut *queue() };
     if !q.running || q.closing { return Err(JoinError { id: Id { value: 0 }, code: -6 }); }
     next_id()
 }
 
 fn next_id() -> Result<Id, JoinError> {
-    let q = unsafe { &mut *CURRENT.get() };
-    if q.last == 18446744073709551615 { return Err(JoinError { id: Id { value: 0 }, code: -75 }); }
-    q.last += 1;
-    Ok(Id { value: q.last })
+    unsafe {
+        loop {
+            let n = core::worker::load(LAST.get());
+            if n == 18446744073709551615 { return Err(JoinError { id: Id { value: 0 }, code: -75 }); }
+            if core::worker::compare_exchange(LAST.get(), n, n + 1) == n {
+                return Ok(Id { value: n + 1 });
+            }
+        }
+    }
 }
 
 pub fn spawn<F: Future + Drop + 'static>(future: F) -> JoinHandle<F::Output>
@@ -364,8 +377,8 @@ fn allocate<F: Future + Drop, T: Drop>(
 fn enqueue<F: Future + Drop, T: Drop>(p: *mut u8, header: Header, signal: Signal, future: F) -> JoinHandle<T> {
     let handle = initialize(p, header, signal, future);
     unsafe {
-        (*CURRENT.get()).changed = true;
-        (*CURRENT.get()).alive += 1;
+        (*queue()).changed = true;
+        (*queue()).alive += 1;
     }
     push(p as *mut Header);
     handle
@@ -392,7 +405,7 @@ fn request_abort(p: *mut Header) {
             // The owning LocalSet keeps its signal open until every
             // local header is finished. Finished handles skip this path.
             if (*p).local_fd >= 0 { Signal::set_fd((*p).local_fd as u32, true); }
-            (*CURRENT.get()).changed = true;
+            (*queue()).changed = true;
         }
     }
 }

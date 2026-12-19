@@ -13,13 +13,14 @@ pub struct LocalSet {
     id: crate::runtime::Id,
 }
 
-static ACTIVE: UnsafeCell<*const LocalSet> = UnsafeCell::new(0 as *const LocalSet);
+#[thread_local]
+static ACTIVE: core::ThreadLocal<*const LocalSet>;
 
 pub fn spawn_local<F: Future + Drop + 'static>(future: F) -> JoinHandle<F::Output>
     where F::Output: Drop + 'static {
     // ACTIVE is only set during synchronous polls and restored before
     // returning to the runtime, including when a nested set finishes.
-    let p = unsafe { *ACTIVE.get() };
+    let p = unsafe { *ACTIVE.get_or_init(0 as *const LocalSet) };
     if mem::addr(p) == 0 { return super::failed(Id { value: 0 }, -6); }
     unsafe { (&*p).spawn_local(future) }
 }
@@ -128,13 +129,13 @@ impl LocalSet {
             if (*self.list.get()).polling { return Err(-35); }
             if let Err(e) = self.wake.set(false) { return Err(e); }
             (*self.list.get()).polling = true;
-            Ok(mem::replace(&mut *ACTIVE.get(), &raw const *self))
+            Ok(mem::replace(&mut *ACTIVE.get_or_init(0 as *const LocalSet), &raw const *self))
         }
     }
 
     fn leave(&self, previous: *const LocalSet) {
         unsafe {
-            *ACTIVE.get() = previous;
+            *ACTIVE.get_or_init(0 as *const LocalSet) = previous;
             (*self.list.get()).polling = false;
         }
     }

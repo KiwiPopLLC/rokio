@@ -59,6 +59,7 @@ async fn exercise() -> u8 {
 }
 
 pub fn run() -> u8 {
+    match rokio::block_on(independent()) { Ok(0) => {}, Ok(n) => return n, _ => return 145 }
     let idle = retirement(); if idle != 0 { return idle; }
     let rc = handles(); if rc != 0 { return rc; }
     let mut builder = rokio::runtime::Builder::new_current_thread();
@@ -238,4 +239,59 @@ fn retirement() -> u8 {
         Ok(rt) => rt, _ => return 134,
     };
     match rt.block_on(reuse()) { Ok(n) => n, _ => 135 }
+}
+
+// Only integer values cross native threads. All handles, futures, and
+// runtime state are created and destroyed by their own driver.
+fn current_id(_: u32) -> u64 {
+    match rokio::task::id() { Ok(id) => id.as_u64(), _ => 0 }
+}
+
+async fn identify() -> u64 {
+    yield_now().await;
+    current_id(0)
+}
+
+async fn inner(delay: u64) -> u64 {
+    let h = match Handle::current() { Ok(h) => h, _ => return 0 };
+    let start = rokio::time::Instant::now();
+    let job = unsafe { spawn_blocking(current_id, 0) };
+    let id = job.id().as_u64();
+    match job.await { Ok(n) => if n != id || n == 0 { return 0; }, _ => return 0 }
+    let task = h.spawn(identify());
+    let other = task.id().as_u64();
+    match task.await { Ok(n) => if n != other || n == id { return 0; }, _ => return 0 }
+    rokio::time::sleep(rokio::time::Duration::from_millis(delay)).await;
+    if start.elapsed().as_millis() != delay { return 0; }
+    if h.metrics().num_blocking_threads() != 1 { return 0; }
+    h.id().as_u64()
+}
+
+fn drive(delay: u64) -> (u64, u64) {
+    let id = current_id(0);
+    if let Ok(_) = Handle::try_current() { return (0, 0); }
+    let rt = match Builder::new_current_thread().start_paused(true).build() {
+        Ok(rt) => rt, _ => return (0, 0),
+    };
+    let runtime = match rt.block_on(inner(delay)) { Ok(n) => n, _ => return (0, 0) };
+    if current_id(0) != id { return (0, 0); }
+    (id, runtime)
+}
+
+async fn independent() -> u8 {
+    let h = match Handle::current() { Ok(h) => h, _ => return 136 };
+    if let Err(_) = rokio::time::pause() { return 137; }
+    let start = rokio::time::Instant::now();
+    let a = unsafe { spawn_blocking(drive, 60000) };
+    let b = unsafe { spawn_blocking(drive, 90000) };
+    let x = a.id().as_u64();
+    let y = b.id().as_u64();
+    let (i, first) = match a.await { Ok(pair) => pair, _ => return 138 };
+    let (j, second) = match b.await { Ok(pair) => pair, _ => return 139 };
+    if i != x || j != y || i == j || first == 0 || second == 0 { return 140; }
+    if first == second || first == h.id().as_u64() || second == h.id().as_u64() { return 141; }
+    if !start.elapsed().is_zero() || current_id(0) != 0 { return 142; }
+    rokio::time::sleep(123).await;
+    if start.elapsed().as_millis() != 123 { return 143; }
+    0
 }

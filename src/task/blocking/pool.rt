@@ -25,11 +25,14 @@ struct Pool {
 pub(super) struct Shared { ready: u32, stopped: u32, pool: Pool }
 static LOCK: UnsafeCell<u32> = UnsafeCell::new(0);
 
-#[derive(Drop)]
+#[derive(Copy, Drop)]
 struct Driver { ptr: *mut Shared, limit: usize, keep_alive: u64 }
-static ACTIVE: UnsafeCell<Driver> = UnsafeCell::new(Driver {
-    ptr: 0 as *mut Shared, limit: 0, keep_alive: 0,
-});
+#[thread_local]
+static ACTIVE: core::ThreadLocal<Driver>;
+
+fn active_driver() -> *mut Driver {
+    unsafe { ACTIVE.get_or_init(Driver { ptr: 0 as *mut Shared, limit: 0, keep_alive: 0 }) }
+}
 
 fn pages() -> usize { ((mem::size_of::<Shared>() + 4095) / 4096) * 4096 }
 
@@ -68,16 +71,16 @@ impl Drop for Guard {
 }
 
 pub(crate) fn start(limit: usize, keep_alive: u64) {
-    unsafe { *ACTIVE.get() = Driver { ptr: 0 as *mut Shared, limit, keep_alive }; }
+    unsafe { *active_driver() = Driver { ptr: 0 as *mut Shared, limit, keep_alive }; }
 }
 
 // Only the driver uses ACTIVE. Allocate on first submission so async-only
 // runtimes do not need a queue mapping.
-fn current() -> *mut Shared { unsafe { (*ACTIVE.get()).ptr } }
+fn current() -> *mut Shared { unsafe { (*active_driver()).ptr } }
 
 fn allocate() -> *mut Shared {
     unsafe {
-        let driver = &mut *ACTIVE.get();
+        let driver = &mut *active_driver();
         if mem::addr(driver.ptr) == 0 {
             let ptr = mem::map_pages(pages()) as *mut Shared;
             if mem::addr(ptr) == 0 { return ptr; }
@@ -205,7 +208,7 @@ fn wait_for_workers(stopped: *mut u32, timeout: Option<u64>) {
 pub(crate) fn drain(timeout: Option<u64>) {
     let shared = current();
     if mem::addr(shared) == 0 { return; }
-    unsafe { (*ACTIVE.get()).ptr = 0 as *mut Shared; }
+    unsafe { (*active_driver()).ptr = 0 as *mut Shared; }
     {
         let mut guard = lock(shared);
         let state = guard.get();
