@@ -141,7 +141,7 @@ The [TCP test](tests/net/main.rt) uses these paths together.
 | Import from Rokio | Operations | Current Rattle behavior |
 | --- | --- | --- |
 | `runtime::Runtime` | `new`, `spawn`, `block_on` | Scoped groups with a single driver thread |
-| `runtime::Builder` | `new_current_thread`, `max_blocking_threads`, `thread_keep_alive`, `build` | One async driver and a bounded blocking pool |
+| `runtime::Builder` | `new_current_thread`, `start_paused`, `max_blocking_threads`, `thread_keep_alive`, `build` | One async driver and a bounded blocking pool |
 | `runtime::Handle` | `try_current`, `spawn`, `spawn_blocking`, `metrics` | Submissions require an active matching runtime |
 | `task::spawn` | `spawn(future)`, `JoinHandle`, `AbortHandle`, `JoinError` | Runtime-owned tasks on the current thread |
 | `task::try_id`, `task::id` | Current spawned task during poll, cancellation and unread output destruction | Outside a spawned task (including the root of `block_on`), returns `None` or `Err(-6)` respectively. The bootstrap has no panic unwinding. |
@@ -617,7 +617,7 @@ async fn read_byte(stream: &mut TcpStream, buf: &mut [u8; 1]) -> Result<usize, i
 
 - `Instant::now()` uses the monotonic clock. Use `checked_add` for an absolute
   deadline, `duration_since` for a saturating difference or `elapsed()` for
-  elapsed time. The clock stores nanoseconds. `Duration::from_millis` and
+  elapsed time. The clock stores nanoseconds. `Duration::from_micros`, `from_millis` and
   `from_secs` saturate at the largest finite timestamp. An unrepresentable
   deadline fails the runtime with `-EOVERFLOW`.
 - `sleep_until` accepts an absolute deadline. Inspect a sleep with `deadline`
@@ -636,6 +636,44 @@ async fn read_byte(stream: &mut TcpStream, buf: &mut [u8; 1]) -> Result<usize, i
 
 See the [time tests](tests/time/main.rt) for nested deadlines, partial task
 cancellation and stream reuse.
+
+### Paused time
+
+Use `Builder::new_current_thread().start_paused(true).build()` or call
+`time::pause()` inside a running driver. The clock starts when the
+runtime enters `run` or `block_on`. Construct timers inside the async
+operation so their deadlines use that clock.
+
+```rattle
+use rokio::time::{advance, Duration, Instant, sleep};
+
+async fn test_clock() -> u8 {
+    let start = Instant::now();
+    if let Err(_) = advance(Duration::from_micros(250)).await { return 1; }
+    if start.elapsed().as_micros() != 250 { return 2; }
+    sleep(Duration::from_secs(86400)).await;
+    if start.elapsed().as_secs() != 86400 { return 3; }
+    0
+}
+```
+
+`advance(duration).await` jumps by the requested amount and yields once.
+It does not wait for every expired timer to finish. When idle, the driver
+checks ready I/O first and then advances to the earliest deadline. Rokio
+uses exact nanosecond deadlines in this mode. Tokio's timer wheel may
+round wakeups to milliseconds. A pending external network response can
+lose to a virtual timeout. Use local fixtures for deterministic tests.
+
+Queued and running blocking callbacks inhibit automatic advancement.
+The driver rechecks outstanding work at most one millisecond after an
+idle epoll wait, including for detached jobs. Worker retirement still
+uses real time. `resume()` preserves the virtual instant and continues
+from there at the normal rate. Runtime exit resets the clock.
+
+Clock controls return `Result<(), isize>`. Use them only on the driver.
+An absent runtime returns `-6`, invalid state changes return `-22`,
+and advance overflow returns `-75` without changing the clock. See
+[the paused time tests](tests/time/paused.rt).
 
 ## Build and test
 

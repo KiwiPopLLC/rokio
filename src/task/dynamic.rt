@@ -267,6 +267,7 @@ pub(crate) fn shutdown(turn: &mut Turn) {
         release(p);
     }
     super::blocking::drain();
+    crate::time::reset();
     unsafe {
         (*CURRENT.get()).closing = false;
         (*CURRENT.get()).running = false;

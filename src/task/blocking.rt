@@ -5,7 +5,7 @@ use crate::sync::Signal;
 use core::{mem, worker};
 
 mod pool;
-pub(crate) use pool::{start, drain, snapshot};
+pub(crate) use pool::{start, drain, snapshot, outstanding};
 const QUEUED: u32 = 0;
 const RUNNING: u32 = 1;
 const ABORTED: u32 = 2;
@@ -68,9 +68,8 @@ fn run<A: Drop, T: Drop>(raw: *mut u8) {
     // signaling epoll. The worker reference keeps the descriptor open.
     unsafe {
         execute(p);
-        pool::completed();
         worker::store(&raw mut (*p).state, DONE);
-        (*p).signal.set(true);
+        pool::completed(&(*p).signal);
         release(p);
     }
 }

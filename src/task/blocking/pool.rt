@@ -130,19 +130,24 @@ unsafe fn serve(ready: *mut u32) {
             // READY stays set while work is available or shutdown is
             // underway. The expected-value wait closes the wake-up race.
             Action::Park(nanos) => {
-                // Instant uses only a stack-local clock_gettime call.
-                let start = crate::time::Instant::now();
+                // Worker retirement always follows the kernel clock.
+                let start = crate::time::real_now();
                 unsafe { worker::timed_wait(ready, 0, nanos); }
-                expired = start.elapsed().as_nanos() >= nanos;
+                expired = match (start, crate::time::real_now()) {
+                    (Ok(a), Ok(b)) => b >= a && b - a >= nanos, _ => true,
+                };
             },
             Action::Stop => return,
         }
     }
 }
 
-pub(super) fn completed() {
+pub(super) fn completed(signal: &crate::sync::Signal) {
+    // Release capacity and wake the driver under the same lock. Otherwise
+    // the paused driver could observe an idle pool before the event is ready.
     let mut guard = lock();
     guard.get().busy -= 1;
+    signal.set(true);
 }
 
 pub(crate) fn drain() {
@@ -163,4 +168,11 @@ pub(crate) fn snapshot() -> (usize, usize, usize) {
     let occupied = state.busy + state.len;
     let idle = if occupied >= state.threads { 0 } else { state.threads - occupied };
     (state.threads, idle, state.len)
+}
+
+// A completed job has already signaled its waiter before this can be false.
+pub(crate) fn outstanding() -> bool {
+    let mut guard = lock();
+    let state = guard.get();
+    state.busy != 0 || state.len != 0
 }
