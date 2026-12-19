@@ -1,4 +1,7 @@
-//! Bounded multi-producer, single-consumer channels.
+//! Multi-producer, single-consumer channels.
+mod unbounded;
+pub use unbounded::{unbounded_channel, UnboundedSender, WeakUnboundedSender, UnboundedReceiver,
+    UnboundedRecv, UnboundedRecvMany};
 use core::{UnsafeCell, Copy};
 use super::shared::Shared;
 use super::{Signal, Notify, Semaphore, SemaphorePermit, TryAcquireError, AcquireError};
@@ -85,11 +88,27 @@ enum Wake { Idle, Waiting, Signaled, Failed(isize) }
 
 impl<T, const N: usize> Ring<T, N> {
     fn notify(&mut self, signal: &Signal) {
-        if let Wake::Waiting = self.wake {
-            self.wake = match signal.set(true) {
+        self.wake.notify(signal);
+    }
+}
+
+impl Wake {
+    fn notify(&mut self, signal: &Signal) {
+        if let Wake::Waiting = *self {
+            *self = match signal.set(true) {
                 Ok(()) => Wake::Signaled, Err(e) => Wake::Failed(e),
             };
         }
+    }
+
+    fn reset(&mut self, signal: &Signal) -> Result<(), TryRecvError> {
+        match *self {
+            Wake::Failed(e) => return Err(TryRecvError::Io(e)),
+            Wake::Signaled => if let Err(e) = signal.set(false) { return Err(TryRecvError::Io(e)); },
+            _ => {},
+        }
+        *self = Wake::Idle;
+        Ok(())
     }
 }
 
@@ -106,12 +125,7 @@ impl<T, const N: usize> Channel<T, N> {
 
     fn pop(&self) -> Result<T, TryRecvError> {
         let ring = unsafe { &mut *self.ring.get() };
-        match ring.wake {
-            Wake::Failed(e) => return Err(TryRecvError::Io(e)),
-            Wake::Signaled => if let Err(e) = self.items.set(false) { return Err(TryRecvError::Io(e)); },
-            _ => {},
-        }
-        ring.wake = Wake::Idle;
+        if let Err(e) = ring.wake.reset(&self.items) { return Err(e); }
         if ring.len == 0 {
             if ring.reserved == 0 && (ring.closed || ring.senders == 0) {
                 return Err(TryRecvError::Disconnected);

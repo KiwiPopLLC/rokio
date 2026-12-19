@@ -1,3 +1,4 @@
+mod unbounded;
 mod broadcast;
 mod watch;
 mod oneshot;
@@ -69,6 +70,7 @@ async fn drain() -> u8 {
 }
 
 fn main() -> u8 {
+    let code = unbounded::run(); if code != 0 { return code; }
     let code = broadcast::run();
     if code != 0 { return code; }
     let code = watch::run();

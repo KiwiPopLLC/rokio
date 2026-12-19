@@ -309,7 +309,7 @@ async fn deliver() -> bool {
 }
 ```
 
-- `sync::mpsc` uses a fixed ring of copyable values. Clone a sender to
+- `sync::mpsc::channel` uses a fixed ring of copyable values. Clone a sender to
   add a producer. `send` waits for space and `try_send` returns the value
   on failure. `recv` waits for an item and `try_recv` reports `Empty`
   when senders are still live. On `close`, new sends fail and blocked
@@ -323,6 +323,43 @@ async fn deliver() -> bool {
   synchronously. Await the receiver directly, or use `try_recv`. The
   sender can await `closed()` or call `is_closed()`. Closing the receiver
   preserves a previously sent message. Dropping it releases unread data.
+
+### Unbounded channels
+
+```rattle
+use rokio::sync::mpsc::unbounded_channel;
+
+async fn deliver_unbounded() -> bool {
+    let (tx, mut rx) = match unbounded_channel::<u32>() {
+        Ok(pair) => pair, Err(_) => return false,
+    };
+    if let Err(_) = tx.send(42) { return false; }
+    rx.close();
+    match rx.recv().await { Ok(42) => true, _ => false }
+}
+```
+
+`unbounded_channel::<T>()` returns an owned `UnboundedSender<T>` and
+`UnboundedReceiver<T>` in a `Result` with signed OS errors. Messages need
+`Drop + 'static` and can be noncopyable. Synchronous `send` never waits
+for capacity. A failed send returns the message in `SendError::Closed`,
+`Io` (allocation failure, -12) or `Capacity` (length overflow). Use
+bounded channels when a fast producer must wait for a slower consumer.
+
+The queue grows in page-rounded blocks of 32 messages. A drained open
+queue keeps one block for reuse. Dropping the receiver closes the channel,
+drops unread values and frees all blocks. The shared state and two event
+descriptors remain until the last handle drops. A `WeakUnboundedSender`
+from `downgrade()` can upgrade while a strong sender exists, even after
+receiver close. Use `closed().await` to wait for receiver shutdown
+(up to 32 concurrent waiters).
+
+`recv`, `try_recv`, `recv_many` and their polling variants follow the
+bounded receiver's cancellation and EOF rules. Closing the receiver or
+dropping the last sender leaves buffered messages readable. Batch reads
+append to a caller array using a mutable length. All handles run on the
+same driver. Tokio's cross-thread sends and blocking receives are
+unsupported. See the [channel tests](tests/channels/unbounded.rt).
 
 ### Channels for spawned tasks
 
@@ -772,7 +809,7 @@ waiting leaves both the queue and the caller's buffer unchanged.
 
 `mpsc::Sender::closed().await` returns `Result<(), isize>` and wakes all
 registered listeners on receiver close or drop. Canceling a listener has
-no effect on send capacity. Each channel uses three event descriptors
+no effect on send capacity. Each bounded channel uses three event descriptors
 for items, spaces and shutdown.
 
 `Sender::downgrade()` returns a cloneable `WeakSender`. It retains storage

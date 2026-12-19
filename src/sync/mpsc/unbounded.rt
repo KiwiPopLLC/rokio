@@ -1,0 +1,301 @@
+//! Single-driver FIFO. A page-backed block holds 32 owned messages.
+//! Only the receiver removes messages. No queue borrow crosses a user drop.
+use super::{Entry, Wake};
+use super::error::{SendError, RecvError, TryRecvError};
+use crate::sync::{Notify, Signal};
+use crate::sync::shared::Shared;
+use core::{mem, UnsafeCell, Option};
+
+struct Block<T> {
+    next: *mut Block<T>,
+    slots: [Entry<T>; 32],
+}
+
+#[derive(Drop)]
+struct Queue<T> {
+    first: *mut Block<T>,
+    last: *mut Block<T>,
+    read: usize,
+    written: usize,
+    len: usize,
+    bytes: usize,
+    senders: usize,
+    weak: usize,
+    closed: bool,
+    wake: Wake,
+}
+
+impl<T: Drop> Queue<T> {
+    fn push(&mut self, value: T) -> Result<(), SendError<T>> {
+        if self.closed { return Err(SendError::Closed(value)); }
+        if self.len == 18446744073709551615 { return Err(SendError::Capacity(value)); }
+        if self.written == 32 {
+            // The constructor checked alignment and rounded the block size
+            // up to whole pages. Publish only after every slot is valid.
+            let p = unsafe { mem::map_pages(self.bytes) } as *mut Block<T>;
+            if mem::addr(p) == 0 { return Err(SendError::Io(value, -12)); }
+            unsafe {
+                mem::store(&raw mut (*p).next, 0 as *mut Block<T>);
+                let mut i = 0usize;
+                while i < 32 {
+                    mem::store(&raw mut (*p).slots[i], Entry::Empty);
+                    i += 1;
+                }
+                if self.len == 0 { self.first = p; }
+                else { (*self.last).next = p; }
+            }
+            self.last = p;
+            self.written = 0;
+        }
+        // The next unwritten slot in the live tail is always Empty.
+        unsafe { (*self.last).slots[self.written] = Entry::Value(value); }
+        self.written += 1;
+        self.len += 1;
+        Ok(())
+    }
+
+    fn pop(&mut self) -> Result<T, TryRecvError> {
+        if self.len == 0 {
+            if self.closed || self.senders == 0 { return Err(TryRecvError::Disconnected); }
+            return Err(TryRecvError::Empty);
+        }
+        let p = self.first;
+        // Nonempty queue implies a live head and an initialized entry.
+        let slot = unsafe { mem::replace(&mut (*p).slots[self.read], Entry::Empty) };
+        self.read += 1;
+        self.len -= 1;
+        if self.len == 0 && !self.closed && self.senders != 0 {
+            // Retain one empty block for request/reply workloads. Both
+            // cursors restart at zero and all slots are Empty again.
+            self.read = 0;
+            self.written = 0;
+        } else if self.read == 32 || self.len == 0 {
+            // All written slots have been moved out, including a partial
+            // last block on drain. No references to slots leave this method.
+            unsafe {
+                self.first = (*p).next;
+                mem::unmap_pages(p as *mut u8, self.bytes);
+            }
+            self.read = 0;
+            if self.len == 0 {
+                self.last = 0 as *mut Block<T>;
+                self.written = 32;
+            }
+        }
+        match slot { Entry::Value(v) => Ok(v), _ => Err(TryRecvError::Io(-22)) }
+    }
+}
+
+#[derive(Drop)]
+struct Channel<T> {
+    queue: UnsafeCell<Queue<T>>,
+    items: Signal,
+    shutdown: Notify,
+}
+
+pub struct UnboundedSender<T: Drop + 'static> { channel: Shared<'static, Channel<T>> }
+pub struct WeakUnboundedSender<T: Drop + 'static> { channel: Shared<'static, Channel<T>> }
+pub struct UnboundedReceiver<T: Drop + 'static> { channel: Shared<'static, Channel<T>> }
+
+pub fn unbounded_channel<T: Drop + 'static>()
+    -> Result<(UnboundedSender<T>, UnboundedReceiver<T>), isize> {
+    let size = mem::size_of::<Block<T>>();
+    if size > 18446744073709547520 || mem::align_of::<Block<T>>() > 4096 { return Err(-75); }
+    let items = match Signal::new() { Ok(v) => v, Err(e) => return Err(e) };
+    let shutdown = match Notify::new() { Ok(v) => v, Err(e) => return Err(e) };
+    let queue = UnsafeCell::new(Queue {
+        first: 0 as *mut Block<T>, last: 0 as *mut Block<T>, read: 0, written: 32,
+        len: 0, bytes: ((size + 4095) / 4096) * 4096, senders: 1, weak: 0,
+        closed: false, wake: Wake::Idle,
+    });
+    let channel = match Shared::owned(Channel { queue, items, shutdown }) {
+        Ok(c) => c, Err(e) => return Err(e),
+    };
+    Ok((UnboundedSender { channel: channel.clone() }, UnboundedReceiver { channel }))
+}
+
+// Shared keeps the state alive. All counts, queue operations and wake
+// transitions run synchronously on one driver without intervening callbacks.
+impl<T: Drop + 'static> UnboundedSender<T> {
+    pub fn send(&self, value: T) -> Result<(), SendError<T>> {
+        let q = unsafe { &mut *self.channel.queue.get() };
+        if let Err(e) = q.push(value) { return Err(e); }
+        q.wake.notify(&self.channel.items);
+        Ok(())
+    }
+
+    pub fn clone(&self) -> Self {
+        unsafe { (*self.channel.queue.get()).senders += 1; }
+        UnboundedSender { channel: self.channel.clone() }
+    }
+
+    pub fn same_channel(&self, other: &Self) -> bool {
+        mem::addr(self.channel.queue.get()) == mem::addr(other.channel.queue.get())
+    }
+
+    pub fn strong_count(&self) -> usize { unsafe { (*self.channel.queue.get()).senders } }
+    pub fn weak_count(&self) -> usize { unsafe { (*self.channel.queue.get()).weak } }
+    pub fn is_closed(&self) -> bool { unsafe { (*self.channel.queue.get()).closed } }
+
+    pub async fn closed(&self) -> Result<(), isize> {
+        if self.is_closed() { return Ok(()); }
+        self.channel.shutdown.notified().await
+    }
+
+    pub fn downgrade(&self) -> WeakUnboundedSender<T> {
+        unsafe { (*self.channel.queue.get()).weak += 1; }
+        WeakUnboundedSender { channel: self.channel.clone() }
+    }
+}
+
+impl<T: Drop + 'static> Drop for UnboundedSender<T> {
+    fn drop(&mut self) {
+        let q = unsafe { &mut *self.channel.queue.get() };
+        q.senders -= 1;
+        if q.senders == 0 { q.wake.notify(&self.channel.items); }
+    }
+}
+
+impl<T: Drop + 'static> WeakUnboundedSender<T> {
+    pub fn clone(&self) -> Self {
+        unsafe { (*self.channel.queue.get()).weak += 1; }
+        WeakUnboundedSender { channel: self.channel.clone() }
+    }
+
+    pub fn strong_count(&self) -> usize { unsafe { (*self.channel.queue.get()).senders } }
+    pub fn weak_count(&self) -> usize { unsafe { (*self.channel.queue.get()).weak } }
+
+    pub fn upgrade(&self) -> Option<UnboundedSender<T>> {
+        let q = unsafe { &mut *self.channel.queue.get() };
+        if q.senders == 0 { return Option::None; }
+        q.senders += 1;
+        Option::Some(UnboundedSender { channel: self.channel.clone() })
+    }
+}
+
+impl<T: Drop + 'static> Drop for WeakUnboundedSender<T> {
+    fn drop(&mut self) { unsafe { (*self.channel.queue.get()).weak -= 1; } }
+}
+
+impl<T: Drop + 'static> Drop for UnboundedReceiver<T> {
+    fn drop(&mut self) {
+        self.close();
+        // Ignore event errors when draining. Drop each message outside the
+        // queue borrow so a destructor may safely inspect or drop a sender.
+        loop {
+            let item = unsafe { (*self.channel.queue.get()).pop() };
+            if let Err(_) = item { break; }
+        }
+    }
+}
+
+impl<T: Drop + 'static> UnboundedReceiver<T> {
+    pub fn close(&mut self) {
+        let q = unsafe { &mut *self.channel.queue.get() };
+        if q.closed { return; }
+        q.closed = true;
+        if q.len == 0 && q.written == 0 {
+            // The only retained allocation is the empty reusable tail.
+            unsafe { mem::unmap_pages(q.first as *mut u8, q.bytes); }
+            q.first = 0 as *mut Block<T>;
+            q.last = 0 as *mut Block<T>;
+            q.written = 32;
+        }
+        q.wake.notify(&self.channel.items);
+        self.channel.shutdown.notify_waiters();
+    }
+
+    pub fn is_closed(&self) -> bool {
+        let q = unsafe { &*self.channel.queue.get() };
+        q.closed || q.senders == 0
+    }
+
+    pub fn sender_strong_count(&self) -> usize { unsafe { (*self.channel.queue.get()).senders } }
+    pub fn sender_weak_count(&self) -> usize { unsafe { (*self.channel.queue.get()).weak } }
+    pub fn len(&self) -> usize { unsafe { (*self.channel.queue.get()).len } }
+    pub fn is_empty(&self) -> bool { self.len() == 0 }
+
+    pub fn try_recv(&mut self) -> Result<T, TryRecvError> {
+        let q = unsafe { &mut *self.channel.queue.get() };
+        if let Err(e) = q.wake.reset(&self.channel.items) { return Err(e); }
+        q.pop()
+    }
+
+    pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Result<T, RecvError>> {
+        match self.try_recv() {
+            Ok(value) => Poll::Ready(Ok(value)),
+            Err(TryRecvError::Disconnected) => Poll::Ready(Err(RecvError::Disconnected)),
+            Err(TryRecvError::Io(e)) => Poll::Ready(Err(RecvError::Io(e))),
+            Err(TryRecvError::Empty) => {
+                // No other task can enqueue between the check and registration.
+                unsafe { (*self.channel.queue.get()).wake = Wake::Waiting; }
+                self.channel.items.wait(cx);
+                Poll::Pending
+            }
+        }
+    }
+
+    pub fn recv(&mut self) -> UnboundedRecv<'_, T> { UnboundedRecv { receiver: self } }
+}
+
+pub struct UnboundedRecv<'r, T: Drop + 'static> { receiver: &'r mut UnboundedReceiver<T> }
+
+impl<'r, T: Drop + 'static> Drop for UnboundedRecv<'r, T> {
+    fn drop(&mut self) {}
+}
+
+impl<'r, T: Drop + 'static> Future for UnboundedRecv<'r, T> {
+    type Output = Result<T, RecvError>;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.receiver.poll_recv(cx)
+    }
+    fn finish(pin self) {}
+}
+
+impl<T: Drop + 'static> UnboundedReceiver<T> {
+    pub fn recv_many<'r, const M: usize>(&'r mut self, out: &'r mut [T; M], used: &'r mut usize,
+        limit: usize) -> UnboundedRecvMany<'r, T, M> {
+        UnboundedRecvMany { receiver: self, out, used, limit }
+    }
+
+    pub fn poll_recv_many<const M: usize>(&mut self, cx: &mut Context<'_>, out: &mut [T; M],
+        used: &mut usize, limit: usize) -> Poll<Result<usize, RecvError>> {
+        if *used > M { return Poll::Ready(Err(RecvError::Io(-22))); }
+        if limit == 0 { return Poll::Ready(Ok(0)); }
+        if *used == M { return Poll::Ready(Err(RecvError::Io(-28))); }
+        let mut count = 0usize;
+        while count < limit && *used < M {
+            match self.poll_recv(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(RecvError::Disconnected)) => break,
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Ready(Ok(value)) => {
+                    out[*used] = value;
+                    *used += 1;
+                    count += 1;
+                }
+            }
+            if self.is_empty() { break; }
+        }
+        Poll::Ready(Ok(count))
+    }
+}
+
+pub struct UnboundedRecvMany<'r, T: Drop + 'static, const M: usize> {
+    receiver: &'r mut UnboundedReceiver<T>,
+    out: &'r mut [T; M],
+    used: &'r mut usize,
+    limit: usize,
+}
+
+impl<'r, T: Drop + 'static, const M: usize> Drop for UnboundedRecvMany<'r, T, M> {
+    fn drop(&mut self) {}
+}
+
+impl<'r, T: Drop + 'static, const M: usize> Future for UnboundedRecvMany<'r, T, M> {
+    type Output = Result<usize, RecvError>;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.receiver.poll_recv_many(cx, &mut *self.out, &mut *self.used, self.limit)
+    }
+    fn finish(pin self) {}
+}
