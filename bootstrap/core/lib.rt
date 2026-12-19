@@ -193,3 +193,15 @@ pub mod worker {
     #[intrinsic = "wake"]
     pub fn wake(word: *const u32, count: u32);
 }
+
+impl char {
+    pub fn from_u32(code: u32) -> Option<char>
+        ensures { (c : ℕ) → result ≡ Some c ↔ (c ≡ code × specs.utf8.IsScalar code) }
+    {
+        if code > 0x10ffff || (code >= 0xd800 && code <= 0xdfff) {
+            return Option::None;
+        }
+        // char has u32 layout and the range check excludes all non-scalars.
+        Option::Some(unsafe { bit_cast(code) })
+    }
+}
