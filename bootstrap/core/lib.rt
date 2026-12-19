@@ -232,3 +232,27 @@ impl<T: Copy + Drop + 'static> ThreadLocal<T> {
         }
     }
 }
+
+// Construct empty slots without requiring the values they will later own
+// to be Copy. Follow core's array initialization pattern, retaining pointer
+// provenance while writing every slot exactly once.
+#[lang = "maybe_uninit"]
+struct ArrayRoom<T>;
+#[intrinsic = "uninit"]
+unsafe fn uninit<Room>() -> Room;
+#[intrinsic = "with_addr"]
+fn with_addr<T>(pointer: *const T, address: usize) -> *mut T;
+
+pub fn empty_slots<T, const N: usize>() -> [Option<T>; N] {
+    unsafe {
+        let mut room: ArrayRoom<[Option<T>; N]> = uninit();
+        let base = &raw mut room as *mut Option<T>;
+        let mut i = 0usize;
+        while i < N {
+            let slot = with_addr(base, mem::addr(base) + i * mem::size_of::<Option<T>>());
+            mem::store(slot, Option::None);
+            i += 1;
+        }
+        mem::load(base as *const [Option<T>; N])
+    }
+}

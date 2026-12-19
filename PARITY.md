@@ -54,6 +54,16 @@ reader exits. A separate comparison checked child PATH overrides,
 environment replacement, signal status, timeouts and capture overflow.
 Six Rally fixture processes ran concurrently with matching exit codes.
 
+## Waiting on task sets
+
+Ran 25 [Tokio JoinSet tests](https://github.com/tokio-rs/tokio/blob/acee7320aab8c8c1a359dd3eb1b87d17b0e8d03a/tokio/tests/task_join_set.rs)
+in the Rust harness. Separate [Rokio tests](tests/join-set/main.rt)
+and Tokio cases joined two full 16-task sets concurrently, collected
+128 outputs, then ran 12 rounds of canceling 64 tasks by set, checking
+each task ID and collecting 64 replacements. Rokio passed with a
+32-descriptor process limit. The set now registers one shared eventfd.
+The default capacity stays at 16 for existing callers.
+
 ## Remaining differences
 
 * Inline concurrency macros accept up to 16 futures. Selection supports
@@ -69,7 +79,7 @@ Six Rally fixture processes ran concurrently with matching exit codes.
   Use explicit waits for reliable cleanup. Arbitrary descriptor passing,
   non-UTF-8 arguments, uid/gid changes and pre-exec hooks are unavailable.
 * The Linux runtime uses epoll and eventfd. A combined wait has room for
-  16 descriptors. A join set holds 16 tasks. File transfers use bounded
+  16 descriptors. Join sets use a compile-time capacity. File transfers use bounded
   worker buffers. Check returned errors on allocation and registration.
 * Name resolution uses a bounded hosts file and DNS implementation. NSS,
   IDNA and search suffix handling differ from the OS resolver. Lock

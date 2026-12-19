@@ -1,19 +1,31 @@
 //! A bounded collection of independently scheduled current-thread tasks.
 use super::{AbortHandle, Id, JoinError, JoinHandle, spawn};
-use core::{Option, Wait, Interests, mem};
+use core::{Option, Wait, mem};
+use crate::sync::Signal;
 use core::Option::{Some, None};
 
-pub struct JoinSet<T: Drop> {
-    entries: [Option<JoinHandle<T>>; 16],
+pub type JoinSet<T> = JoinSetWithCapacity<T, 16>;
+pub type JoinNext<'a, T> = JoinNextWithCapacity<'a, T, 16>;
+pub type JoinNextWithId<'a, T> = JoinNextWithIdCapacity<'a, T, 16>;
+pub type Joined<T> = JoinedWithCapacity<T, 16>;
+
+impl<T: Drop> JoinSetWithCapacity<T, 16> {
+    pub fn with_capacity<const N: usize>() -> JoinSetWithCapacity<T, N> {
+        JoinSetWithCapacity::<T, N>::new()
+    }
+}
+
+pub struct JoinSetWithCapacity<T: Drop, const N: usize> {
+    entries: [Option<JoinHandle<T>>; N],
+    wake: Option<Signal>,
     count: usize,
 }
 
-impl<T: Drop> JoinSet<T> {
+impl<T: Drop, const N: usize> JoinSetWithCapacity<T, N> {
     pub fn new() -> Self {
-        JoinSet {
-            entries: [None, None, None, None, None, None, None, None,
-                      None, None, None, None, None, None, None, None],
-            count: 0,
+        JoinSetWithCapacity {
+            entries: core::empty_slots(),
+            count: 0, wake: None,
         }
     }
 
@@ -22,31 +34,31 @@ impl<T: Drop> JoinSet<T> {
     { self.count }
 
     pub fn is_empty(&self) -> bool { self.count == 0 }
-    pub fn capacity(&self) -> usize { 16 }
+    pub fn capacity(&self) -> usize { N }
 
     pub fn spawn<F: Future<Output = T> + Drop + 'static>(&mut self, future: F)
         -> Result<AbortHandle, isize> where T: 'static {
-        if self.count == 16 { return Err(-28); }
+        if let Err(e) = self.reserve() { return Err(e); }
         self.insert(spawn(future))
     }
 
     pub fn spawn_local<F: Future<Output = T> + Drop + 'static>(&mut self, future: F)
         -> Result<AbortHandle, isize> where T: 'static {
-        if self.count == 16 { return Err(-28); }
+        if let Err(e) = self.reserve() { return Err(e); }
         self.insert(super::spawn_local(future))
     }
 
     pub fn spawn_local_on<F: Future<Output = T> + Drop + 'static>(
         &mut self, future: F, local: &super::LocalSet,
     ) -> Result<AbortHandle, isize> where T: 'static {
-        if self.count == 16 { return Err(-28); }
+        if let Err(e) = self.reserve() { return Err(e); }
         self.insert(local.spawn_local(future))
     }
 
     pub fn spawn_on<F: Future<Output = T> + Drop + 'static>(
         &mut self, future: F, runtime: &crate::runtime::Handle,
     ) -> Result<AbortHandle, isize> where T: 'static {
-        if self.count == 16 { return Err(-28); }
+        if let Err(e) = self.reserve() { return Err(e); }
         self.insert(runtime.spawn(future))
     }
 
@@ -54,7 +66,7 @@ impl<T: Drop> JoinSet<T> {
     /// the thread isolation requirements of task::spawn_blocking.
     pub unsafe fn spawn_blocking<A: Drop + 'static>(&mut self, work: fn(A) -> T, arg: A)
         -> Result<AbortHandle, isize> where T: 'static {
-        if self.count == 16 { return Err(-28); }
+        if let Err(e) = self.reserve() { return Err(e); }
         self.insert(unsafe { super::dynamic::blocking_job(work, arg) })
     }
 
@@ -62,13 +74,22 @@ impl<T: Drop> JoinSet<T> {
     pub unsafe fn spawn_blocking_on<A: Drop + 'static>(
         &mut self, work: fn(A) -> T, arg: A, runtime: &crate::runtime::Handle,
     ) -> Result<AbortHandle, isize> where T: 'static {
-        if self.count == 16 { return Err(-28); }
+        if let Err(e) = self.reserve() { return Err(e); }
         if !runtime.active() { return Err(-125); }
         unsafe { self.spawn_blocking(work, arg) }
     }
 
-    fn insert(&mut self, handle: JoinHandle<T>) -> Result<AbortHandle, isize> {
-        if let Err(e) = handle.started() { return Err(e); }
+    fn reserve(&mut self) -> Result<(), isize> {
+        if self.count == N { return Err(-28); }
+        if let None = &self.wake {
+            self.wake = match Signal::new() { Ok(s) => Some(s), Err(e) => return Err(e) };
+        }
+        Ok(())
+    }
+
+    fn insert(&mut self, mut handle: JoinHandle<T>) -> Result<AbortHandle, isize> {
+        let wake = match &self.wake { Some(s) => s, None => return Err(-22) };
+        if let Err(e) = handle.attach_set(wake) { return Err(e); }
         let abort = handle.abort_handle();
         self.entries[self.count] = Some(handle);
         self.count += 1;
@@ -131,16 +152,15 @@ impl<T: Drop> JoinSet<T> {
     pub fn poll_join_next_with_id(&mut self, cx: &mut Context<'_>) -> Poll<Option<Result<(Id, T), JoinError>>> {
         if self.is_empty() { return Poll::Ready(None); }
         if let Some(v) = self.try_join_next_with_id() { return Poll::Ready(Some(v)); }
-        let mut wait = Interests {
-            fds: [0u32; 16], flags: [1u32; 16], len: self.count,
-            deadline: 18446744073709551615,
-        };
-        let mut i = 0usize;
-        while i < self.count {
-            if let Some(h) = &self.entries[i] { wait.fds[i] = h.descriptor(); }
-            i += 1;
+        // No completed entry remains. Only this driver can complete a
+        // task, so clearing stale signals here cannot lose a concurrent wake.
+        match &self.wake {
+            Some(wake) => match wake.set(false) {
+                Ok(()) => wake.wait(cx),
+                Err(e) => *cx.0 = Wait::Failed(e),
+            },
+            None => *cx.0 = Wait::Failed(-22),
         }
-        *cx.0 = Wait::Many(wait);
         Poll::Pending
     }
 
@@ -151,14 +171,13 @@ impl<T: Drop> JoinSet<T> {
         }
     }
 
-    pub fn join_next_with_id(&mut self) -> JoinNextWithId<'_, T> { JoinNextWithId { set: self } }
-    pub fn join_next(&mut self) -> JoinNext<'_, T> { JoinNext { set: self } }
+    pub fn join_next_with_id(&mut self) -> JoinNextWithIdCapacity<'_, T, N> { JoinNextWithIdCapacity { set: self } }
+    pub fn join_next(&mut self) -> JoinNextWithCapacity<'_, T, N> { JoinNextWithCapacity { set: self } }
 
     /// Consume the set. An error drops earlier outputs and aborts remaining tasks.
-    pub async fn join_all(mut self) -> Result<Joined<T>, JoinError> {
-        let mut out = Joined {
-            values: [None, None, None, None, None, None, None, None,
-                     None, None, None, None, None, None, None, None],
+    pub async fn join_all(mut self) -> Result<JoinedWithCapacity<T, N>, JoinError> {
+        let mut out = JoinedWithCapacity {
+            values: core::empty_slots(),
             front: 0usize, back: 0usize,
         };
         while !self.is_empty() {
@@ -188,7 +207,7 @@ fn strip_id<T>(value: Option<Result<(Id, T), JoinError>>) -> Option<Result<T, Jo
     }
 }
 
-impl<T: Drop> Drop for JoinSet<T> {
+impl<T: Drop, const N: usize> Drop for JoinSetWithCapacity<T, N> {
     fn drop(&mut self) {
         self.abort_all();
         self.detach_all();
@@ -196,9 +215,9 @@ impl<T: Drop> Drop for JoinSet<T> {
 }
 
 #[derive(Drop)]
-pub struct JoinNextWithId<'a, T: Drop> { set: &'a mut JoinSet<T> }
+pub struct JoinNextWithIdCapacity<'a, T: Drop, const N: usize> { set: &'a mut JoinSetWithCapacity<T, N> }
 
-impl<'a, T: Drop> Future for JoinNextWithId<'a, T> {
+impl<'a, T: Drop, const N: usize> Future for JoinNextWithIdCapacity<'a, T, N> {
     type Output = Option<Result<(Id, T), JoinError>>;
     fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
         self.set.poll_join_next_with_id(cx)
@@ -207,9 +226,9 @@ impl<'a, T: Drop> Future for JoinNextWithId<'a, T> {
 }
 
 #[derive(Drop)]
-pub struct JoinNext<'a, T: Drop> { set: &'a mut JoinSet<T> }
+pub struct JoinNextWithCapacity<'a, T: Drop, const N: usize> { set: &'a mut JoinSetWithCapacity<T, N> }
 
-impl<'a, T: Drop> Future for JoinNext<'a, T> {
+impl<'a, T: Drop, const N: usize> Future for JoinNextWithCapacity<'a, T, N> {
     type Output = Option<Result<T, JoinError>>;
     fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
         self.set.poll_join_next(cx)
@@ -220,13 +239,13 @@ impl<'a, T: Drop> Future for JoinNext<'a, T> {
 /// Inline task outputs in completion order. Indices are relative to the
 /// remaining range after consuming either end.
 #[derive(Drop)]
-pub struct Joined<T: Drop> {
-    values: [Option<T>; 16],
+pub struct JoinedWithCapacity<T: Drop, const N: usize> {
+    values: [Option<T>; N],
     front: usize,
     back: usize,
 }
 
-impl<T: Drop> Joined<T> {
+impl<T: Drop, const N: usize> JoinedWithCapacity<T, N> {
     pub fn len(&self) -> usize { self.back - self.front }
     pub fn is_empty(&self) -> bool { self.front == self.back }
     pub fn get(&self, index: usize) -> Option<&T> {

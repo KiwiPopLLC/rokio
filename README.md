@@ -107,12 +107,22 @@ async fn total() -> Result<u32, isize> {
 }
 ```
 
-A `task::JoinSet<T>` owns up to 16 tasks with a common output type, the
-current driver's wait-set limit. Task types may differ. `spawn` returns
+A `task::JoinSet<T>` defaults to 16 tasks. For a larger set, use
+`let mut tasks = JoinSet::<u32>::with_capacity::<128>();`.
+Its type is `task::JoinSetWithCapacity<u32, 128>`. The bound is fixed
+at compile time. A zero-capacity set rejects every spawn. Task types
+may differ if they share an output type. `spawn` returns
 `Result<AbortHandle, isize>`. A full set rejects a new task with `-28`.
 `spawn_on(future, &handle)` targets the active runtime and rejects stale
 handles with `-125`. Cloned abort handles work even after detachment.
 Each queued or completed task counts toward `len()` until it is collected.
+
+A nonempty set needs only one driver wait slot. The first spawn allocates
+an eventfd, retained until the set drops. Each successful spawn replaces
+its temporary private signal with the shared wake-up. Detaching a task
+disables notification before releasing its handle. The driver scans
+completion timestamps on each join, so collecting a large set can take
+quadratic time. Use the matching bootstrap core for `empty_slots`.
 
 The same set can mix futures with `unsafe { set.spawn_blocking(work, arg) }`
 and `unsafe { set.spawn_blocking_on(work, arg, &handle) }`. Both require
@@ -131,7 +141,9 @@ also waits and discards the results. `detach_all` relinquishes ownership.
 Dropping the set requests cancellation of any tasks still in it.
 
 `join_all().await` consumes the set and returns `Result<Joined<T>, JoinError>`.
-The inline collection holds up to 16 outputs in completion order. Use
+The inline collection holds up to the chosen capacity in completion order.
+For a custom capacity the return type is `Result<JoinedWithCapacity<T, N>, JoinError>`.
+Allow stack space for the handles and the output array when choosing N. Use
 `get` and `get_mut` for the remaining range or consume it with `next` and
 `next_back`. Tokio panics on a canceled task in this operation. Rokio
 returns the first error with its task ID. Failure or cancellation of this

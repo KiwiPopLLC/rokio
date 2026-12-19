@@ -121,6 +121,9 @@ async fn capture() -> Result<rokio::runtime::Handle, rokio::runtime::TryCurrentE
 }
 
 fn main() -> u8 {
+    match rokio::block_on(timeout(5000, reuse())) { Ok(Ok(0)) => {}, Ok(Ok(n)) => return n, _ => return 111 }
+    match rokio::block_on(timeout(2000, wide())) { Ok(Ok(0)) => {}, Ok(Ok(n)) => return n, _ => return 93 }
+    match rokio::block_on(timeout(2000, paired())) { Ok(Ok(0)) => {}, Ok(Ok(n)) => return n, Err(-28) => return 82, _ => return 83 }
     let stale = match rokio::block_on(capture()) { Ok(Ok(h)) => h, _ => return 98 };
     let mut builder = rokio::runtime::Builder::new_current_thread();
     let rt = match builder.max_blocking_threads(1).build() { Ok(v) => v, _ => return 96 };
@@ -192,5 +195,92 @@ async fn mixed(stale: rokio::runtime::Handle) -> u8 {
     release();
     shutdown.shutdown().await;
     if !shutdown.is_empty() { return 75; }
+    0
+}
+
+// Waiting on multiple full sets must not exhaust the driver's 16 interests.
+async fn paired() -> u8 {
+    let mut a = JoinSet::new();
+    let mut b = JoinSet::new();
+    let mut i = 0u32;
+    while i < 16 {
+        if let Err(_) = a.spawn(later(i, 1)) { return 76; }
+        if let Err(_) = b.spawn(later(i + 16, 1)) { return 77; }
+        i += 1;
+    }
+    let (x, y) = rokio::join!(a.join_next(), b.join_next());
+    match (x, y) {
+        (Some(Ok(l)), Some(Ok(r))) => if l >= 16 || r < 16 { return 78; },
+        _ => return 79,
+    }
+    let (v, w) = rokio::join!(a.join_all(), b.join_all());
+    match (v, w) {
+        (Ok(m), Ok(n)) => if m.len() == 15 && n.len() == 15 { 0 } else { 80 },
+        _ => 81,
+    }
+}
+
+async fn wide() -> u8 {
+    let mut empty = JoinSet::<u32>::with_capacity::<0>();
+    match empty.spawn(first()) { Err(-28) => {}, _ => return 84 }
+    match empty.join_all().await { Ok(v) => if !v.is_empty() { return 85; }, _ => return 86 }
+    let mut set = JoinSet::with_capacity::<128>();
+    let mut i = 0u32;
+    while i < 128 {
+        if let Err(_) = set.spawn(later(i, 0)) { return 87; }
+        i += 1;
+    }
+    if set.capacity() != 128 || set.len() != 128 { return 88; }
+    match set.spawn(first()) { Err(-28) => {}, _ => return 89 }
+    let mut out = match set.join_all().await { Ok(v) => v, _ => return 90 };
+    if out.len() != 128 { return 91; }
+    let mut seen = [false; 128];
+    while let Some(value) = out.next_back() {
+        if value >= 128 || seen[value as usize] { return 92; }
+        seen[value as usize] = true;
+    }
+    0
+}
+
+// Reuse a set after a canceled wait and an entire batch of aborts. Check
+// that every completion is delivered once, with the submitted task ID.
+async fn reuse() -> u8 {
+    let mut set = JoinSet::with_capacity::<64>();
+    let mut ids = [0u64; 64];
+    let mut round = 0usize;
+    while round < 12 {
+        let mut i = 0usize;
+        while i < 64 {
+            let handle = match set.spawn(later(i as u32, 10000)) { Ok(h) => h, _ => return 101 };
+            ids[i] = handle.id().as_u64();
+            i += 1;
+        }
+        if let Ok(_) = timeout(1, set.join_next_with_id()).await { return 102; }
+        if set.len() != 64 { return 103; }
+        set.abort_all();
+        while let Some(result) = set.join_next_with_id().await {
+            let id = match result {
+                Err(e) => if e.is_cancelled() { e.id().as_u64() } else { return 104; },
+                Ok(_) => return 105,
+            };
+            let mut j = 0usize;
+            while j < 64 && ids[j] != id { j += 1; }
+            if j == 64 || id == 0 { return 106; }
+            ids[j] = 0;
+        }
+        i = 0;
+        while i < 64 {
+            if ids[i] != 0 { return 107; }
+            if let Err(_) = set.spawn(later(i as u32, 0)) { return 108; }
+            i += 1;
+        }
+        yield_now().await;
+        let mut total = 0u32;
+        while let Some(value) = set.try_join_next() {
+            match value { Ok(n) => total += n, Err(_) => return 109 }
+        }
+        if total != 2016 || !set.is_empty() { return 110; }
+        round += 1;
+    }
     0
 }

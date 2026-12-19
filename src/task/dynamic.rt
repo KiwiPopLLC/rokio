@@ -41,10 +41,30 @@ struct Header {
     attached: bool,
 }
 
+// A standalone handle owns its signal. A JoinSet owns one signal for
+// all attached members and drops every handle before closing it.
+#[derive(Drop)]
+enum Wake { Individual(Signal), Group(u32) }
+
+impl Wake {
+    fn notify(&self) -> Result<(), isize> {
+        match self {
+            Wake::Individual(signal) => signal.set(true),
+            Wake::Group(fd) => Signal::set_fd(*fd, true),
+        }
+    }
+    fn wait(&self, cx: &mut Context<'_>) {
+        match self {
+            Wake::Individual(signal) => signal.wait(cx),
+            Wake::Group(fd) => *cx.0 = Wait::Io(*fd, 1),
+        }
+    }
+}
+
 #[repr(C)]
 struct Shared<T> {
     header: Header,
-    signal: Signal,
+    signal: Wake,
     output: Result<T, ()>,
 }
 
@@ -241,7 +261,9 @@ fn complete<F, T>(job: *mut Job<F, T>) -> Result<(), isize> {
         (*p).completion = (*queue()).completed;
         (*p).finished = true;
         if (*p).attached {
-            return (*job).shared.signal.set(true);
+            // Set membership ends when the owning handle is dropped.
+            // A detached task must never signal a recycled descriptor.
+            return (*job).shared.signal.notify();
         }
     }
     Ok(())
@@ -386,7 +408,7 @@ fn enqueue<F: Future + Drop, T: Drop>(p: *mut u8, header: Header, signal: Signal
 
 fn initialize<F: Future + Drop, T: Drop>(p: *mut u8, header: Header, signal: Signal, future: F) -> JoinHandle<T> {
     let id = header.id;
-    let shared = Shared { header, signal, output: Err(()) };
+    let shared = Shared { header, signal: Wake::Individual(signal), output: Err(()) };
     // The fresh mapping is private, page aligned and large enough for the
     // concrete job. This is the only move of the frame before its first poll.
     unsafe { mem::store(p as *mut Job<F, T>, Job { shared, frame: task(future) }); }
@@ -437,19 +459,20 @@ impl<T: Drop> JoinHandle<T> {
         AbortHandle::retain(self.ptr as *mut Header, self.id())
     }
 
-    pub(super) fn started(&self) -> Result<(), isize> {
-        if mem::addr(self.ptr) == 0 { Err(self.error.code) } else { Ok(()) }
-    }
-
     // Only successful spawns enter a set. The set owns the handle until removal.
     pub(super) fn completion(&self) -> u64 {
         if mem::addr(self.ptr) == 0 { return 0; }
         unsafe { (*self.ptr).header.completion }
     }
 
-    pub(super) fn descriptor(&self) -> u32 {
-        if mem::addr(self.ptr) == 0 { return 0; }
-        unsafe { (*self.ptr).signal.descriptor() }
+    // No user code has polled this new handle yet. Replace its private
+    // eventfd before yielding. JoinHandle::drop clears attached, even when
+    // a detached job outlives the set and the descriptor is recycled.
+    pub(super) fn attach_set(&mut self, wake: &Signal) -> Result<(), isize> {
+        if mem::addr(self.ptr) == 0 { return Err(self.error.code); }
+        // The handle owns a reference to the initialized shared prefix.
+        unsafe { (*self.ptr).signal = Wake::Group(wake.descriptor()); }
+        Ok(())
     }
 
     pub(super) fn poll_result(&self, cx: &mut Context<'_>) -> Poll<Result<T, JoinError>> {
