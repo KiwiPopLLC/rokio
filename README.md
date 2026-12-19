@@ -591,3 +591,20 @@ but does not keep the receive stream open. `upgrade()` returns a
 a sender held by an owned permit. An upgraded sender still observes any
 receiver closure. Both handle types expose `strong_count` and `weak_count`.
 Receivers expose `sender_strong_count` and `sender_weak_count`.
+
+### Shared initialization
+
+Use `sync::OnceCell::<T>::new()` and `cell.get_or_init(load).await`
+where `load` is a zero-argument async function returning T. Only one
+initializer runs at a time. Concurrent callers receive references to
+the same value. With `get_or_try_init`, an error goes to the caller
+running the initializer. Waiters can retry after an error or cancellation.
+Avoid recursively initializing the same cell, which waits on itself.
+
+`set` returns the rejected value in `SetError::InitializingError` while
+an initializer runs or `SetError::AlreadyInitializedError` after success.
+`get_mut` and `take` require exclusive access. The cell is restricted to
+one driver and accepts function pointers. Capturing closures are
+unsupported. Contention uses one lazily allocated event descriptor,
+with cooperative polling if allocation fails. See
+[compiled examples](tests/sync/once_cell.rt).

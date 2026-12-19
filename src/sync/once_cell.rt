@@ -1,0 +1,134 @@
+//! Single-driver initialization. Only the elected initializer can publish.
+use super::Signal;
+use core::{Option, UnsafeCell, mem};
+use core::Option::{Some, None};
+
+#[derive(Drop)]
+pub enum SetError<T> { AlreadyInitializedError(T), InitializingError(T) }
+
+impl<T> SetError<T> {
+    pub fn is_already_init_err(&self) -> bool {
+        match self { SetError::AlreadyInitializedError(_) => true, _ => false }
+    }
+    pub fn is_initializing_err(&self) -> bool {
+        match self { SetError::InitializingError(_) => true, _ => false }
+    }
+}
+
+#[derive(Drop)]
+pub struct OnceCell<T> {
+    value: UnsafeCell<Option<T>>,
+    busy: UnsafeCell<bool>,
+    signal: UnsafeCell<Option<Signal>>,
+}
+
+impl<T: Drop> OnceCell<T> {
+    pub fn new() -> Self { Self::const_new() }
+    pub const fn const_new() -> Self {
+        OnceCell { value: UnsafeCell::new(None), busy: UnsafeCell::new(false), signal: UnsafeCell::new(None) }
+    }
+    pub const fn const_new_with(value: T) -> Self {
+        OnceCell { value: UnsafeCell::new(Some(value)), busy: UnsafeCell::new(false), signal: UnsafeCell::new(None) }
+    }
+    pub fn new_with(value: Option<T>) -> Self {
+        OnceCell { value: UnsafeCell::new(value), busy: UnsafeCell::new(false), signal: UnsafeCell::new(None) }
+    }
+    pub fn get(&self) -> Option<&T> {
+        // Once Some, the value is immutable until exclusive access.
+        match unsafe { &*self.value.get() } { Some(v) => Some(v), None => None }
+    }
+    pub fn initialized(&self) -> bool { match self.get() { Some(_) => true, None => false } }
+    pub fn get_mut(&mut self) -> Option<&mut T> {
+        match self.value.get_mut() { Some(v) => Some(v), None => None }
+    }
+    pub fn take(&mut self) -> Option<T> { mem::replace(self.value.get_mut(), None) }
+    pub fn into_inner(self) -> Option<T> { self.value.into_inner() }
+
+    pub fn set(&self, value: T) -> Result<(), SetError<T>> {
+        if self.initialized() { return Err(SetError::AlreadyInitializedError(value)); }
+        // Synchronous check and publication, with no user code in between.
+        if unsafe { *self.busy.get() } { return Err(SetError::InitializingError(value)); }
+        unsafe { *self.value.get() = Some(value); }
+        Ok(())
+    }
+
+    pub async fn get_or_init<F: Future<Output = T> + Drop>(&self, init: fn() -> F) -> &T {
+        loop {
+            if let Some(v) = self.get() { return v; }
+            if let Some(guard) = self.claim() {
+                let value = init().await;
+                guard.publish(value);
+            } else {
+                WaitForInit { cell: self }.await;
+            }
+        }
+    }
+
+    pub async fn get_or_try_init<E: Drop, F: Future<Output = Result<T, E>> + Drop>(
+        &self, init: fn() -> F,
+    ) -> Result<&T, E> {
+        loop {
+            if let Some(v) = self.get() { return Ok(v); }
+            if let Some(guard) = self.claim() {
+                match init().await {
+                    Ok(value) => guard.publish(value),
+                    Err(e) => return Err(e),
+                }
+            } else {
+                WaitForInit { cell: self }.await;
+            }
+        }
+    }
+
+    fn claim(&self) -> Option<Guard<'_, T>> {
+        // Called immediately after observing an empty cell on the driver.
+        unsafe {
+            if *self.busy.get() { return None; }
+            *self.busy.get() = true;
+        }
+        Some(Guard { cell: self })
+    }
+}
+
+struct Guard<'a, T> { cell: &'a OnceCell<T> }
+
+impl<'a, T: Drop> Guard<'a, T> {
+    fn publish(self, value: T) {
+        // The guard is unique and the slot was empty when acquired.
+        unsafe { *self.cell.value.get() = Some(value); }
+    }
+}
+
+impl<'a, T> Drop for Guard<'a, T> {
+    fn drop(&mut self) {
+        // Cancellation and failed initialization also release the claim.
+        unsafe {
+            *self.cell.busy.get() = false;
+            if let Some(signal) = &*self.cell.signal.get() { signal.set(true); }
+        }
+    }
+}
+
+#[derive(Drop)]
+struct WaitForInit<'a, T> { cell: &'a OnceCell<T> }
+
+impl<'a, T: Drop> Future for WaitForInit<'a, T> {
+    type Output = ();
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<()> {
+        // The signal is allocated on contention only. No reference to
+        // its slot survives polling. A new claim can clear an old wake.
+        unsafe {
+            if !*self.cell.busy.get() { return Poll::Ready(()); }
+            let slot = &mut *self.cell.signal.get();
+            if let None = slot {
+                if let Ok(signal) = Signal::new() { *slot = Some(signal); }
+            }
+            if let Some(signal) = slot {
+                if let Ok(()) = signal.set(false) { signal.wait(cx); return Poll::Pending; }
+            }
+        }
+        cx.wake_by_ref();
+        Poll::Pending
+    }
+    fn finish(pin self) {}
+}

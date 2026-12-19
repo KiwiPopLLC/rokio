@@ -1,3 +1,4 @@
+mod once_cell;
 use rokio::sync::{Mutex, RwLock, Semaphore, AcquireError, TryAcquireError};
 use rokio::time::{sleep, timeout};
 use rokio::runtime::Runtime;
@@ -97,6 +98,8 @@ fn locks() -> u8 {
 }
 
 fn main() -> u8 {
+    let rc = once_cell::run();
+    if rc != 0 { return rc; }
     let barrier = rendezvous();
     if barrier != 0 { return barrier; }
     let result = notifications();
