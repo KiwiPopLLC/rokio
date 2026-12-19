@@ -24,6 +24,7 @@ struct Ring<T, const N: usize> {
     head: usize,
     len: usize,
     senders: usize,
+    reserved: usize,
     closed: bool,
 }
 
@@ -59,7 +60,7 @@ fn create<T: Copy + Drop, const N: usize>() -> Result<Channel<T, N>, isize> {
     if N == 0 { return Err(-22); }
     let spaces = match Semaphore::new(N) { Ok(s) => s, Err(e) => return Err(e) };
     let items = match Semaphore::new(0) { Ok(s) => s, Err(e) => return Err(e) };
-    let ring = Ring { entries: [Entry::Empty; N], head: 0, len: 0, senders: 1, closed: false };
+    let ring = Ring { entries: [Entry::Empty; N], head: 0, len: 0, senders: 1, reserved: 0, closed: false };
     Ok(Channel { ring: UnsafeCell::new(ring), spaces, items })
 }
 
@@ -78,7 +79,7 @@ impl<T, const N: usize> Channel<T, N> {
         let ring = unsafe { &mut *self.ring.get() };
         ring.closed = true;
         self.spaces.close();
-        if ring.len == 0 { self.items.close(); }
+        if ring.len == 0 && ring.reserved == 0 { self.items.close(); }
     }
 
     fn pop(&self, permit: SemaphorePermit<'_>) -> Result<T, isize> {
@@ -90,16 +91,20 @@ impl<T, const N: usize> Channel<T, N> {
         ring.len -= 1;
         permit.forget();
         self.spaces.add_permits(1);
-        if ring.len == 0 && (ring.closed || ring.senders == 0) { self.items.close(); }
+        if ring.len == 0 && ring.reserved == 0 && (ring.closed || ring.senders == 0) { self.items.close(); }
         Ok(value)
     }
 
     fn push(&self, value: T, permit: SemaphorePermit<'_>) where T: Drop {
+        permit.forget();
+        self.enqueue(value);
+    }
+
+    fn enqueue(&self, value: T) where T: Drop {
         let ring = unsafe { &mut *self.ring.get() };
         let index = (ring.head + ring.len) % N;
         ring.entries[index] = Entry::Value(value);
         ring.len += 1;
-        permit.forget();
         self.items.add_permits(1);
     }
 }
@@ -138,7 +143,7 @@ impl<'a, T, const N: usize> Drop for Sender<'a, T, N> {
     fn drop(&mut self) {
         let ring = unsafe { &mut *self.channel.ring.get() };
         ring.senders -= 1;
-        if ring.senders == 0 && ring.len == 0 { self.channel.items.close(); }
+        if ring.senders == 0 && ring.reserved == 0 && ring.len == 0 { self.channel.items.close(); }
     }
 }
 
@@ -174,4 +179,97 @@ impl<'a, T, const N: usize> Receiver<'a, T, N> {
 
 impl<'a, T, const N: usize> Drop for Receiver<'a, T, N> {
     fn drop(&mut self) { self.channel.close(); }
+}
+
+/// An exclusive slot. Receiver shutdown waits for outstanding slots.
+pub struct Permit<'a, T, const N: usize> { channel: &'a Channel<T, N>, active: bool }
+pub struct PermitIterator<'a, T, const N: usize> { channel: &'a Channel<T, N>, remaining: usize }
+
+impl<T, const N: usize> Channel<T, N> {
+    fn reserve_slots(&self, slots: SemaphorePermit<'_>) {
+        // The driver runs this transfer synchronously. Each semaphore slot
+        // becomes either a queued item or a released reservation exactly once.
+        unsafe { (*self.ring.get()).reserved += slots.num_permits(); }
+        slots.forget();
+    }
+
+    fn release_slots(&self, n: usize) {
+        if n == 0 { return; }
+        let ring = unsafe { &mut *self.ring.get() };
+        ring.reserved -= n;
+        self.spaces.add_permits(n);
+        if ring.reserved == 0 && ring.len == 0 && (ring.closed || ring.senders == 0) {
+            self.items.close();
+        }
+    }
+}
+
+impl<'a, T, const N: usize> Permit<'a, T, N> {
+    pub fn send(mut self, value: T) where T: Drop {
+        self.active = false;
+        unsafe { (*self.channel.ring.get()).reserved -= 1; }
+        self.channel.enqueue(value);
+    }
+}
+
+impl<'a, T, const N: usize> Drop for Permit<'a, T, N> {
+    fn drop(&mut self) { if self.active { self.channel.release_slots(1); } }
+}
+
+impl<'a, T, const N: usize> PermitIterator<'a, T, N> {
+    pub fn len(&self) -> usize { self.remaining }
+    pub fn next(&mut self) -> core::Option<Permit<'a, T, N>> {
+        if self.remaining == 0 { return core::Option::None; }
+        self.remaining -= 1;
+        core::Option::Some(Permit { channel: self.channel, active: true })
+    }
+}
+
+impl<'a, T, const N: usize> Drop for PermitIterator<'a, T, N> {
+    fn drop(&mut self) { self.channel.release_slots(self.remaining); }
+}
+
+impl<'a, T, const N: usize> Sender<'a, T, N> {
+    pub fn strong_count(&self) -> usize { unsafe { (*self.channel.ring.get()).senders } }
+
+    pub fn try_reserve_many(&self, n: usize) -> Result<PermitIterator<'_, T, N>, TrySendError<()>> {
+        match self.channel.spaces.try_acquire_many(n) {
+            Ok(p) => {
+                self.channel.reserve_slots(p);
+                Ok(PermitIterator { channel: &*self.channel, remaining: n })
+            }
+            Err(TryAcquireError::NoPermits) => Err(TrySendError::Full(())),
+            Err(TryAcquireError::Closed) => Err(TrySendError::Closed(())),
+            Err(TryAcquireError::Io(code)) => Err(TrySendError::Io((), code)),
+        }
+    }
+
+    pub async fn reserve_many(&self, n: usize) -> Result<PermitIterator<'_, T, N>, SendError<()>> {
+        if n > N { return Err(SendError::Capacity(())); }
+        match self.channel.spaces.acquire_many(n).await {
+            Ok(p) => {
+                self.channel.reserve_slots(p);
+                Ok(PermitIterator { channel: &*self.channel, remaining: n })
+            }
+            Err(AcquireError::Closed) => Err(SendError::Closed(())),
+            Err(AcquireError::Capacity) => Err(SendError::Capacity(())),
+            Err(AcquireError::Io(code)) => Err(SendError::Io((), code)),
+        }
+    }
+
+    pub fn try_reserve(&self) -> Result<Permit<'_, T, N>, TrySendError<()>> {
+        let mut slots = match self.try_reserve_many(1) { Ok(s) => s, Err(e) => return Err(e) };
+        match slots.next() {
+            core::Option::Some(p) => Ok(p),
+            core::Option::None => Err(TrySendError::Full(())),
+        }
+    }
+
+    pub async fn reserve(&self) -> Result<Permit<'_, T, N>, SendError<()>> {
+        let mut slots = match self.reserve_many(1).await { Ok(s) => s, Err(e) => return Err(e) };
+        match slots.next() {
+            core::Option::Some(p) => Ok(p),
+            core::Option::None => Err(SendError::Capacity(())),
+        }
+    }
 }

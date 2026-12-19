@@ -48,6 +48,8 @@ async fn blocked(tx: Sender<'_, u32, 1>) -> u8 {
 }
 
 async fn drain() -> u8 {
+    let code = reservations().await;
+    if code != 0 { return code; }
     let mut storage = Storage::<u32, 2>::new();
     let (tx, mut rx) = match channel(&mut storage) { Ok(p) => p, _ => return 10 };
     match rx.try_recv() { Err(TryRecvError::Empty) => {}, _ => return 11 }
@@ -83,4 +85,34 @@ fn main() -> u8 {
         Ok(Ok(0)) => {}, Ok(Ok(n)) => return n, _ => return 23,
     }
     match rokio::block_on(timeout(2000, drain())) { Ok(Ok(n)) => n, _ => 24 }
+}
+
+async fn reservations() -> u8 {
+    let mut storage = Storage::<u32, 2>::new();
+    let (tx, mut rx) = match channel(&mut storage) { Ok(p) => p, _ => return 210 };
+    if tx.strong_count() != 1 { return 211; }
+    match tx.reserve_many(3).await { Err(SendError::Capacity(())) => {}, _ => return 212 }
+    {
+        let mut slots = match tx.try_reserve_many(2) { Ok(s) => s, _ => return 213 };
+        match tx.try_reserve() { Err(TrySendError::Full(())) => {}, _ => return 214 }
+        if let Ok(_) = timeout(1, tx.reserve()).await { return 215; }
+        match slots.next() { core::Option::Some(p) => p.send(42), _ => return 216 }
+        if slots.len() != 1 || tx.capacity() != 0 { return 217; }
+    }
+    if tx.capacity() != 1 { return 218; }
+    let last = match tx.reserve().await { Ok(p) => p, _ => return 219 };
+    rx.close();
+    match rx.try_recv() { Ok(42) => {}, _ => return 220 }
+    match rx.try_recv() { Err(TryRecvError::Empty) => {}, _ => return 221 }
+    last.send(43);
+    match rx.recv().await { Ok(43) => {}, _ => return 222 }
+    match rx.recv().await { Err(RecvError::Disconnected) => {}, _ => return 223 }
+    let mut more = Storage::<u32, 1>::new();
+    let (tx2, mut rx2) = match channel(&mut more) { Ok(p) => p, _ => return 224 };
+    {
+        let _permit = match tx2.try_reserve() { Ok(p) => p, _ => return 225 };
+        rx2.close();
+        match rx2.try_recv() { Err(TryRecvError::Empty) => {}, _ => return 226 }
+    }
+    match rx2.try_recv() { Err(TryRecvError::Disconnected) => 0, _ => 227 }
 }

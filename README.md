@@ -485,3 +485,5 @@ rules. It does not establish correctness of the executable.
 `TcpStream::split` borrows the socket and `into_split` consumes it. Both return a `Result` because the writer needs one extra close-on-exec descriptor for independent epoll waits. Dropping a borrowed writer leaves the socket open. Dropping an owned writer shuts down writes unless you call `forget`.
 
 `io::BufReader::<_, 4096>::new(reader)` and `io::BufWriter::<_, 4096>::new(writer)` store their capacity inline. Zero capacity bypasses buffering. `buffer()` returns the array, start offset and live length. Pending flushes preserve the unsent suffix. Flush or shut down before taking the writer back. Dropping a wrapper or calling `into_inner` discards remaining buffered bytes.
+
+`mpsc::Sender` provides `reserve`, `try_reserve`, `reserve_many` and `try_reserve_many`. A borrowed permit may send after receiver close. Unused permits and unclaimed iterator slots release capacity on drop. Closing a receiver waits for queued messages and reservations to drain before reporting disconnection. Canceling a pending reservation loses its place in the semaphore queue.
