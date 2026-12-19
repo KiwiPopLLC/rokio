@@ -2,7 +2,7 @@
 //! A pending poll must either register its wait or request another turn.
 
 mod buffered;
-pub use buffered::{BufReader, BufWriter};
+pub use buffered::{BufReader, BufWriter, AsyncBufRead, AsyncBufReadExt, FillBuf, ReadUntil};
 mod ext;
 pub use ext::{ReadExact, Write, Flush, Shutdown, copy};
 mod util;

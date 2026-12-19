@@ -487,3 +487,14 @@ rules. It does not establish correctness of the executable.
 `io::BufReader::<_, 4096>::new(reader)` and `io::BufWriter::<_, 4096>::new(writer)` store their capacity inline. Zero capacity bypasses buffering. `buffer()` returns the array, start offset and live length. Pending flushes preserve the unsent suffix. Flush or shut down before taking the writer back. Dropping a wrapper or calling `into_inner` discards remaining buffered bytes.
 
 `mpsc::Sender` provides `reserve`, `try_reserve`, `reserve_many` and `try_reserve_many`. A borrowed permit may send after receiver close. Unused permits and unclaimed iterator slots release capacity on drop. Closing a receiver waits for queued messages and reservations to drain before reporting disconnection. Canceling a pending reservation loses its place in the semaphore queue.
+
+### Delimited input
+
+Import `io::AsyncBufRead` and `io::AsyncBufReadExt` for `BufReader`.
+`fill_buf().await` returns the available length. Inspect `buffer()` and
+call `consume(n)` to advance. Buffered operations require nonzero capacity.
+`read_until(delimiter, &mut bytes, &mut len).await` appends through the
+delimiter and returns the count added by this call. EOF returns zero when
+nothing was read. Cancellation preserves the updated length. On `-28`,
+the destination is full and the next byte remains buffered. An initial
+length outside the array returns `-22`.
