@@ -714,3 +714,18 @@ bytes. It retries interrupted reads and writes, flushes at EOF and when
 input stalls, and returns -32 on a zero write. Cancellation leaves unsent
 input in the reader. The array-based writer requires a temporary copy of
 at most 256 bytes per poll. See [the adapter tests](tests/io/adapters.rt).
+
+### TCP socket controls
+
+`TcpSocket::set_reuseport` enables Linux port sharing before binding.
+Both TcpSocket and TcpStream expose `linger`, `set_linger` and
+`set_zero_linger`. Linux truncates the duration to whole seconds.
+A positive linger can block the driver on close. An enabled zero
+duration requests an abortive close. Pass `core::Option::None` to disable it.
+
+`TcpStream::set_quickack` requests immediate acknowledgments. The kernel
+can change this setting again. The stream also exposes Linux keepalive,
+keepidle and keepintvl (seconds), keepcnt (probes) and user_timeout
+(milliseconds), each with a matching setter. These extra controls support
+database connections without exposing raw descriptors. The
+[socket tests](tests/sockets/main.rt) exercise inheritance and invalid values.

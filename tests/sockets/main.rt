@@ -128,6 +128,14 @@ async fn udp() -> u8 {
 
 async fn tcp() -> u8 {
     let socket = match TcpSocket::new_v4() { Ok(s) => s, Err(_) => return 31 };
+    use core::Option::{None, Some};
+    use rokio::time::Duration;
+    match socket.reuseport() { Ok(false) => {}, _ => return 181 }
+    if let Err(_) = socket.set_reuseport(true) { return 182; }
+    match socket.reuseport() { Ok(true) => {}, _ => return 183 }
+    match socket.linger() { Ok(None) => {}, _ => return 184 }
+    if let Err(_) = socket.set_linger(Some(Duration::from_millis(2500))) { return 185; }
+    match socket.linger() { Ok(Some(d)) => if d.as_secs() != 2 { return 186; }, _ => return 187 }
     if let Err(_) = socket.set_reuseaddr(true) { return 32; }
     if let Err(_) = socket.set_keepalive(true) { return 33; }
     if let Err(_) = socket.set_recv_buffer_size(8192) { return 34; }
@@ -140,6 +148,25 @@ async fn tcp() -> u8 {
     let addr = match listener.local_addr() { Ok(a) => a, Err(_) => return 42 };
     let mut a = match TcpStream::connect((b"LOCALHOST", addr.port())).await { Ok(s) => s, Err(_) => return 43 };
     let mut b = match listener.accept().await { Ok(s) => s, Err(_) => return 44 };
+    match b.linger() { Ok(Some(d)) => if d.as_secs() != 2 { return 188; }, _ => return 189 }
+    if let Err(_) = b.set_linger(None) { return 190; }
+    if let Err(_) = a.set_zero_linger() { return 191; }
+    match a.linger() { Ok(Some(d)) => if d.as_secs() != 0 { return 192; }, _ => return 193 }
+    if let Err(_) = a.set_linger(None) { return 194; }
+    match a.linger() { Ok(None) => {}, _ => return 195 }
+    if let Err(_) = a.set_quickack(true) { return 196; }
+    match a.quickack() { Ok(true) => {}, _ => return 197 }
+    if let Err(_) = a.set_keepalive(true) { return 198; }
+    if let Err(_) = a.set_keepidle(30) { return 199; }
+    if let Err(_) = a.set_keepintvl(5) { return 200; }
+    if let Err(_) = a.set_keepcnt(4) { return 201; }
+    if let Err(_) = a.set_user_timeout(1500) { return 202; }
+    match a.keepidle() { Ok(30) => {}, _ => return 203 }
+    match a.keepintvl() { Ok(5) => {}, _ => return 204 }
+    match a.keepcnt() { Ok(4) => {}, _ => return 205 }
+    match a.user_timeout() { Ok(1500) => {}, _ => return 206 }
+    match a.set_keepidle(0) { Err(-22) => {}, _ => return 207 }
+    match a.set_user_timeout(2147483648) { Err(-22) => {}, _ => return 208 }
     match a.peer_addr() { Ok(p) => if p.port() != addr.port() { return 45; }, Err(_) => return 46 }
     if let Err(_) = a.set_nodelay(true) { return 47; }
     match a.nodelay() { Ok(true) => {}, _ => return 48 }

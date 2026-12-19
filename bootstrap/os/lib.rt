@@ -110,3 +110,31 @@ pub unsafe fn fchmod(fd: u32, mode: u32) -> isize;
 pub unsafe fn chmod(path: *const u8, mode: u32, size: usize) -> isize;
 #[system_call = "socketpair"]
 pub unsafe fn socketpair(family: u32, kind: u32, protocol: u32, descriptors: *mut u8) -> isize;
+#[system_call = "getsockopt_reuseport"]
+pub unsafe fn getsockopt_reuseport(fd: u32, level: u32, key: u32, value: *mut u8, len: *mut u8) -> isize;
+#[system_call = "setsockopt_reuseport"]
+pub unsafe fn setsockopt_reuseport(fd: u32, level: u32, key: u32, value: *const u8, len: u32) -> isize;
+#[system_call = "getsockopt_quickack"]
+pub unsafe fn getsockopt_quickack(fd: u32, level: u32, key: u32, value: *mut u8, len: *mut u8) -> isize;
+#[system_call = "setsockopt_quickack"]
+pub unsafe fn setsockopt_quickack(fd: u32, level: u32, key: u32, value: *const u8, len: u32) -> isize;
+#[system_call = "getsockopt_keepidle"]
+pub unsafe fn getsockopt_keepidle(fd: u32, level: u32, key: u32, value: *mut u8, len: *mut u8) -> isize;
+#[system_call = "setsockopt_keepidle"]
+pub unsafe fn setsockopt_keepidle(fd: u32, level: u32, key: u32, value: *const u8, len: u32) -> isize;
+#[system_call = "getsockopt_keepintvl"]
+pub unsafe fn getsockopt_keepintvl(fd: u32, level: u32, key: u32, value: *mut u8, len: *mut u8) -> isize;
+#[system_call = "setsockopt_keepintvl"]
+pub unsafe fn setsockopt_keepintvl(fd: u32, level: u32, key: u32, value: *const u8, len: u32) -> isize;
+#[system_call = "getsockopt_keepcnt"]
+pub unsafe fn getsockopt_keepcnt(fd: u32, level: u32, key: u32, value: *mut u8, len: *mut u8) -> isize;
+#[system_call = "setsockopt_keepcnt"]
+pub unsafe fn setsockopt_keepcnt(fd: u32, level: u32, key: u32, value: *const u8, len: u32) -> isize;
+#[system_call = "getsockopt_user_timeout"]
+pub unsafe fn getsockopt_user_timeout(fd: u32, level: u32, key: u32, value: *mut u8, len: *mut u8) -> isize;
+#[system_call = "setsockopt_user_timeout"]
+pub unsafe fn setsockopt_user_timeout(fd: u32, level: u32, key: u32, value: *const u8, len: u32) -> isize;
+#[system_call = "getsockopt_linger"]
+pub unsafe fn getsockopt_linger(fd: u32, level: u32, key: u32, value: *mut u8, len: *mut u8) -> isize;
+#[system_call = "setsockopt_linger"]
+pub unsafe fn setsockopt_linger(fd: u32, level: u32, key: u32, value: *const u8, len: u32) -> isize;
