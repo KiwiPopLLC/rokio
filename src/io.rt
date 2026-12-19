@@ -2,6 +2,8 @@
 //! A pending poll must either register its wait or request another turn.
 
 mod buffered;
+mod lines;
+pub use lines::{Lines, Split, Segment, NextSegment};
 pub use buffered::{BufReader, BufWriter, AsyncBufRead, AsyncBufReadExt, FillBuf, ReadUntil};
 mod ext;
 pub use ext::{ReadExact, Write, Flush, Shutdown, copy};

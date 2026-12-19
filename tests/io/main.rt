@@ -1,3 +1,4 @@
+mod lines;
 mod memory;
 use rokio::io::{AsyncBufRead, AsyncBufReadExt, BufReader, BufWriter, AsyncRead, AsyncWrite, AsyncReadExt, AsyncWriteExt, copy, empty, repeat, sink};
 
@@ -44,6 +45,8 @@ impl AsyncWrite for Writer {
 }
 
 async fn exercise() -> u8 {
+    let rc = lines::run().await;
+    if rc != 0 { return rc; }
     match rokio::time::timeout(1000, memory::run()).await { Ok(0) => {}, Ok(n) => return n, _ => return 190 }
     let code = buffered().await;
     if code != 0 { return code; }

@@ -1,0 +1,140 @@
+//! Bounded records. Progress lives on the adapter, not the borrowed future.
+use super::AsyncBufRead;
+use core::Option::{Some, None};
+
+#[derive(Drop)]
+pub struct Segment<const N: usize> {
+    pub bytes: [u8; N],
+    pub len: usize,
+}
+
+#[derive(Drop)]
+pub struct Split<R, const N: usize> {
+    reader: R,
+    delimiter: u8,
+    text: bool,
+    bytes: [u8; N],
+    used: usize,
+    pending_cr: bool,
+    overflow: bool,
+}
+
+#[derive(Drop)]
+pub struct Lines<R, const N: usize> { inner: Split<R, N> }
+
+impl<R: AsyncBufRead, const N: usize> Split<R, N> {
+    pub(crate) fn new(reader: R, delimiter: u8, text: bool) -> Self {
+        Split { reader, delimiter, text, bytes: [0u8; N], used: 0, pending_cr: false, overflow: false }
+    }
+
+    pub fn get_ref(&self) -> &R { &self.reader }
+    pub fn get_mut(&mut self) -> &mut R { &mut self.reader }
+    pub fn into_inner(self) -> R { self.reader }
+
+    fn push(&mut self, b: u8) {
+        if self.used == N { self.overflow = true; return; }
+        self.bytes[self.used] = b;
+        self.used += 1;
+    }
+
+    fn complete(&mut self, eof: bool) -> Result<core::Option<Segment<N>>, isize> {
+        if eof && self.pending_cr { self.push(13); }
+        self.pending_cr = false;
+        let len = self.used;
+        self.used = 0;
+        if self.overflow {
+            self.overflow = false;
+            self.bytes = [0u8; N];
+            return Err(-28);
+        }
+        if eof && len == 0 { return Ok(None); }
+        if self.text && !valid(&self.bytes, 0, len) {
+            self.bytes = [0u8; N];
+            return Err(-84);
+        }
+        let record = Segment { bytes: self.bytes, len };
+        self.bytes = [0u8; N];
+        Ok(Some(record))
+    }
+
+    pub fn poll_next_segment(&mut self, cx: &mut Context<'_>)
+        -> Poll<Result<core::Option<Segment<N>>, isize>> {
+        let n = match self.reader.poll_fill_buf(cx) {
+            Poll::Ready(Ok(n)) => n,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Pending => return Poll::Pending,
+        };
+        if n == 0 { return Poll::Ready(self.complete(true)); }
+        let mut i = 0usize;
+        while i < n {
+            let b = match self.reader.buffered_byte(0) {
+                Ok(v) => v, Err(e) => return Poll::Ready(Err(e)),
+            };
+            self.reader.consume(1);
+            if b == self.delimiter { return Poll::Ready(self.complete(false)); }
+            // Keep CR outside the capacity until the following byte decides
+            // whether it is part of a CRLF terminator.
+            if self.pending_cr { self.push(13); }
+            self.pending_cr = self.text && b == 13;
+            if !self.pending_cr { self.push(b); }
+            i += 1;
+        }
+        cx.wake_by_ref();
+        Poll::Pending
+    }
+
+    pub fn next_segment(&mut self) -> NextSegment<'_, R, N> { NextSegment { split: self } }
+}
+
+impl<R: AsyncBufRead, const N: usize> Lines<R, N> {
+    pub(crate) fn new(reader: R) -> Self { Lines { inner: Split::new(reader, 10, true) } }
+    pub fn get_ref(&self) -> &R { self.inner.get_ref() }
+    pub fn get_mut(&mut self) -> &mut R { self.inner.get_mut() }
+    pub fn into_inner(self) -> R { self.inner.into_inner() }
+
+    pub fn poll_next_line(&mut self, cx: &mut Context<'_>)
+        -> Poll<Result<core::Option<Segment<N>>, isize>> {
+        self.inner.poll_next_segment(cx)
+    }
+
+    pub fn next_line(&mut self) -> NextSegment<'_, R, N> { self.inner.next_segment() }
+}
+
+pub struct NextSegment<'a, R, const N: usize> { split: &'a mut Split<R, N> }
+
+impl<'a, R: AsyncBufRead, const N: usize> Future for NextSegment<'a, R, N> {
+    type Output = Result<core::Option<Segment<N>>, isize>;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        self.split.poll_next_segment(cx)
+    }
+    fn finish(pin self) {}
+}
+
+// Reject overlong sequences, surrogates, truncated characters and scalars
+// above U+10FFFF. Record boundaries may fall anywhere in a reader fill.
+pub(crate) fn valid<const N: usize>(bytes: &[u8; N], start: usize, end: usize) -> bool {
+    if end > N || start > end { return false; }
+    let mut i = start;
+    while i < end {
+        let lead = bytes[i];
+        i += 1;
+        if lead < 128 { continue; }
+        if lead < 194 || lead > 244 { return false; }
+        let tail = if lead < 224 { 1usize } else if lead < 240 { 2usize } else { 3usize };
+        if tail > end - i { return false; }
+        let first = bytes[i];
+        if (lead == 224 && first < 160) || (lead == 237 && first >= 160)
+            || (lead == 240 && first < 144) || (lead == 244 && first > 143) { return false; }
+        let stop = i + tail;
+        while i < stop {
+            if bytes[i] < 128 || bytes[i] > 191 { return false; }
+            i += 1;
+        }
+    }
+    true
+}
+
+// The future borrows all progress. Dropping it releases only the borrow.
+impl<'a, R, const N: usize> Drop for NextSegment<'a, R, N> {
+    fn drop(&mut self) {}
+}

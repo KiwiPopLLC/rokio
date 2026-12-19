@@ -675,3 +675,24 @@ descriptor and allows one borrowed async operation at a time. Peer
 credentials, ancillary data and Unix-specific split halves remain open.
 The [socket tests](tests/sockets/unix.rt) need a writable working directory
 with `rokio-test-uds.sock` unused.
+
+### Buffered text and binary records
+
+Import `rokio::io::AsyncBufReadExt` and call `reader.lines::<256>()`
+or `reader.split::<256>(delimiter)`. The capacity is the maximum payload
+in bytes. `next_line().await` strips LF or CRLF and checks UTF-8.
+`next_segment().await` removes just the delimiter and accepts binary data.
+Both return `Result<core::Option<Segment<N>>, isize>`. Only the first
+`len` bytes of `segment.bytes` belong to the record. A final unterminated
+record is returned before EOF. A trailing delimiter adds no extra record.
+
+Dropping a pending next operation or encountering a reader error leaves
+partial data on the adapter. An oversized record is consumed through its
+delimiter or EOF and returns -28. Invalid UTF-8 returns -84. The next
+call starts a new record in both cases. `into_inner()` discards any partial
+record. See [the compiled reader tests](tests/io/lines.rt).
+
+`read_line(&mut bytes, &mut len).await` appends UTF-8 including the line
+ending and returns the number of bytes added. Invalid UTF-8 leaves the
+logical length unchanged. Canceling this operation can consume bytes
+without advancing the length. Use `lines` for cancellation-safe framing.
