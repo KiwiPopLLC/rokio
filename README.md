@@ -547,7 +547,7 @@ Set `manifest` to the desired filename and repeat the commands above.
 | [crates-fs](crates-fs) | Regular file I/O, open flags, cloning, buffered seeks, metadata, directory creation, links and copy |
 | [crates-io](crates-io) | Partial reads and writes, EOF, flush, shutdown, adapters and copy |
 | [crates-net](crates-net) | Generic I/O, TCP acceptance and refusal |
-| [crates-sockets](crates-sockets) | TCP and UDP readiness, socket options, half-close and datagrams |
+| [crates-sockets](crates-sockets) | TCP, UDP and Unix-domain sockets, readiness, socket options and half-close |
 | [crates-echo-test](crates-echo-test) | The real echo workers, an idle client, backpressure and 100 reconnects |
 | [crates-echo](crates-echo) | Four-worker loopback example. The first line is its port |
 
@@ -643,3 +643,33 @@ the relay. Cancellation or failure can discard bytes already read.
 through 8,192 and returns -22 for invalid limits. Both variants reserve
 two 8,192-byte buffers in the future. The [relay cases](tests/io/memory.rt)
 exercise loopback TCP, short writes, half-close and disconnected peers.
+
+### Unix-domain sockets on Linux
+
+`net::UnixListener::bind(b"service.sock")` is synchronous.
+`listener.accept().await` returns a stream and peer address.
+`UnixStream::connect(path).await` and `UnixStream::pair()` yield
+nonblocking streams implementing `AsyncRead` and `AsyncWrite`.
+Use the extension traits for `read`, `write_all` and `shutdown`. A write
+shutdown leaves the receive side usable. A full connection backlog can
+return `-11` from connect. Retrying requires a new connection attempt.
+
+`net::UnixDatagram` supports `pair`, `unbound`, `bind`, `connect`,
+`send`, `recv`, `send_to`, `recv_from` and their `try_*` I/O forms.
+Send calls take a buffer and a byte count. Zero-length datagrams are
+messages. Receiving into a short buffer discards the rest of the message.
+
+Pathnames are nonempty byte arrays without NUL, up to 107 bytes. The
+caller owns cleanup of the filesystem entry. For a Linux abstract name,
+use `net::unix::SocketAddr::from_abstract_name` with up to 107 bytes,
+including any embedded NUL. Pass the address by reference to
+`UnixListener::bind_addr`, `UnixStream::connect_addr` or a datagram
+destination. Inspect addresses with `is_unnamed`, `as_pathname` and
+`as_abstract_name`. The last two copy into caller storage and return
+a length, `-22` for a different address kind or `-28` for a short buffer.
+
+Dropping a pending accept or read cancels the wait. Each socket owns its
+descriptor and allows one borrowed async operation at a time. Peer
+credentials, ancillary data and Unix-specific split halves remain open.
+The [socket tests](tests/sockets/unix.rt) need a writable working directory
+with `rokio-test-uds.sock` unused.

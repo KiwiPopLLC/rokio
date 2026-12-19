@@ -108,3 +108,5 @@ pub unsafe fn readlink(path: *const u8, out: *mut u8, len: u32, size: usize) -> 
 pub unsafe fn fchmod(fd: u32, mode: u32) -> isize;
 #[system_call = "chmod"]
 pub unsafe fn chmod(path: *const u8, mode: u32, size: usize) -> isize;
+#[system_call = "socketpair"]
+pub unsafe fn socketpair(family: u32, kind: u32, protocol: u32, descriptors: *mut u8) -> isize;
