@@ -79,3 +79,17 @@ pub unsafe fn gettid() -> isize;
 pub unsafe fn getrandom(buffer: *mut u8, size: usize, flags: u32) -> isize;
 #[system_call = "fcntl_dupfd_cloexec"]
 pub unsafe fn fcntl_dupfd_cloexec(fd: u32, command: u32, minimum: u32) -> isize;
+#[system_call = "openat"]
+pub unsafe fn openat(dir: u32, path: *const u8, flags: u32, mode: u32, size: usize) -> isize;
+#[system_call = "mkdir"]
+pub unsafe fn mkdir(path: *const u8, mode: u32, size: usize) -> isize;
+#[system_call = "unlink"]
+pub unsafe fn unlink(path: *const u8, size: usize) -> isize;
+#[system_call = "rmdir"]
+pub unsafe fn rmdir(path: *const u8, size: usize) -> isize;
+#[system_call = "rename"]
+pub unsafe fn rename(path: *const u8, to: *const u8, size: usize, dest_size: usize) -> isize;
+#[system_call = "link"]
+pub unsafe fn link(path: *const u8, to: *const u8, size: usize, dest_size: usize) -> isize;
+#[system_call = "symlink"]
+pub unsafe fn symlink(path: *const u8, to: *const u8, size: usize, dest_size: usize) -> isize;

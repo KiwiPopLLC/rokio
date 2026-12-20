@@ -15,18 +15,22 @@ fn fits(len: usize, abstract_name: bool) -> bool
 
 impl UnixAddr {
     pub fn new<const N: usize>(path: &[u8; N]) -> Result<Self, isize> {
-        if N == 0 { return Err(-22); }
+        Self::from_bytes(path, N)
+    }
+
+    pub fn from_bytes<const N: usize>(path: &[u8; N], size: usize) -> Result<Self, isize> {
+        if size == 0 || size > N { return Err(-22); }
         let abstract_name = path[0] == 0;
-        if !fits(N, abstract_name) { return Err(-36); }
+        if !fits(size, abstract_name) { return Err(-36); }
         let mut raw = [0u8; 128];
         raw[0] = 1;
         let mut i = 0usize;
-        while i < N {
+        while i < size {
             if !abstract_name && path[i] == 0 { return Err(-22); }
             raw[i + 2] = path[i];
             i += 1;
         }
-        let len = if abstract_name { N + 2 } else { N + 3 };
+        let len = if abstract_name { size + 2 } else { size + 3 };
         Ok(UnixAddr { raw, len: len as u32 })
     }
 
@@ -36,6 +40,16 @@ impl UnixAddr {
         if len < 2 || len > 111 || raw[0] != 1 || raw[1] != 0 { return Err(-97); }
         Ok(UnixAddr { raw, len })
     }
+    pub fn same_endpoint(&self, other: &UnixAddr) -> bool {
+        if self.len != other.len { return false; }
+        let mut i = 0usize;
+        while i < self.len as usize {
+            if self.raw[i] != other.raw[i] { return false; }
+            i += 1;
+        }
+        true
+    }
+
     pub fn is_unnamed(&self) -> bool { self.len == 2 }
     pub fn is_abstract(&self) -> bool { self.len > 2 && self.raw[2] == 0 }
 
@@ -107,6 +121,10 @@ impl UnixStream {
     }
     pub async fn connect<const N: usize>(path: &[u8; N]) -> Result<Self, isize> {
         let addr = match UnixAddr::new(path) { Ok(a) => a, Err(e) => return Err(e) };
+        Self::connect_addr(addr).await
+    }
+    pub async fn connect_addr(addr: UnixAddr) -> Result<Self, isize> {
+        if addr.is_unnamed() { return Err(-22); }
         let socket = match Socket::new(1, 1) { Ok(s) => s, Err(e) => return Err(e) };
         // AF_UNIX returns EAGAIN for a full backlog. No connect is pending.
         let rc = unsafe { os::connect(socket.fd, &raw const addr.raw as *const u8, addr.len) };

@@ -202,6 +202,22 @@ detaches the worker. The worker may finish after the runtime exits.
 including Rokio tasks, channels, locks or the runtime. Pass owned numeric
 values. Use `MultiThread` for jobs that need their own async driver.
 
+### Filesystem operations
+
+`fs::read(path, &mut bytes).await` returns the number of bytes in a whole
+file. A file larger than the array returns `-EFBIG`. Use
+`fs::write(path, &bytes, len)` to create or truncate, `append` to extend,
+and `create_new` for exclusive creation. Also available are `try_exists`,
+`create_dir`, `remove_dir`, `remove_file`, `rename`, `hard_link` and
+`symlink`. Each path is a byte array of up to 4,095 bytes without NUL.
+
+Each call starts a dedicated thread with its own inputs and a Unix socket
+pair for the result. Limit concurrent calls and keep buffers small enough
+for the async task's stack. Canceling the future closes the receiving
+socket. A launched job can finish after cancellation, including modifications
+to files. Use these helpers for regular files in trusted directories.
+Successful writes do not imply durable storage.
+
 ### Inline concurrency
 
 ```rattle
@@ -216,12 +232,12 @@ async fn incoming(first: &TcpListener, second: &TcpListener) -> bool {
 }
 ```
 
-- `rokio::join!(a, b)` polls two futures in declaration order. Each result
-  stays in the task while the other branch finishes. The pair is returned
+- `rokio::join!(a, b, ...)` polls the futures in declaration order. Each result
+  stays in the task while the other branch finishes. The tuple is returned
   in argument order. Completed frames drop in place.
-- `rokio::try_join!(a, b)` accepts two results with the same error type.
+- `rokio::try_join!(a, b, ...)` accepts results with the same error type.
   The first observed error cancels the other branch and drops cached values.
-- `rokio::select!` accepts two branches with identifiers or `_`. It uses
+- `rokio::select!` accepts two or more branches with identifiers or `_`. It uses
   a clock sample to pick the first poll order. `biased;` always starts with
   the first branch. There is no starvation guarantee. Losing futures drop
   before the handler runs. A partial I/O operation may already have side effects.
@@ -231,8 +247,9 @@ These macros await inline. To compose a future before awaiting it, use
 `future::select(a, b, biased)`. Selection returns `future::Either`.
 A combined wait supports up to 16 distinct descriptors and the earliest
 live deadline. Exceeding that limit returns `-28` from the runtime.
-Two-branch syntax, fixed join order and a single driver thread are current
-limits. Guards and refutable patterns are unsupported.
+Macros compose pairs recursively on one driver. Selection without
+`biased;` samples each pair separately, so the probability of winning
+can differ by position. Guards and refutable patterns are unsupported.
 
 ### Synchronization
 
@@ -552,6 +569,7 @@ Set `manifest` to the desired test file before building.
 | [crates-sync](crates-sync) | Notification order, barrier reuse, semaphore queues and scoped lock guards |
 | [crates-join](crates-join) | Inline joins, error propagation, polling order and owned result cleanup |
 | [crates-select](crates-select) | Simultaneous socket waits, deadlines and reuse of canceled acceptors |
+| [crates-fs](crates-fs) | Whole-file reads, limits, creation, truncation, links and removal in a temporary directory |
 | [crates-io](crates-io) | Partial reads and writes, EOF, flush, shutdown, adapters and copy |
 | [crates-net](crates-net) | Generic I/O, TCP acceptance and refusal |
 | [crates-workers](crates-workers) | Stealing while a driver is blocked, pinned children, queue draining and 1–16 workers |
