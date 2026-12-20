@@ -41,6 +41,8 @@ async fn exercise() -> u8 {
     if let Err(_) = fs::remove_file(&a).await { return 21; }
     match fs::try_exists(&b).await { Ok(false) => {}, _ => return 22 }
     if let Err(_) = fs::remove_file(&b).await { return 23; }
+    let code = tree_and_text(&path).await;
+    if code != 0 { return code; }
     let file_code = handles(&a, &b).await;
     if file_code != 0 { return file_code; }
     if let Err(_) = fs::remove_dir(&path).await { return 24; }
@@ -109,4 +111,45 @@ async fn handles<const N: usize>(a: &[u8; N], b: &[u8; N]) -> u8 {
     if let Err(_) = file.shutdown().await { return 68; }
     if let Err(_) = file.close().await { return 69; }
     match fs::remove_file(b).await { Ok(()) => 0, _ => 70 }
+}
+
+async fn tree_and_text<const N: usize>(root: &[u8; N]) -> u8 {
+    let mut folder = *b"/tmp/rokio-xxxxxxxxxxxxxxxx/d";
+    let mut nested = *b"/tmp/rokio-xxxxxxxxxxxxxxxx/d/e";
+    let mut link = *b"/tmp/rokio-xxxxxxxxxxxxxxxx/d/e/link";
+    let mut item = *b"/tmp/rokio-xxxxxxxxxxxxxxxx/d/e/item";
+    let mut file = *b"/tmp/rokio-xxxxxxxxxxxxxxxx/out";
+    let mut alias = *b"/tmp/rokio-xxxxxxxxxxxxxxxx/alias";
+    let mut i = 11usize;
+    while i < 27 {
+        folder[i] = root[i]; nested[i] = root[i]; link[i] = root[i];
+        item[i] = root[i]; file[i] = root[i]; alias[i] = root[i];
+        i += 1;
+    }
+    if let Err(_) = fs::create_dir(&folder).await { return 80; }
+    if let Err(_) = fs::create_dir(&nested).await { return 81; }
+    if let Err(_) = fs::create_new(&item, b"data", 4).await { return 82; }
+    if let Err(_) = fs::symlink(root, &link).await { return 83; }
+    if let Err(_) = fs::symlink(&folder, &alias).await { return 84; }
+    if let Err(_) = fs::remove_dir_all(&alias).await { return 85; }
+    match fs::try_exists(&item).await { Ok(true) => {}, _ => return 86 }
+    let mut bytes = [0u8; 10];
+    if let Err(_) = fs::write(&file, b"a\xc3\xa9\xe2\x82\xac\xf4\x8f\xbf\xbf", 10).await { return 87; }
+    match fs::remove_dir_all(&file).await { Err(-20) => {}, _ => return 88 }
+    if let Err(_) = fs::remove_dir_all(&folder).await { return 89; }
+    match fs::remove_dir_all(&folder).await { Err(-2) => {}, _ => return 90 }
+    match fs::read_to_string(&file, &mut bytes).await { Ok(10) => {}, _ => return 91 }
+    match fs::read_to_string(&file, &mut [0u8; 9]).await { Err(fs::TextError::Io(-27)) => {}, _ => return 92 }
+    let invalid = [[237u8, 160, 128], [240, 144, 128], [224, 128, 128], [194, 65, 0], [192, 128, 0]];
+    i = 0;
+    while i < 5 {
+        let bad = [65u8, invalid[i][0], invalid[i][1], invalid[i][2]];
+        if let Err(_) = fs::write(&file, &bad, 4).await { return 93; }
+        match fs::read_to_string(&file, &mut bytes).await {
+            Err(fs::TextError::InvalidUtf8 { valid_up_to: 1 }) => {}, _ => return 94,
+        }
+        i += 1;
+    }
+    if let Err(_) = fs::remove_file(&file).await { return 95; }
+    0
 }

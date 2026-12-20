@@ -213,6 +213,22 @@ and `create_new` for exclusive creation. Also available are `try_exists`,
 `create_dir`, `remove_dir`, `remove_file`, `rename`, `hard_link` and
 `symlink`. Each path is a byte array of up to 4,095 bytes without NUL.
 
+`read_to_string(path, &mut bytes)` checks the complete file for UTF-8
+and returns the length of the valid prefix on success. Ignore the buffer on
+failure. Match `TextError::Io(code)` or `TextError::InvalidUtf8 { valid_up_to }`
+to distinguish a signed OS error from the first invalid sequence.
+
+`remove_dir_all(path)` walks up to 64 directory levels using file
+descriptors. A symlink at the root or inside the tree is unlinked without
+following its target. Ancestors of the supplied path must be trusted.
+Ordinary file roots fail with `-ENOTDIR`, missing roots with `-ENOENT`.
+The operation rejects the filesystem root and final `.` or `..` components.
+Changes are not atomic. A depth error (`-ELOOP`), concurrent rename, or
+other failure can leave a partially removed tree. See [the filesystem
+tests](tests/fs.rt). Focused AnTT checks cover the directory record size
+predicate and UTF-8 continuation byte range. Traversal and syscalls are
+outside these checks.
+
 Each call starts a dedicated thread with its own inputs and a Unix socket
 pair for the result. Limit concurrent calls and keep buffers small enough
 for the async task's stack. Canceling the future closes the receiving

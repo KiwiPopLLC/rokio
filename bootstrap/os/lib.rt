@@ -107,3 +107,7 @@ pub unsafe fn fdatasync(file: u32) -> isize;
 pub unsafe fn ftruncate(file: u32, size: usize) -> isize;
 #[system_call = "lseek"]
 pub unsafe fn lseek(file: u32, offset: usize, origin: u32) -> isize;
+#[system_call = "getdents64"]
+pub unsafe fn getdents64(fd: u32, dst: *mut u8, count: u32) -> isize;
+#[system_call = "unlinkat"]
+pub unsafe fn unlinkat(dir: u32, path: *const u8, flags: u32, size: usize) -> isize;
