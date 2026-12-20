@@ -28,6 +28,9 @@ async fn exercise() -> u8 {
     if let Err(_) = fs::rename(&b, &a).await { return 13; }
     if let Err(_) = fs::symlink(&a, &b).await { return 14; }
     match fs::try_exists(&b).await { Ok(true) => {}, _ => return 15 }
+    match fs::metadata(&b).await { Ok(m) => if !m.is_file() || m.len() != 6 { return 71; }, _ => return 72 }
+    match fs::symlink_metadata(&b).await { Ok(m) => if !m.is_symlink() { return 73; }, _ => return 74 }
+    match fs::metadata(&path).await { Ok(m) => if !m.is_dir() { return 75; }, _ => return 76 }
     let bytes = [b'X'; 8193];
     if let Err(_) = fs::write(&a, &bytes, 8193).await { return 16; }
     let mut big = [0u8; 8194];
@@ -38,6 +41,8 @@ async fn exercise() -> u8 {
     if let Err(_) = fs::remove_file(&a).await { return 21; }
     match fs::try_exists(&b).await { Ok(false) => {}, _ => return 22 }
     if let Err(_) = fs::remove_file(&b).await { return 23; }
+    let file_code = handles(&a, &b).await;
+    if file_code != 0 { return file_code; }
     if let Err(_) = fs::remove_dir(&path).await { return 24; }
     match fs::try_exists(b"a\0b").await { Err(-22) => {}, _ => return 25 }
     0
@@ -47,4 +52,61 @@ fn main() -> u8 {
     match rokio::block_on(rokio::time::timeout(5000, exercise())) {
         Ok(Ok(n)) => n, _ => 26,
     }
+}
+
+async fn handles<const N: usize>(a: &[u8; N], b: &[u8; N]) -> u8 {
+    use rokio::io::{AsyncReadExt, AsyncWriteExt, SeekFrom};
+    use rokio::fs::{File, OpenOptions};
+    let mut invalid = OpenOptions::new();
+    match invalid.open(a).await { Err(-22) => {}, _ => return 31 }
+    match invalid.read(true).truncate(true).open(a).await { Err(-22) => {}, _ => return 32 }
+    match File::open(a).await { Err(-2) => {}, _ => return 33 }
+    let mut f = match File::create_new(a).await { Ok(v) => v, _ => return 34 };
+    match File::create_new(a).await { Err(-17) => {}, _ => return 35 }
+    if let Err(_) = f.write_all(&[42u8; 8201], 8201).await { return 36; }
+    if let Err(_) = f.sync_data().await { return 37; }
+    match f.stream_position().await { Ok(8201) => {}, _ => return 38 }
+    let first = match f.metadata().await { Ok(v) => v, _ => return 39 };
+    if !first.is_file() || first.is_dir() || first.len() != 8201 || first.ino() == 0 { return 40; }
+    if let Err(_) = fs::rename(a, b).await { return 41; }
+    match f.seek(SeekFrom::End(-2)).await { Ok(8199) => {}, _ => return 42 }
+    if let Err(_) = f.write_u16(258).await { return 43; }
+    match f.seek(SeekFrom::Current(-2)).await { Ok(8199) => {}, _ => return 44 }
+    match f.read_u16().await { Ok(258) => {}, _ => return 45 }
+    match f.read(&mut [0u8; 1]).await { Ok(0) => {}, _ => return 46 }
+    if let Err(_) = f.set_len(4).await { return 47; }
+    match f.stream_position().await { Ok(8201) => {}, _ => return 48 }
+    if let Err(_) = f.rewind().await { return 49; }
+    match f.seek(SeekFrom::Current(-1)).await { Err(-22) => {}, _ => return 50 }
+    match f.seek(SeekFrom::End(-9223372036854775807 - 1)).await { Err(-22) => {}, _ => return 51 }
+    match f.seek(SeekFrom::Start(9223372036854775808)).await { Err(-22) => {}, _ => return 52 }
+    match f.read_u32().await { Ok(707406378) => {}, _ => return 53 }
+    if let Err(_) = f.sync_all().await { return 54; }
+    if let Err(_) = f.close().await { return 55; }
+    let mut o = File::options();
+    let mut writer = match o.append(true).open(b).await { Ok(v) => v, _ => return 56 };
+    match writer.read_u8().await { Err(-9) => {}, _ => return 57 }
+    if let Err(_) = writer.write_all(b"ab", 2).await { return 58; }
+    match writer.stream_position().await { Ok(6) => {}, _ => return 59 }
+    if let Err(_) = writer.close().await { return 60; }
+    let mut reader = match File::open(b).await { Ok(v) => v, _ => return 61 };
+    match reader.write(b"x", 1).await { Err(-9) => {}, _ => return 62 }
+    if let Err(_) = fs::remove_file(b).await { return 63; }
+    // Cancel after submitting a read, then retry with a smaller buffer.
+    let mut wait = core::Wait::Dormant;
+    let mut pending = [0u8; 6];
+    match rokio::io::AsyncRead::poll_read(&mut reader, &mut Context(&mut wait), &mut pending) {
+        Poll::Pending => {}, _ => return 77,
+    }
+    match reader.read_u8().await { Ok(42) => {}, _ => return 78 }
+    match reader.stream_position().await { Ok(1) => {}, _ => return 79 }
+    if let Err(_) = reader.rewind().await { return 80; }
+    let mut buf = [0u8; 6];
+    if let Err(_) = reader.read_exact(&mut buf).await { return 64; }
+    if buf[0] != 42 || buf[4] != b'a' || buf[5] != b'b' { return 65; }
+    if let Err(_) = reader.close().await { return 66; }
+    let mut file = match File::create(b).await { Ok(v) => v, _ => return 67 };
+    if let Err(_) = file.shutdown().await { return 68; }
+    if let Err(_) = file.close().await { return 69; }
+    match fs::remove_file(b).await { Ok(()) => 0, _ => 70 }
 }
