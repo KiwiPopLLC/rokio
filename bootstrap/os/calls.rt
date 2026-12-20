@@ -111,3 +111,7 @@ pub unsafe fn lseek(file: u32, offset: usize, origin: u32) -> isize;
 pub unsafe fn getdents64(fd: u32, dst: *mut u8, count: u32) -> isize;
 #[system_call = "unlinkat"]
 pub unsafe fn unlinkat(dir: u32, path: *const u8, flags: u32, size: usize) -> isize;
+#[system_call = "signalfd4"]
+pub unsafe fn signalfd4(fd: u32, mask: *const u8, size: usize, flags: u32) -> isize;
+#[system_call = "rt_sigprocmask_block"]
+pub unsafe fn rt_sigprocmask_block(how: u32, mask: *const u8, old: usize, size: usize) -> isize;

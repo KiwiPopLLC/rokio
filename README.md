@@ -241,6 +241,29 @@ error, and destructor delivery with an abandoned handle. The focused
 `task-owned-fits` check covers the size and alignment decision. Atomic
 ownership, thread scheduling and user destructors remain outside the proof.
 
+### Graceful shutdown on Linux
+
+Call `signal::shutdown()` synchronously before starting any threads. It
+returns a listener for SIGINT and SIGTERM. Await `listener.recv()` to get
+`SignalKind::Interrupt` or `SignalKind::Terminate`. For just one signal,
+pass its kind to `signal::signal(kind)`. The convenience future
+`signal::ctrl_c().await` listens for SIGINT starting on its first poll.
+Errors are negative Linux codes.
+
+A nonblocking signalfd consumes pending signals without a signal handler.
+Cancel a pending receive and reuse the same listener. Signals can coalesce,
+and multiple listeners for the same signal compete for a single delivery.
+Registration blocks these signals on the calling thread and future child
+threads. Threads already running can still receive the default action.
+**Closing the listener leaves the mask blocked** for the lifetime of the
+thread. Register once at application startup and retain the listener.
+
+The [signal test](tests/signal.rt) times out a pending receive. Pass `y`
+on stdin to enable a live test. On each output marker `I`, `T`, `C`, send
+the test process SIGINT, SIGTERM, SIGINT respectively. The focused AnTT
+check `signal-supported` covers the allowed masks. Kernel delivery and
+interaction with foreign threads are outside the proof.
+
 ### Filesystem operations
 
 `fs::read(path, &mut bytes).await` returns the number of bytes in a whole

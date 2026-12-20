@@ -1,0 +1,80 @@
+//! Block shutdown signals before starting threads. Workers inherit the
+//! calling thread's mask. Closing a listener does not unblock its signals.
+use os::rt::{Context, Poll, Wait};
+
+#[derive(Drop)]
+pub enum SignalKind { Interrupt, Terminate }
+
+pub struct Signal { fd: u32 }
+
+impl Drop for Signal {
+    fn drop(&mut self) {
+        // The listener owns this descriptor and no receive outlives it.
+        unsafe { os::close(self.fd); }
+    }
+}
+
+#[total]
+fn supported(mask: u64) -> bool
+    ensures { result ≡ true ↔ (mask ≡ 2) ⊎ (mask ≡ 16384) ⊎ (mask ≡ 16386) }
+{
+    mask == 2 || mask == 16384 || mask == 16386
+}
+
+fn listen(mask: u64) -> Result<Signal, isize> {
+    if !supported(mask) { return Err(-22); }
+    // Linux x86-64 uses one 8-byte kernel sigset. Open a nonblocking,
+    // close-on-exec descriptor before changing the thread's mask, so a
+    // failed allocation leaves normal delivery intact.
+    let ptr = &raw const mask as *const u8;
+    let fd = unsafe { os::signalfd4(4294967295, ptr, 8, 526336) };
+    if fd < 0 { return Err(fd); }
+    let stream = Signal { fd: fd as u32 };
+    // SIG_BLOCK adds to the current mask. No old mask is requested.
+    let rc = unsafe { os::rt_sigprocmask_block(0, ptr, 0, 8) };
+    if rc < 0 { return Err(rc); }
+    Ok(stream)
+}
+
+/// Register both Ctrl-C and service termination in a single operation.
+pub fn shutdown() -> Result<Signal, isize> { listen(16386) }
+
+pub fn signal(kind: SignalKind) -> Result<Signal, isize> {
+    match kind { SignalKind::Interrupt => listen(2), SignalKind::Terminate => listen(16384) }
+}
+
+/// Installs the mask when first polled. Prefer synchronous registration
+/// via signal() or shutdown() when the process will create threads.
+pub async fn ctrl_c() -> Result<(), isize> {
+    let mut stream = match signal(SignalKind::Interrupt) { Ok(s) => s, Err(e) => return Err(e) };
+    match stream.recv().await { Ok(_) => Ok(()), Err(e) => Err(e) }
+}
+
+#[derive(Drop)]
+pub struct Recv<'a> { stream: &'a mut Signal }
+
+impl Signal {
+    pub fn recv(&mut self) -> Recv<'_> { Recv { stream: self } }
+}
+
+impl<'a> Future for Recv<'a> {
+    type Output = Result<SignalKind, isize>;
+
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let fd = self.stream.fd;
+        let mut record = [0u32; 32];
+        // Linux returns a complete 128-byte signalfd_siginfo, starting
+        // with the signal number. No pointer survives this read.
+        let n = unsafe { os::read(fd, &raw mut record[0] as *mut u8, 128) };
+        if n == -11 { os::rt::set(cx, Wait::Io(fd, 1)); return Poll::Pending; }
+        if n == -4 { os::rt::set(cx, Wait::Runnable); return Poll::Pending; }
+        if n < 0 { return Poll::Ready(Err(n)); }
+        if n != 128 { return Poll::Ready(Err(-5)); }
+        Poll::Ready(match record[0] {
+            2 => Ok(SignalKind::Interrupt),
+            15 => Ok(SignalKind::Terminate),
+            _ => Err(-5),
+        })
+    }
+    fn finish(pin self) {}
+}
