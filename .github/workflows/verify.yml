@@ -76,7 +76,7 @@ jobs:
           manifests=(crates)
           if [[ -f crates-standard ]]; then manifests+=(crates-standard); fi
           case "$PROJECT" in
-            rokio) manifests+=(crates-fs crates-workers crates-join-set crates-sync crates-channels crates-time crates-io crates-sockets crates-select crates-spawn crates-net crates-owned crates-blocking crates-blocking-standard crates-join crates-echo-test) ;;
+            rokio) manifests+=(crates-fs crates-signal crates-signal-standard crates-workers crates-join-set crates-sync crates-channels crates-time crates-io crates-sockets crates-select crates-spawn crates-net crates-owned crates-blocking crates-blocking-standard crates-join crates-echo-test) ;;
             raxum) manifests+=(crates-json crates-service crates-http) ;;
           esac
           for manifest in "${manifests[@]}"; do
@@ -147,7 +147,7 @@ jobs:
               rally) focus=(--only separator --only label);;
               rastro) focus=(--only impl-Memory-N-len --only field-impl-Fields-len --only subscriber-equal);;
               raxum) focus=(--only http-token --only http-lower --only extract-nibble);;
-              rokio) focus=(--only task-owned-fits --only runtime-workers-rotation --only sync-pipe-count --only io-relay-can_add --only io-numeric-position --only io-buffer-amount --only net-parse- --only fs-path_size --only fs-tree-record_fits --only fs-continuation --only sync-mpsc-advance --only net-unix-fits --only sync-notify-position --only sync-notify-participants);;
+              rokio) focus=(--only signal-supported --only task-owned-fits --only runtime-workers-rotation --only sync-pipe-count --only io-relay-can_add --only io-numeric-position --only io-buffer-amount --only net-parse- --only fs-path_size --only fs-tree-record_fits --only fs-continuation --only sync-mpsc-advance --only net-unix-fits --only sync-notify-position --only sync-notify-participants);;
               rokio_postgres) focus=(--only pool-reusable --only query-appended --only types-array-element_fits --only session- --only wire-sqlstate --only config-parse- --only wire-valid_text --only pipeline-fits --only local_target);;
               rokio_postgres_native) tactic="$base/$repo/native/proofs/Lib.antt"; focus=(--only mechanism);;
             esac

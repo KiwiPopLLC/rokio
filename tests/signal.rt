@@ -1,0 +1,38 @@
+use rokio::signal::{self, Signal, SignalKind};
+use rokio::time::timeout;
+
+fn mark(byte: u8) -> bool {
+    // The byte remains live through this write.
+    unsafe { os::write(1, &raw const byte, 1) == 1 }
+}
+
+async fn check(stream: &mut Signal, live: bool) -> u8 {
+    // Cancel a pending receive. The same listener must remain usable.
+    if let Ok(_) = timeout(5, stream.recv()).await { return 2; }
+    if !live { return 0; }
+    if !mark(b'I') { return 3; }
+    match timeout(3000, stream.recv()).await {
+        Ok(Ok(SignalKind::Interrupt)) => {}, _ => return 4,
+    }
+    if !mark(b'T') { return 5; }
+    match timeout(3000, stream.recv()).await {
+        Ok(Ok(SignalKind::Terminate)) => {}, _ => return 6,
+    }
+    0
+}
+
+fn main() -> u8 {
+    let mut mode = 0u8;
+    // A one-byte opt-in enables the host-driven signal checks.
+    let live = unsafe { os::read(0, &raw mut mode, 1) == 1 } && mode == b'y';
+    {
+        let mut stream = match signal::shutdown() { Ok(s) => s, _ => return 1 };
+        match rokio::block_on(check(&mut stream, live)) {
+            Ok(0) => {}, Ok(n) => return n, _ => return 7,
+        }
+    }
+    if !live { return 0; }
+    // The mask remains installed across listener replacement.
+    if !mark(b'C') { return 8; }
+    match rokio::block_on(timeout(3000, signal::ctrl_c())) { Ok(Ok(Ok(()))) => 0, _ => 9 }
+}
