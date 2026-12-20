@@ -134,13 +134,11 @@ jobs:
            fi
            params=(--crate-name "$name" --library-crates "$libs")
            interfaces=()
-           direct=()
            for dep in $deps; do
             interfaces+=(--interface "$dep.rti" --codegen-interface "$dep.rtc")
-            direct+=(--contracts "$dep.contracts")
            done
            rattle interface "${params[@]}" "${interfaces[@]}" --codegen-output "$name.rtc" --output "$name.rti" "$file"
-           rattle contracts "${params[@]}" "${interfaces[@]}" "${common[@]}" "${direct[@]}" --output "$name.contracts" "$file"
+           rattle contracts "${params[@]}" "${interfaces[@]}" "${common[@]}" "${below[@]}" --output "$name.contracts" "$file"
            if [[ "$name" == "$target" || "$name" == rokio_postgres_native ]]; then
             tactic="$base/$repo/proofs/Lib.antt"
             focus=()
@@ -154,7 +152,7 @@ jobs:
               rokio_postgres_native) tactic="$base/$repo/native/proofs/Lib.antt"; focus=(--only mechanism);;
             esac
             if [[ "$name" == ravel ]]; then focus=(--only borrowed-Borrowed --only borrowed-unique_keys --only dynamic_map-same --only exact-floating --only exact-impl-Decimal --only standard- --only visit- --only fields-read_record --only fields-claimed --only fields-impl-Names --only fields-impl-FieldSpec --only number- --only float-parse-); fi
-            rattle theorem "${params[@]}" "${interfaces[@]}" "${common[@]}" "${direct[@]}" --contracts "$name.contracts" --antt Lib.antt="$tactic" "${focus[@]}" --output "$name.theorem" "$file"
+            rattle theorem "${params[@]}" "${interfaces[@]}" "${common[@]}" "${below[@]}" --contracts "$name.contracts" --antt Lib.antt="$tactic" "${focus[@]}" --output "$name.theorem" "$file"
             rattle typing "${params[@]}" "${common[@]}" "${below[@]}" --output "$name.typed" "$name.theorem"
            fi
            below+=(--contracts "$name.contracts")

@@ -1,7 +1,7 @@
 //! Immutable NUL-separated strings supplied by the process loader.
 //! No pointer, mutable reference or unbounded C string escapes this module.
 #[intrinsic = "inputs"]
-unsafe fn inputs() -> *const [*const u8; 6];
+pub unsafe fn inputs() -> *const [*const u8; 6];
 #[intrinsic = "addr"]
 fn address<T>(p: *const T) -> usize;
 #[intrinsic = "with_addr"]
