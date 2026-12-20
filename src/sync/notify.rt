@@ -1,7 +1,8 @@
 //! Single-driver notification. One eventfd per registered waiter keeps an
 //! enabled but unpolled future from making other waiters spin.
+use os::rt::{Context, Poll};
 use super::Signal;
-use core::UnsafeCell;
+use os::rt::UnsafeCell;
 
 const NONE: usize = 16;
 const WAITING: u8 = 0;
@@ -200,6 +201,7 @@ fn participants(n: usize) -> usize
 #[derive(Drop)]
 pub struct Barrier { size: usize, arrived: UnsafeCell<usize>, wake: Notify }
 
+impl core::clone::Clone for BarrierWaitResult { fn clone(&self) -> Self { *self } }
 #[derive(Copy, Drop)]
 pub struct BarrierWaitResult { leader: bool }
 

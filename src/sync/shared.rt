@@ -1,6 +1,6 @@
 //! Single-threaded ownership for endpoints that can move into spawned
 //! tasks. Scoped endpoints retain the caller's borrow without allocating.
-use core::mem;
+use os::rt::mem;
 use core::ops::Deref;
 
 struct Block<T> {

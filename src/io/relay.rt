@@ -1,5 +1,6 @@
 //! A half-close in one direction leaves the reverse transfer running.
-use core::Wait;
+use os::rt::{Context, Poll};
+use os::rt::Wait;
 use super::{AsyncRead, AsyncWrite};
 
 #[derive(Drop)]
@@ -71,7 +72,7 @@ impl<const N: usize> Transfer<N> {
             self.sent = 0;
             self.end = 0;
         }
-        cx.wake_by_ref();
+        os::rt::set(cx, os::rt::Wait::Runnable);
         Ok(())
     }
 }
@@ -106,16 +107,16 @@ impl<'a, A: AsyncRead + AsyncWrite, B: AsyncRead + AsyncWrite, const X: usize, c
         if X == 0 || Y == 0 { return Poll::Ready(Err(-22)); }
         let mut left = Wait::Dormant;
         let mut right = Wait::Dormant;
-        if let Err(e) = self.forward.step(self.a, self.b, &mut Context(&mut left)) {
+        if let Err(e) = os::with_wait!(&mut left, inner, self.forward.step(self.a, self.b, &mut inner)) {
             return Poll::Ready(Err(e));
         }
-        if let Err(e) = self.reverse.step(self.b, self.a, &mut Context(&mut right)) {
+        if let Err(e) = os::with_wait!(&mut right, inner, self.reverse.step(self.b, self.a, &mut inner)) {
             return Poll::Ready(Err(e));
         }
         if self.forward.done && self.reverse.done {
             return Poll::Ready(Ok((self.forward.total, self.reverse.total)));
         }
-        *cx.0 = crate::future::merge(&left, &right);
+        os::rt::set(cx, crate::future::merge(&left, &right));
         Poll::Pending
     }
     fn finish(pin self) {}

@@ -1,8 +1,9 @@
 //! A worker owns the file descriptor until close or loss of its control
 //! stream. The driver keeps the logical position and one operation in flight.
+use os::rt::{Context, Poll};
 use crate::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, SeekFrom};
 use crate::net::UnixStream;
-use core::mem;
+use os::rt::mem;
 use super::Path;
 
 const IDLE: u8 = 0;
@@ -46,6 +47,7 @@ fn chunk(len: usize) -> usize
     if len > 4096 { 4096 } else { len }
 }
 
+impl core::clone::Clone for Metadata { fn clone(&self) -> Self { *self } }
 #[derive(Copy, Drop)]
 pub struct Metadata { size: u64, mode: u32, inode: u64 }
 
@@ -101,7 +103,7 @@ impl OpenOptions {
         let p = unsafe { mem::map_pages(pages()) } as *mut Launch;
         if mem::addr(p) == 0 { return Err(-12); }
         unsafe { mem::store(p, Launch { name, flags, reply }); }
-        if !unsafe { core::spawn_thread(worker, p, 0) } {
+        if !unsafe { os::rt::spawn_thread(worker, p, 0) } {
             unsafe { release(p); }
             return Err(-11);
         }
@@ -258,7 +260,7 @@ impl File {
             }
             // Yield after submission even when a very fast worker has
             // already replied. Reads commit the offset only on delivery.
-            cx.wake_by_ref();
+            os::rt::set(cx, os::rt::Wait::Runnable);
             return Poll::Pending;
         }
         let n = 4113 - self.received;
@@ -270,7 +272,7 @@ impl File {
                 self.received += k;
             }
         }
-        if self.received != 4113 { cx.wake_by_ref(); return Poll::Pending; }
+        if self.received != 4113 { os::rt::set(cx, os::rt::Wait::Runnable); return Poll::Pending; }
         let op = self.pending;
         self.pending = IDLE;
         let value = word(&self.frame, 1);
@@ -384,8 +386,8 @@ impl AsyncWrite for File {
         while i < n { self.frame[17+i] = bytes[offset+i]; i += 1; }
         self.begin(WRITE, self.pos, n);
         // Accept one owned chunk. Flush reports delayed errors.
-        let mut wait = core::Wait::Dormant;
-        match self.drive(&mut Context(&mut wait)) {
+        let mut wait = os::rt::Wait::Dormant;
+        match os::with_wait!(&mut wait, inner, self.drive(&mut inner)) {
             Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
             _ => Poll::Ready(Ok(n)),
         }

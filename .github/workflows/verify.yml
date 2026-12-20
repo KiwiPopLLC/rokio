@@ -5,6 +5,11 @@ on:
   pull_request:
   workflow_dispatch:
   workflow_call:
+    inputs:
+      rokio_ref:
+        description: Pinned Rokio dependency for application tests
+        type: string
+        default: 1c499316a8bff46acf2dcf260dd71753ddcc12b3
 permissions:
   contents: read
 jobs:
@@ -28,7 +33,7 @@ jobs:
         if: env.PROJECT == 'rastro' || env.PROJECT == 'rokio-postgres' || env.PROJECT == 'raxum'
         with:
           repository: KiwiPopLLC/rokio
-          ref: 1c499316a8bff46acf2dcf260dd71753ddcc12b3
+          ref: ${{ inputs.rokio_ref }}
           path: rokio
           persist-credentials: false
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -69,9 +74,10 @@ jobs:
         run: |
           cd project
           manifests=(crates)
+          if [[ -f crates-standard ]]; then manifests+=(crates-standard); fi
           case "$PROJECT" in
             rokio) manifests+=(crates-fs crates-workers crates-join-set crates-sync crates-channels crates-time crates-io crates-sockets crates-select crates-spawn crates-net crates-owned crates-blocking crates-join crates-echo-test) ;;
-            raxum) manifests+=(crates-json crates-service) ;;
+            raxum) manifests+=(crates-json crates-service crates-http) ;;
           esac
           for manifest in "${manifests[@]}"; do
             echo "Testing $manifest"
@@ -144,7 +150,7 @@ jobs:
               rastro) focus=(--only impl-Memory-N-len --only field-impl-Fields-len --only subscriber-equal);;
               raxum) focus=(--only http-token --only http-lower --only extract-nibble);;
               rokio) focus=(--only runtime-workers-rotation --only sync-pipe-count --only io-relay-can_add --only io-numeric-position --only io-buffer-amount --only net-parse- --only fs-path_size --only fs-tree-record_fits --only fs-continuation --only sync-mpsc-advance --only net-unix-fits --only sync-notify-position --only sync-notify-participants);;
-              rokio_postgres) focus=(--only types-array-element_fits --only session- --only wire-sqlstate --only config-parse- --only wire-valid_text --only pipeline-fits --only local_target);;
+              rokio_postgres) focus=(--only query-appended --only types-array-element_fits --only session- --only wire-sqlstate --only config-parse- --only wire-valid_text --only pipeline-fits --only local_target);;
               rokio_postgres_native) tactic="$base/$repo/native/proofs/Lib.antt"; focus=(--only mechanism);;
             esac
             if [[ "$name" == ravel ]]; then focus=(--only borrowed-Borrowed --only borrowed-unique_keys --only dynamic_map-same --only exact-floating --only exact-impl-Decimal --only standard- --only visit- --only fields-read_record --only fields-claimed --only fields-impl-Names --only fields-impl-FieldSpec --only number- --only float-parse-); fi

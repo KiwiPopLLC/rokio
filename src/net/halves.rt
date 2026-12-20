@@ -1,5 +1,6 @@
 //! One reader and one writer. Borrowed halves release the borrow without
 //! shutdown. Owned halves can live in separate tasks.
+use os::rt::{Context, Poll};
 use super::{Socket, TcpStream, UnixStream};
 use crate::io::{AsyncRead, AsyncWrite};
 

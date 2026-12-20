@@ -1,6 +1,7 @@
 //! Nonblocking TCP. Acceptors may share a listener. Each stream operation
 //! borrows its stream exclusively until completion or cancellation.
-use core::Wait;
+use os::rt::{Context, Poll};
+use os::rt::Wait;
 use crate::io::{AsyncRead, AsyncWrite, AsyncReadExt, AsyncWriteExt};
 
 const NONBLOCK_CLOEXEC: u32 = 526336;
@@ -13,6 +14,7 @@ mod parse;
 mod udp;
 pub use udp::UdpSocket;
 
+impl core::clone::Clone for SocketAddr { fn clone(&self) -> Self { *self } }
 /// Numeric TCP or UDP endpoint. Ports and scope IDs are in host byte order.
 #[derive(Copy, Drop)]
 pub struct SocketAddr { bytes: [u8; 16], port: u16, v6: bool, scope: u32 }
@@ -186,8 +188,8 @@ impl<'a> Future for Accept<'a> {
         if n >= 0 {
             return Poll::Ready(Ok(TcpStream { socket: Socket { fd: n as u32 } }));
         }
-        if n == -11 { *cx.0 = Wait::Io(fd, READABLE); }
-        else if n == -4 || n == -103 { cx.wake_by_ref(); }
+        if n == -11 { os::rt::set(cx, Wait::Io(fd, READABLE)); }
+        else if n == -4 || n == -103 { os::rt::set(cx, os::rt::Wait::Runnable); }
         else { return Poll::Ready(Err(n)); }
         Poll::Pending
     }
@@ -210,9 +212,9 @@ impl Future for Readiness {
         let mut entry = PollFd { fd: self.fd, events: self.flags as u16, revents: 0 };
         let rc = unsafe { os::poll(&raw mut entry as *mut u8, 1, 0) };
         if rc > 0 { return Poll::Ready(Ok(())); }
-        if rc == -4 { cx.wake_by_ref(); }
+        if rc == -4 { os::rt::set(cx, os::rt::Wait::Runnable); }
         else if rc < 0 { return Poll::Ready(Err(rc)); }
-        else { *cx.0 = Wait::Io(self.fd, self.flags); }
+        else { os::rt::set(cx, Wait::Io(self.fd, self.flags)); }
         Poll::Pending
     }
 
@@ -346,8 +348,8 @@ impl Socket {
         // Only the checked subrange is written during this borrow.
         let n = unsafe { os::read(fd, &raw mut buf[offset], len) };
         if n >= 0 { return Poll::Ready(Ok(n as usize)); }
-        if n == -11 { *cx.0 = Wait::Io(fd, READABLE); }
-        else if n == -4 { cx.wake_by_ref(); }
+        if n == -11 { os::rt::set(cx, Wait::Io(fd, READABLE)); }
+        else if n == -4 { os::rt::set(cx, os::rt::Wait::Runnable); }
         else { return Poll::Ready(Err(n)); }
         Poll::Pending
     }
@@ -357,7 +359,7 @@ impl Socket {
     fn poll_shutdown(&self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
         // The stream owns this live descriptor. Only close its write half.
         let n = unsafe { os::shutdown(self.fd, 1) };
-        if n == -4 { cx.wake_by_ref(); return Poll::Pending; }
+        if n == -4 { os::rt::set(cx, os::rt::Wait::Runnable); return Poll::Pending; }
         Poll::Ready(unit(n))
     }
 
@@ -371,8 +373,8 @@ impl Socket {
             os::send(fd, &raw const buf[offset], len, MSG_NOSIGNAL, 0 as *const u8, 0)
         };
         if n >= 0 { return Poll::Ready(Ok(n as usize)); }
-        if n == -11 { *cx.0 = Wait::Io(fd, WRITABLE); }
-        else if n == -4 { cx.wake_by_ref(); }
+        if n == -11 { os::rt::set(cx, Wait::Io(fd, WRITABLE)); }
+        else if n == -4 { os::rt::set(cx, os::rt::Wait::Runnable); }
         else { return Poll::Ready(Err(n)); }
         Poll::Pending
     }

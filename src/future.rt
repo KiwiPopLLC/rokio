@@ -1,5 +1,6 @@
 //! Inline concurrency. Each branch sees a fresh context on every poll.
-use core::{Wait, Interests};
+use os::rt::{Context, Poll};
+use os::rt::{Wait, Interests};
 
 const NEVER: u64 = 18446744073709551615;
 
@@ -78,19 +79,19 @@ impl<F: Future + Drop, G: Future + Drop> Future for Select<F, G> {
         let mut left = Wait::Dormant;
         let mut right = Wait::Dormant;
         if !self.reverse {
-            if let Poll::Ready(v) = self.first.poll(&mut Context(&mut left)) {
+            if let Poll::Ready(v) = os::with_wait!(&mut left, inner, self.first.poll(&mut inner)) {
                 return Poll::Ready(Either::First(v));
             }
         }
-        if let Poll::Ready(v) = self.second.poll(&mut Context(&mut right)) {
+        if let Poll::Ready(v) = os::with_wait!(&mut right, inner, self.second.poll(&mut inner)) {
             return Poll::Ready(Either::Second(v));
         }
         if self.reverse {
-            if let Poll::Ready(v) = self.first.poll(&mut Context(&mut left)) {
+            if let Poll::Ready(v) = os::with_wait!(&mut left, inner, self.first.poll(&mut inner)) {
                 return Poll::Ready(Either::First(v));
             }
         }
-        *cx.0 = merge(&left, &right);
+        os::rt::set(cx, merge(&left, &right));
         Poll::Pending
     }
     fn finish(pin self) {}
@@ -104,7 +105,7 @@ enum Branch<F, T> { Running(pin F), Done(Result<T, ()>) }
 impl<F: Future + Drop, T: Drop> Branch<F, T> {
     fn poll(&pin mut self, wait: &mut Wait) -> Poll<F::Output> {
         if let Branch::Running(ref pin mut f) = *self {
-            return F::poll(f, &mut Context(wait));
+            return os::with_wait!(wait, inner, F::poll(f, &mut inner));
         }
         Poll::Pending
     }
@@ -113,7 +114,7 @@ impl<F: Future + Drop, T: Drop> Branch<F, T> {
 
     fn take(&pin mut self) -> Result<T, ()> {
         match *self {
-            Branch::Done(ref mut value) => core::mem::replace(value, Err(())),
+            Branch::Done(ref mut value) => os::rt::mem::replace(value, Err(())),
             _ => Err(()),
         }
     }
@@ -148,7 +149,7 @@ impl<A: Drop, B: Drop, F: Future<Output = A> + Drop, G: Future<Output = B> + Dro
                 return Poll::Ready((a, b));
             }
         }
-        *cx.0 = merge(&left, &right);
+        os::rt::set(cx, merge(&left, &right));
         Poll::Pending
     }
     fn finish(pin self) {}
@@ -190,7 +191,7 @@ impl<A: Drop, B: Drop, E, F: Future<Output = Result<A, E>> + Drop, G: Future<Out
                 return Poll::Ready(Ok((a, b)));
             }
         }
-        *cx.0 = merge(&left, &right);
+        os::rt::set(cx, merge(&left, &right));
         Poll::Pending
     }
     fn finish(pin self) {}

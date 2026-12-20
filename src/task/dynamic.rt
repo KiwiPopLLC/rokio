@@ -1,16 +1,19 @@
 //! Runtime-owned tasks. One driver and task queue per OS thread.
 //! No borrow of the queue spans user code, even Drop.
+use os::rt::{Context, Poll};
 use super::{task, Task};
 use crate::driver::Turn;
 use crate::sync::Signal;
-use core::{mem, UnsafeCell, Wait};
+use os::rt::{mem, UnsafeCell, Wait};
 
+impl core::clone::Clone for Id { fn clone(&self) -> Self { *self } }
 #[derive(Copy, Drop)]
 pub struct Id { value: u64 }
 impl Id {
     pub fn as_u64(&self) -> u64 { self.value }
 }
 
+impl core::clone::Clone for JoinError { fn clone(&self) -> Self { *self } }
 #[derive(Copy, Drop)]
 pub struct JoinError { id: Id, code: isize }
 impl JoinError {
@@ -136,9 +139,9 @@ fn poll_job<F, T>(p: *mut Header, turn: &mut Turn, closing: bool) -> bool
     let job = p as *mut Job<F, T>;
     unsafe {
         if closing || (*p).abort {
-            Task::cancel(core::pin_place(&mut (*job).frame), turn);
+            Task::cancel(os::rt::pin_place(&mut (*job).frame), turn);
         } else {
-            match Task::step(core::pin_place(&mut (*job).frame), turn) {
+            match Task::step(os::rt::pin_place(&mut (*job).frame), turn) {
                 Poll::Pending => return false,
                 Poll::Ready(value) => {
                     if (*p).attached { (*job).shared.output = Ok(value); }
@@ -316,14 +319,6 @@ impl<T: Drop> Drop for JoinHandle<T> {
 }
 
 impl<T: Drop> Future for JoinHandle<T> {
-    type Output = Result<T, JoinError>;
-    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        self.poll_result(cx)
-    }
-    fn finish(pin self) {}
-}
-
-impl<'a, T: Drop> Future for &'a mut JoinHandle<T> {
     type Output = Result<T, JoinError>;
     fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
         self.poll_result(cx)

@@ -1,13 +1,15 @@
 //! A latest-value channel. Each receiver tracks its own seen bit.
+use os::rt::{Context, Poll};
 use super::shared::Shared;
 use super::subscribers::Subscribers;
 pub use super::subscribers::Closed;
-use core::{Copy, UnsafeCell, mem};
+use os::rt::{Copy, UnsafeCell, mem};
 use core::ops::Deref;
 
 pub mod error {
     #[derive(Drop)]
     pub struct SendError<T>(pub T);
+    impl core::clone::Clone for RecvError { fn clone(&self) -> Self { *self } }
     #[derive(Copy, Drop)]
     pub enum RecvError { Closed, Io(isize) }
 }
@@ -27,6 +29,7 @@ pub struct Sender<'a, T> { channel: Shared<'a, Channel<T>> }
 pub struct Receiver<'a, T> { channel: Shared<'a, Channel<T>>, index: usize }
 
 /// A snapshot cannot block a writer or change across suspension.
+impl<T: core::marker::Copy> core::clone::Clone for Ref<T> { fn clone(&self) -> Self { *self } }
 #[derive(Copy, Drop)]
 pub struct Ref<T> { value: T, changed: bool }
 

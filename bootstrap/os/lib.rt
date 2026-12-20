@@ -1,113 +1,27 @@
-// Linux x86-64 ABI. Negative results are -errno.
-#[system_call = "epoll_create1"]
-pub unsafe fn epoll_create1(flags: u32) -> isize;
-#[system_call = "epoll_ctl_add"]
-pub unsafe fn epoll_ctl_add(ep: u32, operation: u32, fd: u32, event: *const u8) -> isize;
-#[system_call = "epoll_ctl_del"]
-pub unsafe fn epoll_ctl_del(ep: u32, operation: u32, fd: u32) -> isize;
-#[system_call = "epoll_wait"]
-pub unsafe fn epoll_wait(ep: u32, events: *mut u8, capacity: u32, timeout: u32) -> isize;
-#[system_call = "clock_gettime"]
-pub unsafe fn clock_gettime(clock: u32, time: *mut u8) -> isize;
-#[system_call = "close"]
-pub unsafe fn close(fd: u32) -> isize;
-#[system_call = "write"]
-pub unsafe fn write(fd: u32, data: *const u8, len: usize) -> isize;
-#[system_call = "socket"]
-pub unsafe fn socket(family: u32, kind: u32, protocol: u32) -> isize;
-#[system_call = "bind"]
-pub unsafe fn bind(fd: u32, addr: *const u8, len: u32) -> isize;
-#[system_call = "listen"]
-pub unsafe fn listen(fd: u32, backlog: u32) -> isize;
-#[system_call = "getsockname"]
-pub unsafe fn getsockname(fd: u32, addr: *mut u8, len: *mut u8) -> isize;
-#[system_call = "accept4_no_address"]
-pub unsafe fn accept4(fd: u32, addr: usize, len: usize, flags: u32) -> isize;
-#[system_call = "read"]
-pub unsafe fn read(fd: u32, buffer: *mut u8, len: usize) -> isize;
-#[system_call = "sendto"]
-pub unsafe fn send(fd: u32, data: *const u8, len: usize, flags: u32, dest: *const u8, size: u32) -> isize;
-#[system_call = "connect"]
-pub unsafe fn connect(fd: u32, addr: *const u8, len: u32) -> isize;
-#[system_call = "getsockopt_error"]
-pub unsafe fn getsockopt_error(fd: u32, level: u32, name: u32, error: *mut u8, len: *mut u8) -> isize;
-#[system_call = "poll"]
-pub unsafe fn poll(fds: *mut u8, count: u32, timeout: u32) -> isize;
-#[system_call = "shutdown"]
-pub unsafe fn shutdown(fd: u32, how: u32) -> isize;
-#[system_call = "getpeername"]
-pub unsafe fn getpeername(fd: u32, addr: *mut u8, len: *mut u8) -> isize;
-#[system_call = "recvfrom"]
-pub unsafe fn recvfrom(fd: u32, buf: *mut u8, n: usize, flags: u32, addr: *mut u8, len: *mut u8) -> isize;
-#[system_call = "recvfrom_no_address"]
-pub unsafe fn recvfrom_no_address(fd: u32, buf: *mut u8, n: usize, flags: u32, addr: usize) -> isize;
-#[system_call = "getsockopt_nodelay"]
-pub unsafe fn getsockopt_nodelay(fd: u32, level: u32, key: u32, value: *mut u8, len: *mut u8) -> isize;
-#[system_call = "setsockopt_nodelay"]
-pub unsafe fn setsockopt_nodelay(fd: u32, level: u32, key: u32, value: *const u8, len: u32) -> isize;
-#[system_call = "getsockopt_reuseaddr"]
-pub unsafe fn getsockopt_reuseaddr(fd: u32, level: u32, key: u32, value: *mut u8, len: *mut u8) -> isize;
-#[system_call = "setsockopt_reuseaddr"]
-pub unsafe fn setsockopt_reuseaddr(fd: u32, level: u32, key: u32, value: *const u8, len: u32) -> isize;
-#[system_call = "getsockopt_broadcast"]
-pub unsafe fn getsockopt_broadcast(fd: u32, level: u32, key: u32, value: *mut u8, len: *mut u8) -> isize;
-#[system_call = "setsockopt_broadcast"]
-pub unsafe fn setsockopt_broadcast(fd: u32, level: u32, key: u32, value: *const u8, len: u32) -> isize;
-#[system_call = "getsockopt_keepalive"]
-pub unsafe fn getsockopt_keepalive(fd: u32, level: u32, key: u32, value: *mut u8, len: *mut u8) -> isize;
-#[system_call = "setsockopt_keepalive"]
-pub unsafe fn setsockopt_keepalive(fd: u32, level: u32, key: u32, value: *const u8, len: u32) -> isize;
-#[system_call = "getsockopt_ip_ttl"]
-pub unsafe fn getsockopt_ip_ttl(fd: u32, level: u32, key: u32, value: *mut u8, len: *mut u8) -> isize;
-#[system_call = "setsockopt_ip_ttl"]
-pub unsafe fn setsockopt_ip_ttl(fd: u32, level: u32, key: u32, value: *const u8, len: u32) -> isize;
-#[system_call = "getsockopt_rcvbuf"]
-pub unsafe fn getsockopt_rcvbuf(fd: u32, level: u32, key: u32, value: *mut u8, len: *mut u8) -> isize;
-#[system_call = "setsockopt_rcvbuf"]
-pub unsafe fn setsockopt_rcvbuf(fd: u32, level: u32, key: u32, value: *const u8, len: u32) -> isize;
-#[system_call = "getsockopt_sndbuf"]
-pub unsafe fn getsockopt_sndbuf(fd: u32, level: u32, key: u32, value: *mut u8, len: *mut u8) -> isize;
-#[system_call = "setsockopt_sndbuf"]
-pub unsafe fn setsockopt_sndbuf(fd: u32, level: u32, key: u32, value: *const u8, len: u32) -> isize;
-#[system_call = "eventfd2"]
-pub unsafe fn eventfd2(initial: u32, flags: u32) -> isize;
-#[system_call = "socketpair"]
-pub unsafe fn socketpair(family: u32, kind: u32, protocol: u32, pair: *mut u8) -> isize;
-#[system_call = "gettid"]
-pub unsafe fn gettid() -> isize;
-#[system_call = "getrandom"]
-pub unsafe fn getrandom(buffer: *mut u8, size: usize, flags: u32) -> isize;
-#[system_call = "fcntl_dupfd_cloexec"]
-pub unsafe fn fcntl_dupfd_cloexec(fd: u32, command: u32, minimum: u32) -> isize;
-#[system_call = "openat"]
-pub unsafe fn openat(dir: u32, path: *const u8, flags: u32, mode: u32, size: usize) -> isize;
-#[system_call = "mkdir"]
-pub unsafe fn mkdir(path: *const u8, mode: u32, size: usize) -> isize;
-#[system_call = "unlink"]
-pub unsafe fn unlink(path: *const u8, size: usize) -> isize;
-#[system_call = "rmdir"]
-pub unsafe fn rmdir(path: *const u8, size: usize) -> isize;
-#[system_call = "rename"]
-pub unsafe fn rename(path: *const u8, to: *const u8, size: usize, dest_size: usize) -> isize;
-#[system_call = "link"]
-pub unsafe fn link(path: *const u8, to: *const u8, size: usize, dest_size: usize) -> isize;
-#[system_call = "symlink"]
-pub unsafe fn symlink(path: *const u8, to: *const u8, size: usize, dest_size: usize) -> isize;
-#[system_call = "pread64"]
-pub unsafe fn pread64(file: u32, buffer: *mut u8, size: usize, offset: usize) -> isize;
-#[system_call = "pwrite64"]
-pub unsafe fn pwrite64(file: u32, bytes: *const u8, size: usize, offset: usize) -> isize;
-#[system_call = "fstat"]
-pub unsafe fn fstat(file: u32, status: *mut u8) -> isize;
-#[system_call = "fsync"]
-pub unsafe fn fsync(file: u32) -> isize;
-#[system_call = "fdatasync"]
-pub unsafe fn fdatasync(file: u32) -> isize;
-#[system_call = "ftruncate"]
-pub unsafe fn ftruncate(file: u32, size: usize) -> isize;
-#[system_call = "lseek"]
-pub unsafe fn lseek(file: u32, offset: usize, origin: u32) -> isize;
-#[system_call = "getdents64"]
-pub unsafe fn getdents64(fd: u32, dst: *mut u8, count: u32) -> isize;
-#[system_call = "unlinkat"]
-pub unsafe fn unlinkat(dir: u32, path: *const u8, flags: u32, size: usize) -> isize;
+//! Minimal-core polling adapter. The context owns the wait directly.
+mod calls;
+pub use calls::*;
+pub mod rt {
+    pub use core::{Context, Poll, Wait, Interests, UnsafeCell, Copy, Option, mem, pin_place, spawn_thread};
+
+    #[derive(Drop)]
+    pub struct Wake {}
+    impl Wake {
+        pub fn new() -> Self { Wake {} }
+        pub unsafe fn enter(&mut self) {}
+        pub unsafe fn leave(&mut self) -> Wait { Wait::Dormant }
+    }
+    pub fn set(cx: &mut Context<'_>, wait: Wait) { *cx.0 = wait; }
+    pub fn take(cx: &mut Context<'_>) -> Wait { mem::replace(&mut *cx.0, Wait::Dormant) }
+    pub fn failed(cx: &mut Context<'_>) -> bool {
+        match *cx.0 { Wait::Failed(_) => true, _ => false }
+    }
+}
+
+#[macro_export]
+macro_rules! with_wait {
+    ($wait:expr, $cx:ident, $work:expr) => {{
+        let mut $cx = core::Context($wait);
+        $work
+    }};
+}

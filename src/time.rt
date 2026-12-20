@@ -1,5 +1,6 @@
 //! Deadlines use monotonic nanoseconds. Only the final epoll timeout rounds.
-use core::Wait;
+use os::rt::{Context, Poll};
+use os::rt::Wait;
 
 #[repr(C)]
 #[derive(Drop)]
@@ -28,6 +29,7 @@ pub(crate) fn remaining(now: u64, deadline: u64) -> u32
 // Reserve u64::MAX for the driver's absence of a deadline.
 const MAX_TIME: u64 = 18446744073709551614;
 
+impl core::clone::Clone for Duration { fn clone(&self) -> Self { *self } }
 #[derive(Copy)]
 pub struct Duration { nanos: u64 }
 
@@ -54,6 +56,7 @@ impl IntoDuration for u32 {
     fn into_duration(self) -> Duration { Duration::from_millis(self as u64) }
 }
 
+impl core::clone::Clone for Instant { fn clone(&self) -> Self { *self } }
 #[derive(Copy)]
 pub struct Instant { nanos: u64, error: isize }
 
@@ -105,10 +108,10 @@ impl Sleep {
 }
 
 fn elapsed(deadline: Instant, cx: &mut Context<'_>) -> bool {
-    if deadline.error != 0 { *cx.0 = Wait::Failed(deadline.error); return false; }
+    if deadline.error != 0 { os::rt::set(cx, Wait::Failed(deadline.error)); return false; }
     match now() {
         Ok(nanos) => nanos >= deadline.nanos,
-        Err(code) => { *cx.0 = Wait::Failed(code); false }
+        Err(code) => { os::rt::set(cx, Wait::Failed(code)); false }
     }
 }
 
@@ -117,8 +120,8 @@ impl Future for Sleep {
 
     fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<()> {
         if elapsed(self.deadline, cx) { return Poll::Ready(()); }
-        if let Wait::Failed(_) = *cx.0 { return Poll::Pending; }
-        *cx.0 = Wait::Until(self.deadline.nanos);
+        if os::rt::failed(cx) { return Poll::Pending; }
+        os::rt::set(cx, Wait::Until(self.deadline.nanos));
         Poll::Pending
     }
 
@@ -165,20 +168,23 @@ impl<F: Future + Drop> Future for Timeout<F> {
     fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
         // An immediately ready operation wins even at a zero deadline.
         if let Poll::Ready(value) = self.inner.poll(cx) { return Poll::Ready(Ok(value)); }
-        if let Wait::Failed(_) = *cx.0 { return Poll::Pending; }
+        if os::rt::failed(cx) { return Poll::Pending; }
         if elapsed(self.deadline, cx) {
             // A subsequent await in this task must not inherit a canceled
             // read or a pending self-wake from the expired operation.
-            *cx.0 = Wait::Dormant;
+            os::rt::set(cx, Wait::Dormant);
             return Poll::Ready(Err(error::Elapsed {}));
         }
-        limit(&mut *cx.0, self.deadline.nanos);
+        let mut wait = os::rt::take(cx);
+        limit(&mut wait, self.deadline.nanos);
+        os::rt::set(cx, wait);
         Poll::Pending
     }
 
     fn finish(pin self) {}
 }
 
+impl core::clone::Clone for MissedTickBehavior { fn clone(&self) -> Self { *self } }
 #[derive(Copy)]
 pub enum MissedTickBehavior { Burst, Delay, Skip }
 
@@ -204,12 +210,12 @@ impl Interval {
     pub fn reset_immediately(&mut self) { self.next = Instant::now(); }
 
     pub fn poll_tick(&mut self, cx: &mut Context<'_>) -> Poll<Instant> {
-        if self.period.is_zero() { *cx.0 = Wait::Failed(-22); return Poll::Pending; }
+        if self.period.is_zero() { os::rt::set(cx, Wait::Failed(-22)); return Poll::Pending; }
         let due = self.next;
         let mut timer = sleep_until(due);
         if let Poll::Pending = Sleep::poll(&pin mut timer, cx) { return Poll::Pending; }
         let current = Instant::now();
-        if current.error != 0 { *cx.0 = Wait::Failed(current.error); return Poll::Pending; }
+        if current.error != 0 { os::rt::set(cx, Wait::Failed(current.error)); return Poll::Pending; }
         let lag = current.duration_since(due).nanos;
         // Allow five milliseconds of normal timer jitter, like Tokio.
         self.next = if lag <= 5000000 { due.after(self.period) } else {

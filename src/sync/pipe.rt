@@ -1,5 +1,6 @@
 //! Single-driver byte streams. Each direction has one reader and one writer.
 //! Never hold a lock across a poll return or call user code under the lock.
+use os::rt::{Context, Poll};
 use super::{Mutex, Signal};
 use super::shared::Shared;
 use super::mpsc::advance;

@@ -1,0 +1,4 @@
+core ../rattle/rattle/library/core/src/lib.rt
+os bootstrap/os/standard.rt core
+rokio src/lib.rt core os
+app tests/standard.rt core os rokio

@@ -1,0 +1,74 @@
+//! Exercise ordinary core futures without depending on a custom Context.
+use core::task::{Context, Poll, Waker};
+use rokio::time::{sleep, timeout};
+use rokio::task::yield_now;
+
+#[derive(Drop)]
+struct Again { first: bool }
+
+impl Future for Again {
+    type Output = u32;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<u32> {
+        if self.first {
+            self.first = false;
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        Poll::Ready(7)
+    }
+    fn finish(pin self) {}
+}
+
+#[derive(Drop)]
+struct WaitForWake { first: bool }
+
+async fn wake_later(waker: Waker) {
+    sleep(3).await;
+    waker.wake();
+}
+
+impl Future for WaitForWake {
+    type Output = u32;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<u32> {
+        if self.first {
+            self.first = false;
+            let wake = cx.waker().clone();
+            let other = wake.clone();
+            let _ = rokio::spawn(wake_later(other));
+            return Poll::Pending;
+        }
+        Poll::Ready(11)
+    }
+    fn finish(pin self) {}
+}
+
+async fn check() -> u8 {
+    if (Again { first: true }).await != 7 { return 1; }
+    match timeout(500, WaitForWake { first: true }).await {
+        Ok(11) => {}, _ => return 2,
+    }
+    let stale = match rokio::spawn(Export {}).await { Ok(w) => w, _ => return 6 };
+    stale.wake_by_ref();
+    stale.clone().wake();
+    let mut handle = rokio::spawn(Again { first: true });
+    match (&mut handle).await { Ok(7) => {}, _ => return 3 }
+    let (v, _) = rokio::join!(WaitForWake { first: true }, sleep(2));
+    if v != 11 { return 4; }
+    yield_now().await;
+    0
+}
+
+fn main() -> u8 {
+    match rokio::block_on(timeout(2000, check())) { Ok(Ok(code)) => code, _ => 5 }
+}
+
+// A stale waker may outlive the child and be cloned or signaled after drop.
+#[derive(Drop)]
+struct Export {}
+impl Future for Export {
+    type Output = Waker;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Waker> {
+        Poll::Ready(cx.waker().clone())
+    }
+    fn finish(pin self) {}
+}

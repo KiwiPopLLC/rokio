@@ -1,5 +1,6 @@
 //! Buffered adapters. Bytes copied into the writer require explicit flush.
 //! Read-ahead belongs to the reader until consumed or discarded.
+use os::rt::{Context, Poll};
 use super::{AsyncRead, AsyncWrite};
 
 #[total]
@@ -165,7 +166,7 @@ impl<W: AsyncWrite, const B: usize> BufWriter<W, B> {
                     self.sent += n;
                 }
             }
-            if self.sent < self.end { cx.wake_by_ref(); return Poll::Pending; }
+            if self.sent < self.end { os::rt::set(cx, os::rt::Wait::Runnable); return Poll::Pending; }
         }
         self.sent = 0;
         self.end = 0;

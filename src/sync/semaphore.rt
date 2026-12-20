@@ -1,10 +1,13 @@
 //! Bounded FIFO. The event descriptor is readable exactly while the head
 //! waiter can advance, or while a closed semaphore still has waiters.
+use os::rt::{Context, Poll};
 use super::Signal;
-use core::UnsafeCell;
+use os::rt::UnsafeCell;
 
+impl core::clone::Clone for AcquireError { fn clone(&self) -> Self { *self } }
 #[derive(Copy, Drop)]
 pub enum AcquireError { Closed, Capacity, Io(isize) }
+impl core::clone::Clone for TryAcquireError { fn clone(&self) -> Self { *self } }
 #[derive(Copy, Drop)]
 pub enum TryAcquireError { Closed, NoPermits, Io(isize) }
 
