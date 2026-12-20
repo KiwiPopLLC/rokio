@@ -1,12 +1,12 @@
 //! Deadlines use monotonic nanoseconds. Only the final epoll timeout rounds.
 use os::rt::{Context, Poll};
-use os::rt::Wait;
+use os::rt::{UnsafeCell, Wait};
 
 #[repr(C)]
 #[derive(Drop)]
 struct Timespec { seconds: u64, nanos: u64 }
 
-pub(crate) fn now() -> Result<u64, isize> {
+fn monotonic() -> Result<u64, isize> {
     let mut ts = Timespec { seconds: 0, nanos: 0 };
     // CLOCK_MONOTONIC writes one 16-byte Linux timespec.
     let rc = unsafe { os::clock_gettime(1, &raw mut ts as *mut u8) };
@@ -14,6 +14,71 @@ pub(crate) fn now() -> Result<u64, isize> {
     // Bound the conversion into the monotonic nanosecond domain.
     if ts.seconds > 18440000000 || ts.nanos >= 1000000000 { return Err(-75); }
     Ok(ts.seconds * 1000000000 + ts.nanos)
+}
+
+// Each driver thread starts with an unadjusted, running clock. No
+// reference to this zero-initialized state survives a call or suspension.
+#[derive(Drop)]
+struct Clock { paused: bool, adjusted: bool, base: u64, origin: u64 }
+
+#[thread_local]
+static CLOCK: UnsafeCell<Clock>;
+
+#[total]
+fn can_advance(base: u64, by: u64) -> bool
+    ensures { result ≡ true ↔ base + by ≤ 18446744073709551614 }
+{
+    base <= MAX_TIME && by <= MAX_TIME - base
+}
+
+pub(crate) fn now() -> Result<u64, isize> {
+    let clock = unsafe { &*CLOCK.get() };
+    if clock.paused { return Ok(clock.base); }
+    let real = match monotonic() { Ok(t) => t, Err(e) => return Err(e) };
+    if !clock.adjusted { return Ok(real); }
+    if real < clock.origin { return Err(-5); }
+    let elapsed = real - clock.origin;
+    if !can_advance(clock.base, elapsed) { return Err(-75); }
+    Ok(clock.base + elapsed)
+}
+
+pub fn is_paused() -> bool { unsafe { (*CLOCK.get()).paused } }
+
+/// Freeze this thread's clock, preserving existing deadlines.
+pub fn pause() -> Result<(), isize> {
+    if is_paused() { return Err(-22); }
+    let base = match now() { Ok(t) => t, Err(e) => return Err(e) };
+    let clock = unsafe { &mut *CLOCK.get() };
+    clock.base = base;
+    clock.paused = true;
+    Ok(())
+}
+
+/// Continue at the normal rate from the virtual instant reached so far.
+pub fn resume() -> Result<(), isize> {
+    if !is_paused() { return Err(-22); }
+    let origin = match monotonic() { Ok(t) => t, Err(e) => return Err(e) };
+    let clock = unsafe { &mut *CLOCK.get() };
+    clock.origin = origin;
+    clock.adjusted = true;
+    clock.paused = false;
+    Ok(())
+}
+
+pub async fn advance(by: Duration) -> Result<(), isize> {
+    {
+        let clock = unsafe { &mut *CLOCK.get() };
+        if !clock.paused { return Err(-22); }
+        if !can_advance(clock.base, by.nanos) { return Err(-75); }
+        clock.base += by.nanos;
+    }
+    crate::task::yield_now().await;
+    Ok(())
+}
+
+pub(crate) fn skip_idle(deadline: u64) {
+    let clock = unsafe { &mut *CLOCK.get() };
+    if clock.paused && deadline <= MAX_TIME && clock.base < deadline { clock.base = deadline; }
 }
 
 #[total]

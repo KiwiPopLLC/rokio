@@ -715,8 +715,25 @@ async fn read_byte(stream: &mut TcpStream, buf: &mut [u8; 1]) -> Result<usize, i
   its deadline unchanged. Use `reset`, `reset_at`, `reset_after` or
   `reset_immediately` to move that deadline.
 
-See the [time tests](tests/time/main.rt) for nested deadlines, partial task
-cancellation and stream reuse.
+For deterministic tests call `time::pause()` on the driver thread. When
+nothing is runnable, the driver polls for ready I/O without blocking,
+then advances to the earliest finite timer if no event was available.
+With no deadlines a descriptor wait still blocks normally. A continuously
+runnable task prevents automatic advancement. Use
+`time::advance(Duration::from_secs(60)).await` to advance explicitly and
+yield once. Only the current thread sees this virtual clock. Avoid comparing
+instants from threads with different clocks or racing virtual deadlines
+against external services.
+
+`time::resume()` restores the normal rate from the current virtual instant.
+The offset persists across runtime calls on that thread. Check
+`time::is_paused()` before changing modes. Pausing twice, resuming an
+active clock or advancing it while active returns `-EINVAL`. A jump beyond
+the finite range returns `-EOVERFLOW` without changing the clock.
+
+See the [time tests](tests/time/main.rt) for nested deadlines, cancellation,
+virtual time and stream reuse. The focused `time-can_advance` theorem checks
+the overflow decision. It does not establish timer delivery or driver fairness.
 
 ## Build and test
 

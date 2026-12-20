@@ -1,3 +1,4 @@
+use core::task::{Context, Poll};
 use rokio::runtime::Runtime;
 use rokio::net::{TcpListener, TcpStream};
 use rokio::time::{Duration, Instant, sleep, sleep_until, timeout, timeout_at, interval,
@@ -78,6 +79,9 @@ async fn reuse() -> u8 {
 }
 
 fn main() -> u8 {
+    match Runtime::new().block_on(virtual_time()) {
+        Ok(0) => {}, Ok(n) => return n, Err(_) => return 28,
+    }
     match Runtime::new().block_on(clocks()) {
         Ok(0) => {}, Ok(n) => return n, Err(_) => return 13,
     }
@@ -93,4 +97,29 @@ fn main() -> u8 {
         .spawn(expire(&listener)).spawn(connect(port)).run() { return 18; }
     if !seen { return 19; }
     match Runtime::new().block_on(reuse()) { Ok(n) => n, Err(_) => 27 }
+}
+
+async fn virtual_time() -> u8 {
+    use rokio::time::{pause, resume, advance, is_paused};
+    if is_paused() { return 30; }
+    match resume() { Err(-22) => {}, _ => return 31 }
+    match advance(Duration::from_millis(1)).await { Err(-22) => {}, _ => return 32 }
+    if let Err(_) = pause() { return 33; }
+    match pause() { Err(-22) => {}, _ => return 34 }
+    let start = Instant::now();
+    rokio::task::yield_now().await;
+    if start.elapsed().as_nanos() != 0 { return 35; }
+    match advance(Duration::from_nanos(18446744073709551615)).await { Err(-75) => {}, _ => return 36 }
+    if let Err(_) = advance(Duration::from_nanos(27)).await { return 37; }
+    if start.elapsed().as_nanos() != 27 { return 38; }
+    // Idle time advances to the earlier timeout without waiting an hour.
+    if let Ok(()) = timeout(Duration::from_secs(3600), sleep(Duration::from_secs(7200))).await {
+        return 39;
+    }
+    if start.elapsed().as_nanos() != 3600000000027 { return 40; }
+    sleep(Duration::from_nanos(19)).await;
+    if start.elapsed().as_nanos() != 3600000000046 { return 41; }
+    if let Err(_) = resume() { return 42; }
+    if is_paused() || start.elapsed().as_nanos() < 3600000000046 { return 43; }
+    0
 }

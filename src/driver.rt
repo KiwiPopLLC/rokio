@@ -136,11 +136,16 @@ impl Turn {
             self.error = -35;
             return;
         }
+        // Drain immediately ready I/O before fast-forwarding an idle
+        // paused clock. A descriptor-only wait still blocks normally.
+        let virtual_wait = self.deadline != NO_DEADLINE && crate::time::is_paused();
+        if virtual_wait { delay = 0; }
         let mut event = Event { flags: 0, fd: 0, high: 0 };
         // Ask for exactly one event. Consume its registration before polling
         // the owner so a reused descriptor cannot inherit this readiness.
         let n = unsafe { os::epoll_wait(self.ep, &raw mut event as *mut u8, 1, delay) };
         self.event = -1;
+        if n == 0 && virtual_wait { crate::time::skip_idle(self.deadline); }
         if n > 0 {
             self.event = event.fd as isize;
             let ret = unsafe { os::epoll_ctl_del(self.ep, 2, event.fd) };
