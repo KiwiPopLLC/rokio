@@ -1,6 +1,6 @@
 # Rokio
 
-> **Developer preview · v0.1.0-preview.1** · [Install the libraries](https://github.com/KiwiPopLLC/raxum/tree/v0.1.0-preview.1/docs) · [Verification](CHANGELOG.md) · [Contribute](CONTRIBUTING.md) · [Security](SECURITY.md)
+> **Developer preview · v0.1.0-preview.1** · [Install the libraries](https://github.com/KiwiPopLLC/raxum/tree/main/docs) · [Verification](CHANGELOG.md) · [Contribute](CONTRIBUTING.md) · [Security](SECURITY.md) · [Apache-2.0](LICENSE)
 
 Rokio is an async runtime for [Rattle](https://github.com/anthropics/rattle).
 Its first use case is a loopback TCP server that keeps serving other clients
@@ -687,3 +687,7 @@ formula. They assume the documented index and worker-count bounds.
 The full library theorem still has open obligations, including raw
 pointer accesses. These checks leave descriptor ownership, scheduling
 progress and concurrency to separate review and testing.
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE). See [NOTICE](NOTICE) for upstream attribution.
