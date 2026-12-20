@@ -1,0 +1,120 @@
+//! Move owned values to and from a dedicated worker without serializing
+//! them. The socket carries only a wakeup, never a pointer or object bytes.
+use super::blocking::{BlockingTask, Endpoint, deliver};
+use core::operations;
+use os::rt::{Context, Option, Poll, mem};
+
+#[derive(Drop)]
+struct Launch<I, O> {
+    work: fn(I) -> O,
+    input: I,
+    sender: Endpoint,
+}
+
+#[derive(Drop)]
+struct Shared<I, O> {
+    released: bool,
+    ready: bool,
+    launch: Option<Launch<I, O>>,
+    output: Option<O>,
+}
+
+#[total]
+fn fits(size: usize, align: usize) -> bool
+    ensures { result ≡ true ↔ (size ≤ 9223372036854771712) × (align ≤ 4096) }
+{
+    size <= 9223372036854771712 && align <= 4096
+}
+
+fn pages<I, O>() -> usize {
+    ((mem::size_of::<Shared<I, O>>() + 4095) / 4096) * 4096
+}
+
+// Exactly two owners, including on launch failure. The first release
+// publishes all its accesses. Only the second destroys the mapped value.
+struct Owner<I: Drop, O: Drop> { ptr: *mut Shared<I, O> }
+
+impl<I: Drop, O: Drop> Drop for Owner<I, O> {
+    fn drop(&mut self) {
+        let p = self.ptr;
+        unsafe {
+            if operations::swap(&raw mut (*p).released, true) {
+                mem::drop_in_place(p);
+                mem::unmap_pages(p as *mut u8, pages::<I, O>());
+            }
+        }
+    }
+}
+
+unsafe fn worker<I: Drop, O: Drop>(p: *mut Shared<I, O>) {
+    let owner = Owner { ptr: p };
+    // The worker alone touches launch. The receiver cannot touch output
+    // until it has acquired the publication flag. No reference spans work.
+    let launch = unsafe { mem::replace(&mut (*p).launch, Option::None) };
+    if let Option::Some(job) = launch {
+        let work = job.work;
+        let result = work(job.input);
+        unsafe {
+            (*p).output = Option::Some(result);
+            operations::atomic_store(&raw mut (*p).ready, true);
+        }
+        deliver(job.sender, 1);
+    }
+}
+
+#[derive(Drop)]
+pub struct OwnedBlockingTask<I: Drop, O: Drop> {
+    pin completion: BlockingTask,
+    owner: Owner<I, O>,
+}
+
+/// Safety: work must be independent of the driver and safe on another
+/// thread. Both values, including their destructors, must be safe to move
+/// to either thread. Dropping the handle can leave the worker running.
+pub unsafe fn spawn_blocking_owned<I: Drop + 'static, O: Drop + 'static>(
+    work: fn(I) -> O, input: I,
+) -> Result<OwnedBlockingTask<I, O>, isize> {
+    if !fits(mem::size_of::<Shared<I, O>>(), mem::align_of::<Shared<I, O>>()) { return Err(-75); }
+    let mut pair = [0u32; 2];
+    // Two fresh nonblocking, close-on-exec SOCK_SEQPACKET descriptors.
+    let rc = unsafe { os::socketpair(1, 526341, 0, &raw mut pair as *mut u8) };
+    if rc < 0 { return Err(rc); }
+    let completion = BlockingTask { receiver: Endpoint { fd: pair[0] } };
+    let launch = Launch { work, input, sender: Endpoint { fd: pair[1] } };
+    let page = unsafe { mem::map_pages(pages::<I, O>()) };
+    if mem::addr(page) == 0 { return Err(-12); }
+    let p = page as *mut Shared<I, O>;
+    // Private page-aligned storage fits the entire value, including flags.
+    unsafe {
+        mem::store(p, Shared { released: false, ready: false, launch: Option::Some(launch), output: Option::None });
+    }
+    let owner = Owner { ptr: p };
+    if !unsafe { os::rt::spawn_thread(worker::<I, O>, p, 0) } {
+        // No worker started. Release its ownership on this thread too.
+        let unused = Owner { ptr: p };
+        return Err(-11);
+    }
+    Ok(OwnedBlockingTask { completion, owner })
+}
+
+impl<I: Drop, O: Drop> Future for OwnedBlockingTask<I, O> {
+    type Output = Result<O, isize>;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match self.completion.poll(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(_)) => {},
+        }
+        let p = self.owner.ptr;
+        // The worker has finished writing. This owner keeps the mapping
+        // alive and has exclusive access to output after publication.
+        unsafe {
+            if !operations::atomic_load(&raw const (*p).ready) { return Poll::Ready(Err(-5)); }
+            match mem::replace(&mut (*p).output, Option::None) {
+                Option::Some(value) => Poll::Ready(Ok(value)),
+                Option::None => Poll::Ready(Err(-32)),
+            }
+        }
+    }
+    fn finish(pin self) {}
+}

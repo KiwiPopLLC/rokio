@@ -226,6 +226,12 @@ pub mod task { pub use crate::{Context, Poll}; }
 pub mod cell { pub use crate::UnsafeCell; }
 pub mod convert { pub trait From<T> { fn from(value: T) -> Self; } }
 pub mod operations {
+    #[intrinsic = "swap"]
+    pub unsafe fn swap<T>(target: *mut T, value: T) -> T;
+    #[intrinsic = "atomic_load"]
+    pub unsafe fn atomic_load<T>(source: *const T) -> T;
+    #[intrinsic = "atomic_store"]
+    pub unsafe fn atomic_store<T>(target: *mut T, value: T);
     pub use crate::mem::{addr, map_pages, store, with_addr};
     pub use crate::process::inputs;
     pub use crate::bit_cast as transmute;
