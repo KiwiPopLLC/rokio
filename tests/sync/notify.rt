@@ -1,0 +1,100 @@
+use rokio::sync::{Notify, Barrier};
+use rokio::time::{sleep, timeout};
+use rokio::future::join;
+
+async fn signal(notify: &Notify) {
+    sleep(3).await;
+    let _ = notify.notify_waiters();
+}
+
+async fn notifications() -> u8 {
+    let notify = Notify::new();
+    // Permits coalesce. A broadcast also reaches futures created before
+    // the call that have not yet been polled, without consuming a permit.
+    if let Err(_) = notify.notify_one() { return 41; }
+    if let Err(_) = notify.notify_one() { return 42; }
+    let earlier = notify.notified();
+    if let Err(_) = notify.notify_waiters() { return 43; }
+    if let Err(_) = earlier.await { return 44; }
+    if let Err(_) = notify.notified().await { return 45; }
+    if let Ok(_) = timeout(2, notify.notified()).await { return 46; }
+
+    let mut a = notify.notified();
+    let mut b = notify.notified();
+    let mut c = notify.notified();
+    match a.enable() { Ok(false) => {}, _ => return 47 }
+    match b.enable() { Ok(false) => {}, _ => return 48 }
+    match c.enable() { Ok(false) => {}, _ => return 49 }
+    if let Err(_) = notify.notify_last() { return 50; }
+    match a.enable() { Ok(false) => {}, _ => return 51 }
+    match c.enable() { Ok(true) => {}, _ => return 52 }
+    if let Err(_) = notify.notify_one() { return 53; }
+    match b.enable() { Ok(false) => {}, _ => return 54 }
+    if let Err(_) = a.await { return 55; }
+    if let Err(_) = c.await { return 56; }
+    {
+        let mut canceled = notify.notified();
+        match canceled.enable() { Ok(false) => {}, _ => return 57 }
+        if let Err(_) = notify.notify_last() { return 58; }
+        // Dropping the selected waiter must forward this wake to b.
+    }
+    if let Err(_) = b.await { return 59; }
+    let ((x, y), _) = join(join(notify.notified(), notify.notified()), signal(&notify)).await;
+    match (x, y) { (Ok(()), Ok(())) => {}, _ => return 60 }
+    if let Ok(_) = timeout(2, notify.notified()).await { return 61; }
+    0
+}
+
+async fn rounds(barrier: &Barrier) -> u32 {
+    let mut leaders = 0u32;
+    let mut i = 0usize;
+    while i < 20 {
+        let result = match barrier.wait().await { Ok(v) => v, _ => return 100 };
+        if result.is_leader() { leaders += 1; }
+        i += 1;
+    }
+    leaders
+}
+
+async fn barriers() -> u8 {
+    if let Ok(_) = Barrier::new(17) { return 62; }
+    let single = match Barrier::new(0) { Ok(v) => v, _ => return 63 };
+    if rounds(&single).await != 20 { return 64; }
+    let barrier = match Barrier::new(3) { Ok(v) => v, _ => return 65 };
+    if let Ok(_) = timeout(2, barrier.wait()).await { return 66; }
+    let ((a, b), c) = join(join(rounds(&barrier), rounds(&barrier)), rounds(&barrier)).await;
+    if a + b + c != 20 { return 67; }
+    0
+}
+
+pub fn run() -> u8 {
+    let code = capacity();
+    if code != 0 { return code; }
+    match rokio::block_on(timeout(2000, notifications())) {
+        Ok(Ok(0)) => {}, Ok(Ok(e)) => return e, _ => return 68,
+    }
+    match rokio::block_on(timeout(2000, barriers())) { Ok(Ok(e)) => e, _ => 69 }
+}
+
+fn capacity() -> u8 {
+    let notify = Notify::new();
+    {
+        let mut waits = [
+            notify.notified(), notify.notified(), notify.notified(), notify.notified(),
+            notify.notified(), notify.notified(), notify.notified(), notify.notified(),
+            notify.notified(), notify.notified(), notify.notified(), notify.notified(),
+            notify.notified(), notify.notified(), notify.notified(), notify.notified(),
+        ];
+        let mut i = 0usize;
+        while i < 16 {
+            match waits[i].enable() { Ok(false) => {}, _ => return 70 }
+            i += 1;
+        }
+        let mut extra = notify.notified();
+        match extra.enable() { Err(-28) => {}, _ => return 71 }
+        if let Err(_) = notify.notify_waiters() { return 72; }
+        // Cancel every broadcast waiter. No permit should leak to the next generation.
+    }
+    let mut first = notify.notified();
+    match first.enable() { Ok(false) => 0, _ => 73 }
+}

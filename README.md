@@ -267,6 +267,31 @@ acquisitions or a full queue yield `AcquireError::Capacity`. The
 [tests](tests/sync/main.rt) exercise closing, cancellation at the queue
 head, permit accounting, mutual exclusion across yields and writer order.
 
+### Notifications and barriers
+
+`sync::Notify::new()` creates a single-driver notifier. Await
+`notify.notified()` for `Result<(), isize>`. Use `notify_one()` for the
+oldest registered waiter and `notify_last()` for the newest. When none
+are waiting, repeated single wakes store one permit. Dropping a waiter
+with an assigned single wake forwards it. `notify_waiters()` broadcasts
+to all existing futures, even before their first poll, and stores no
+new permit. Each send returns a signed OS error on failure.
+
+Call `enable()` on a mutable notification future to register before
+checking shared state. `Ok(true)` means the wake has already been
+consumed. Up to 16 registered futures hold one eventfd each until they
+complete or are canceled. An additional registration returns `-28`.
+
+`sync::Barrier::new(n)` supports up to 16 participants on one driver.
+Zero acts as one. Await `wait()` and check `is_leader()` on the successful
+result. The last arrival releases the group and leads that round.
+Canceling a pending arrival withdraws it. The next round starts
+immediately. See the [synchronization tests](tests/sync/notify.rt).
+
+The focused theorem and typing checks for `sync-notify-position` and
+`sync-notify-participants` cover scan direction, index bounds and the
+zero-participant rule. Wake delivery and cancellation are tested separately.
+
 ### Channels
 
 Use `channel` for caller-owned storage in all four channel families. A channel borrows
@@ -502,7 +527,7 @@ Set `manifest` to the desired test file before building.
 | [crates-time](crates-time) | Intervals, nested deadlines and shared acceptors |
 | [crates-owned](crates-owned) | Spawned producers and consumers, shutdown and owned channel cleanup |
 | [crates-channels](crates-channels) | Bounded queues, one-shot ownership, watch updates, broadcast lag and closure |
-| [crates-sync](crates-sync) | Semaphore queues and scoped lock guards |
+| [crates-sync](crates-sync) | Notification order, barrier reuse, semaphore queues and scoped lock guards |
 | [crates-join](crates-join) | Inline joins, error propagation, polling order and owned result cleanup |
 | [crates-select](crates-select) | Simultaneous socket waits, deadlines and reuse of canceled acceptors |
 | [crates-io](crates-io) | Partial reads and writes, EOF, flush, shutdown, adapters and copy |

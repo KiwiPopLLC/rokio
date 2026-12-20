@@ -1,0 +1,241 @@
+//! Single-driver notification. One eventfd per registered waiter keeps an
+//! enabled but unpolled future from making other waiters spin.
+use super::Signal;
+use core::UnsafeCell;
+
+const NONE: usize = 16;
+const WAITING: u8 = 0;
+const FIRST: u8 = 1;
+const LAST: u8 = 2;
+const ALL: u8 = 3;
+
+#[derive(Drop)]
+struct Slot { signal: Result<Signal, ()>, wake: u8 }
+
+impl Slot {
+    fn empty() -> Self { Slot { signal: Err(()), wake: WAITING } }
+    fn send(&mut self, kind: u8) -> Result<(), isize> {
+        if let Ok(signal) = &self.signal {
+            if let Err(e) = signal.set(true) { return Err(e); }
+            self.wake = kind;
+            return Ok(());
+        }
+        Err(-22)
+    }
+}
+
+#[derive(Drop)]
+struct State {
+    slots: [Slot; 16],
+    order: [usize; 16],
+    len: usize,
+    permit: bool,
+    generation: u64,
+}
+
+// Scan every queued slot from the requested end.
+#[total]
+fn position(i: usize, len: usize, newest: bool) -> usize
+    requires { i < len }
+    ensures { result < len }
+    ensures { newest ≡ true → result + i + 1 ≡ len }
+    ensures { newest ≡ false → result ≡ i }
+{
+    if newest { len - 1 - i } else { i }
+}
+
+impl State {
+    fn send_one(&mut self, kind: u8) -> Result<(), isize> {
+        let mut i = 0usize;
+        while i < self.len {
+            let at = position(i, self.len, kind == LAST);
+            let slot = &mut self.slots[self.order[at]];
+            if slot.wake == WAITING { return slot.send(kind); }
+            i += 1;
+        }
+        self.permit = true;
+        Ok(())
+    }
+
+    fn remove(&mut self, id: usize) {
+        let mut i = 0usize;
+        while i < self.len && self.order[i] != id { i += 1; }
+        if i == self.len { return; }
+        self.len -= 1;
+        while i < self.len {
+            self.order[i] = self.order[i + 1];
+            i += 1;
+        }
+        self.slots[id] = Slot::empty();
+    }
+}
+
+// All State borrows are synchronous on this driver, with no calls into
+// user code. A live registered waiter owns exactly one slot until removal.
+#[derive(Drop)]
+pub struct Notify { state: UnsafeCell<State> }
+
+impl Notify {
+    pub fn new() -> Self {
+        let slots = [
+            Slot::empty(), Slot::empty(), Slot::empty(), Slot::empty(),
+            Slot::empty(), Slot::empty(), Slot::empty(), Slot::empty(),
+            Slot::empty(), Slot::empty(), Slot::empty(), Slot::empty(),
+            Slot::empty(), Slot::empty(), Slot::empty(), Slot::empty(),
+        ];
+        Notify { state: UnsafeCell::new(State {
+            slots, order: [0usize; 16], len: 0, permit: false, generation: 0,
+        }) }
+    }
+
+    fn generation(&self) -> u64 { unsafe { (*self.state.get()).generation } }
+
+    pub fn notified(&self) -> Notified<'_> {
+        Notified { notify: self, generation: self.generation(), slot: NONE, ready: false }
+    }
+
+    pub fn notify_one(&self) -> Result<(), isize> {
+        unsafe { (*self.state.get()).send_one(FIRST) }
+    }
+
+    pub fn notify_last(&self) -> Result<(), isize> {
+        unsafe { (*self.state.get()).send_one(LAST) }
+    }
+
+    pub fn notify_waiters(&self) -> Result<(), isize> {
+        let state = unsafe { &mut *self.state.get() };
+        if state.generation == 18446744073709551615 { return Err(-75); }
+        state.generation += 1;
+        let mut i = 0usize;
+        while i < state.len {
+            let slot = &mut state.slots[state.order[i]];
+            if slot.wake == WAITING {
+                if let Err(e) = slot.send(ALL) { return Err(e); }
+            }
+            i += 1;
+        }
+        Ok(())
+    }
+}
+
+pub struct Notified<'a> {
+    notify: &'a Notify,
+    generation: u64,
+    slot: usize,
+    ready: bool,
+}
+
+impl<'a> Notified<'a> {
+    /// Register before checking a condition. True means already notified.
+    pub fn enable(&mut self) -> Result<bool, isize> {
+        if self.ready { return Ok(true); }
+        let state = unsafe { &mut *self.notify.state.get() };
+        if self.slot != NONE {
+            if state.slots[self.slot].wake == WAITING { return Ok(false); }
+            state.remove(self.slot);
+            self.slot = NONE;
+        } else if self.generation == state.generation {
+            if !state.permit {
+                if state.len == 16 { return Err(-28); }
+                let signal = match Signal::new() { Ok(v) => v, Err(e) => return Err(e) };
+                let mut i = 0usize;
+                while i < 16 {
+                    if let Err(_) = state.slots[i].signal {
+                        state.slots[i] = Slot { signal: Ok(signal), wake: WAITING };
+                        state.order[state.len] = i;
+                        state.len += 1;
+                        self.slot = i;
+                        return Ok(false);
+                    }
+                    i += 1;
+                }
+                return Err(-28);
+            }
+            state.permit = false;
+        }
+        self.ready = true;
+        Ok(true)
+    }
+}
+
+impl<'a> Drop for Notified<'a> {
+    fn drop(&mut self) {
+        if self.slot == NONE { return; }
+        let state = unsafe { &mut *self.notify.state.get() };
+        let kind = state.slots[self.slot].wake;
+        state.remove(self.slot);
+        // Forward an assigned, unconsumed single wake to another waiter.
+        if kind == FIRST || kind == LAST { let _ = state.send_one(kind); }
+    }
+}
+
+impl<'a> Future for Notified<'a> {
+    type Output = Result<(), isize>;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match self.enable() {
+            Ok(true) => return Poll::Ready(Ok(())),
+            Err(e) => return Poll::Ready(Err(e)),
+            Ok(false) => {}
+        }
+        let state = unsafe { &*self.notify.state.get() };
+        if let Ok(signal) = &state.slots[self.slot].signal {
+            signal.wait(cx);
+            return Poll::Pending;
+        }
+        Poll::Ready(Err(-22))
+    }
+    fn finish(pin self) {}
+}
+
+// Leave a slot for the leader to re-enter before earlier waiters resume.
+#[total]
+fn participants(n: usize) -> usize
+    ensures { n ≡ 0 → result ≡ 1 }
+    ensures { 0 < n → result ≡ n }
+    ensures { 0 < result }
+{
+    if n == 0 { 1 } else { n }
+}
+
+#[derive(Drop)]
+pub struct Barrier { size: usize, arrived: UnsafeCell<usize>, wake: Notify }
+
+#[derive(Copy, Drop)]
+pub struct BarrierWaitResult { leader: bool }
+
+impl BarrierWaitResult {
+    pub fn is_leader(&self) -> bool { self.leader }
+}
+
+struct Arrival<'a> { barrier: &'a Barrier, generation: u64 }
+impl<'a> Drop for Arrival<'a> {
+    fn drop(&mut self) {
+        // Cancellation before the generation completed withdraws this arrival.
+        if self.generation == self.barrier.wake.generation() {
+            unsafe { *self.barrier.arrived.get() -= 1; }
+        }
+    }
+}
+
+impl Barrier {
+    pub fn new(n: usize) -> Result<Self, isize> {
+        if n > 16 { return Err(-22); }
+        Ok(Barrier { size: participants(n), arrived: UnsafeCell::new(0), wake: Notify::new() })
+    }
+
+    pub async fn wait(&self) -> Result<BarrierWaitResult, isize> {
+        // Single-driver count updates finish before the next suspension.
+        let count = unsafe { *self.arrived.get() } + 1;
+        if count == self.size {
+            unsafe { *self.arrived.get() = 0; }
+            if let Err(e) = self.wake.notify_waiters() { return Err(e); }
+            return Ok(BarrierWaitResult { leader: true });
+        }
+        unsafe { *self.arrived.get() = count; }
+        let _arrival = Arrival { barrier: self, generation: self.wake.generation() };
+        match self.wake.notified().await {
+            Ok(()) => Ok(BarrierWaitResult { leader: false }),
+            Err(e) => Err(e),
+        }
+    }
+}
