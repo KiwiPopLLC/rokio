@@ -196,36 +196,61 @@ impl<A: Drop, B: Drop, E, F: Future<Output = Result<A, E>> + Drop, G: Future<Out
     fn finish(pin self) {}
 }
 
+// Each input expression is evaluated once in @nest. @flatten uses the
+// argument count only, unpacking the right-associated pairs as a tuple.
 #[macro_export]
 macro_rules! join {
-    ($first:expr, $second:expr) => { $crate::future::join($first, $second).await };
-    ($first:expr, $second:expr,) => { $crate::join!($first, $second) };
+    (@nest $op:ident; $one:expr) => { $one };
+    (@nest $op:ident; $one:expr, $($rest:expr),+) => {
+        $crate::future::$op($one, $crate::join!(@nest $op; $($rest),+))
+    };
+    (@flatten $value:ident [$($done:ident,)*] $one:expr) => { ($($done,)* $value,) };
+    (@flatten $value:ident [$($done:ident,)*] $one:expr, $($rest:expr),+) => {{
+        let (head, tail) = $value;
+        $crate::join!(@flatten tail [$($done,)* head,] $($rest),+)
+    }};
+    () => { () };
+    ($($branch:expr),+ $(,)?) => {{
+        let result = $crate::join!(@nest join; $($branch),+).await;
+        $crate::join!(@flatten result [] $($branch),+)
+    }};
 }
 
 #[macro_export]
 macro_rules! try_join {
-    ($first:expr, $second:expr) => { $crate::future::try_join($first, $second).await };
-    ($first:expr, $second:expr,) => { $crate::try_join!($first, $second) };
+    () => { Ok(()) };
+    ($($branch:expr),+ $(,)?) => {{
+        match $crate::join!(@nest try_join; $($branch),+).await {
+            Ok(result) => Ok($crate::join!(@flatten result [] $($branch),+)),
+            Err(e) => Err(e),
+        }
+    }};
 }
 
 #[macro_export]
 macro_rules! select {
-    (biased; $a:tt = $first:expr => $x:expr, $b:tt = $second:expr => $y:expr,) => {
-        $crate::select!(biased; $a = $first => $x, $b = $second => $y)
+    (@nest $bias:expr; $first:expr, $second:expr) => {
+        $crate::future::select($first, $second, $bias)
     };
-    ($a:tt = $first:expr => $x:expr, $b:tt = $second:expr => $y:expr,) => {
-        $crate::select!($a = $first => $x, $b = $second => $y)
+    (@nest $bias:expr; $first:expr, $($rest:expr),+) => {
+        $crate::future::select($first, $crate::select!(@nest $bias; $($rest),+), $bias)
     };
-    (biased; $a:tt = $first:expr => $x:expr, $b:tt = $second:expr => $y:expr) => {
-        match $crate::future::select($first, $second, true).await {
+    (@resolve $value:ident; $a:tt => $x:expr, $b:tt => $y:expr) => {
+        match $value {
             $crate::future::Either::First($a) => $x,
             $crate::future::Either::Second($b) => $y,
         }
     };
-    ($a:tt = $first:expr => $x:expr, $b:tt = $second:expr => $y:expr) => {
-        match $crate::future::select($first, $second, false).await {
+    (@resolve $value:ident; $a:tt => $x:expr, $($b:tt => $y:expr),+) => {
+        match $value {
             $crate::future::Either::First($a) => $x,
-            $crate::future::Either::Second($b) => $y,
+            $crate::future::Either::Second(tail) => $crate::select!(@resolve tail; $($b => $y),+),
         }
     };
+    (@start $bias:expr; $($a:tt = $first:expr => $x:expr),+ $(,)?) => {{
+        let selected = $crate::select!(@nest $bias; $($first),+).await;
+        $crate::select!(@resolve selected; $($a => $x),+)
+    }};
+    (biased; $($body:tt)*) => { $crate::select!(@start true; $($body)*) };
+    ($($body:tt)*) => { $crate::select!(@start false; $($body)*) };
 }

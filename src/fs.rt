@@ -1,0 +1,221 @@
+//! Whole-file operations run on dedicated threads. A worker owns all input
+//! and one end of a socket pair. Cancellation never invalidates its buffers.
+use core::mem;
+use crate::net::UnixStream;
+use crate::io::{AsyncReadExt, AsyncWriteExt};
+
+#[derive(Copy, Drop)]
+enum Op { Read, Write, Append, CreateNew, Exists, Mkdir, Rmdir, Unlink, Rename, Link, Symlink }
+
+#[derive(Drop)]
+struct Path { bytes: [u8; 4096], size: usize }
+
+#[total]
+fn path_size(len: usize) -> usize
+    ensures { result ≤ 4096 }
+    ensures { result ≡ 0 ↔ 4096 ≤ len }
+    ensures { len < 4096 → result ≡ len + 1 }
+{
+    if len >= 4096 { 0 } else { len + 1 }
+}
+
+impl Path {
+    fn new<const N: usize>(name: &[u8; N]) -> Result<Self, isize> {
+        let size = path_size(N);
+        if size == 0 { return Err(-36); }
+        let mut bytes = [0u8; 4096];
+        let mut i = 0usize;
+        while i < N {
+            if name[i] == 0 { return Err(-22); }
+            bytes[i] = name[i];
+            i += 1;
+        }
+        Ok(Path { bytes, size })
+    }
+
+    fn open(&self, flags: u32) -> isize {
+        // AT_FDCWD, O_CLOEXEC. The path includes a single trailing NUL.
+        unsafe { os::openat(4294967196, &raw const self.bytes as *const u8, flags | 524288, 438, self.size) }
+    }
+}
+
+#[derive(Drop)]
+struct Job<const N: usize> {
+    op: Op,
+    path: Path,
+    to: Path,
+    data: [u8; N],
+    len: usize,
+    reply: UnixStream,
+}
+
+fn transfer<const N: usize>(fd: u32, read: bool, data: &mut [u8; N], limit: usize) -> isize {
+    if limit > N { return -22; }
+    let mut pos = 0usize;
+    while pos < limit {
+        // Each syscall accesses only the unprocessed prefix up to limit.
+        let rc = unsafe {
+            if read { os::read(fd, &raw mut data[pos], limit - pos) }
+            else { os::write(fd, &raw const data[pos], limit - pos) }
+        };
+        if rc == -4 { continue; }
+        if rc < 0 { return rc; }
+        if rc == 0 { return if read { pos as isize } else { -5 }; }
+        pos += rc as usize;
+    }
+    if !read { return 0; }
+    // A successful whole-file read never silently truncates the input.
+    let mut extra = 0u8;
+    loop {
+        let rc = unsafe { os::read(fd, &raw mut extra, 1) };
+        if rc == -4 { continue; }
+        if rc < 0 { return rc; }
+        if rc != 0 { return -27; }
+        return pos as isize;
+    }
+}
+
+impl<const N: usize> Job<N> {
+    fn execute(&mut self) -> isize {
+        let a = &raw const self.path.bytes as *const u8;
+        let b = &raw const self.to.bytes as *const u8;
+        let n = self.path.size;
+        let m = self.to.size;
+        // Both paths are owned by this job and terminated by Path::new.
+        let flags = match self.op {
+            Op::Mkdir => return unsafe { os::mkdir(a, 511, n) },
+            Op::Rmdir => return unsafe { os::rmdir(a, n) },
+            Op::Unlink => return unsafe { os::unlink(a, n) },
+            Op::Rename => return unsafe { os::rename(a, b, n, m) },
+            Op::Link => return unsafe { os::link(a, b, n, m) },
+            Op::Symlink => return unsafe { os::symlink(a, b, n, m) },
+            Op::Exists => 2097152u32, // O_PATH follows symlinks without opening for read.
+            Op::Read => 0,
+            Op::Write => 577, // O_WRONLY | O_CREAT | O_TRUNC
+            Op::Append => 1089,
+            Op::CreateNew => 193,
+        };
+        let fd = self.path.open(flags);
+        if fd < 0 { return fd; }
+        let rc = match self.op {
+            Op::Exists => 0,
+            Op::Read => transfer(fd as u32, true, &mut self.data, N),
+            _ => transfer(fd as u32, false, &mut self.data, self.len),
+        };
+        // Close once. A delayed write failure can surface here.
+        let closed = unsafe { os::close(fd as u32) };
+        if rc >= 0 && closed < 0 { return closed; }
+        rc
+    }
+
+    async fn respond(&mut self, rc: isize) {
+        let mut header = [0u8; 9];
+        let mut size = if rc < 0 { header[0] = 1; (-rc) as usize } else { rc as usize };
+        let mut i = 1usize;
+        while i < 9 { header[i] = (size & 255) as u8; size >>= 8; i += 1; }
+        if let Err(_) = self.reply.write_all(&header, 9).await { return; }
+        if rc > 0 { let _ = self.reply.write_all(&self.data, rc as usize).await; }
+    }
+}
+
+fn pages<const N: usize>() -> usize {
+    ((mem::size_of::<Job<N>>() + 4095) / 4096) * 4096
+}
+
+unsafe fn release<const N: usize>(p: *mut Job<N>) {
+    // Exactly one of the launch failure and worker paths releases this job.
+    unsafe { mem::drop_in_place(p); mem::unmap_pages(p as *mut u8, pages::<N>()); }
+}
+
+unsafe fn worker<const N: usize>(p: *mut Job<N>) {
+    // No caller references survive launch. The thread owns the mapping.
+    {
+        let job = unsafe { &mut *p };
+        let rc = job.execute();
+        let _ = crate::block_on(job.respond(rc));
+    }
+    unsafe { release(p); }
+}
+
+async fn run<const P: usize, const Q: usize, const N: usize, const M: usize>(
+    op: Op, source: &[u8; P], dest: &[u8; Q], data: [u8; N], len: usize, out: &mut [u8; M],
+) -> Result<usize, isize> {
+    if len > N { return Err(-22); }
+    let path = match Path::new(source) { Ok(p) => p, Err(e) => return Err(e) };
+    let to = match Path::new(dest) { Ok(p) => p, Err(e) => return Err(e) };
+    let (mut client, reply) = match UnixStream::pair() { Ok(v) => v, Err(e) => return Err(e) };
+    if mem::size_of::<Job<N>>() > 9223372036854771712 { return Err(-75); }
+    let page = unsafe { mem::map_pages(pages::<N>()) };
+    if mem::addr(page) == 0 { return Err(-12); }
+    let job = page as *mut Job<N>;
+    // The fresh page-aligned mapping fits the entire job, including input.
+    unsafe { mem::store(job, Job { op, path, to, data, len, reply }); }
+    if !unsafe { core::spawn_thread(worker::<N>, job, 0) } {
+        unsafe { release(job); }
+        return Err(-11);
+    }
+    let mut header = [0u8; 9];
+    if let Err(e) = client.read_exact(&mut header).await { return Err(e); }
+    let mut count = 0usize;
+    let mut i = 9usize;
+    while i > 1 { i -= 1; count = (count << 8) | header[i] as usize; }
+    if header[0] != 0 { return Err(-(count as isize)); }
+    if count > M { return Err(-5); }
+    let mut chunk = [0u8; 4096];
+    let mut pos = 0usize;
+    while pos < count {
+        let n = match client.read(&mut chunk).await {
+            Ok(0) => return Err(-32), Ok(n) => n, Err(e) => return Err(e),
+        };
+        if n > count - pos { return Err(-5); }
+        let mut j = 0usize;
+        while j < n { out[pos + j] = chunk[j]; j += 1; }
+        pos += n;
+    }
+    Ok(count)
+}
+
+pub async fn read<const P: usize, const N: usize>(path: &[u8; P], out: &mut [u8; N]) -> Result<usize, isize> {
+    run(Op::Read, path, b"", [0u8; N], 0, out).await
+}
+
+pub async fn try_exists<const P: usize>(path: &[u8; P]) -> Result<bool, isize> {
+    match run(Op::Exists, path, b"", [], 0, &mut []).await {
+        Ok(_) => Ok(true), Err(-2) => Ok(false), Err(e) => Err(e),
+    }
+}
+
+macro_rules! store_file {
+    ($name:ident, $op:ident) => {
+        pub async fn $name<const P: usize, const N: usize>(
+            path: &[u8; P], data: &[u8; N], len: usize,
+        ) -> Result<(), isize> {
+            match run(Op::$op, path, b"", *data, len, &mut []).await { Ok(_) => Ok(()), Err(e) => Err(e) }
+        }
+    };
+}
+store_file!(write, Write);
+store_file!(append, Append);
+store_file!(create_new, CreateNew);
+
+macro_rules! single {
+    ($name:ident, $op:ident) => {
+        pub async fn $name<const P: usize>(path: &[u8; P]) -> Result<(), isize> {
+            match run(Op::$op, path, b"", [], 0, &mut []).await { Ok(_) => Ok(()), Err(e) => Err(e) }
+        }
+    };
+}
+single!(create_dir, Mkdir);
+single!(remove_dir, Rmdir);
+single!(remove_file, Unlink);
+
+macro_rules! double {
+    ($name:ident, $op:ident) => {
+        pub async fn $name<const P: usize, const Q: usize>(from: &[u8; P], to: &[u8; Q]) -> Result<(), isize> {
+            match run(Op::$op, from, to, [], 0, &mut []).await { Ok(_) => Ok(()), Err(e) => Err(e) }
+        }
+    };
+}
+double!(rename, Rename);
+double!(hard_link, Link);
+double!(symlink, Symlink);

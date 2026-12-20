@@ -52,6 +52,27 @@ async fn exercise() -> u8 {
         match mark { Ok(m) => if *m.dropped != 3 { return 12; }, Err(_) => return 13 }
     }
     if drops != 4 { return 14; }
+    let (single,) = rokio::join!(early());
+    if single != 234 { return 22; }
+    let (a, b, c) = rokio::join!(later(4), early(), later(2));
+    if a != 4 || b != 234 || c != 2 { return 15; }
+    let many = rokio::join!(later(3), later(2), later(1), later(4), early(), early(), early(), early(),);
+    if many.3 != 4 || many.7 != 234 { return 16; }
+    match rokio::try_join!(fallible(1), fallible(2), fallible(3), fallible(4)) {
+        Ok((1, 2, 3, 4)) => {}, _ => return 17,
+    }
+    match rokio::try_join!(owned(&mut drops), fallible(1), fallible(0)) {
+        Err(7) => {}, _ => return 18,
+    }
+    if drops != 5 { return 19; }
+    let stalled = Pending { drops: &mut drops, polls: &mut polls };
+    let won = rokio::select! {
+        biased;
+        _ = stalled => 0u8, _ = sleep(1000) => 1u8, n = later(1) => n + 1, _ = sleep(500) => 3u8,
+    };
+    if drops != 6 || won != 2 { return 20; }
+    let n = rokio::select! { _ = later(200) => 0u8, v = later(1) => v, _ = later(200) => 3u8 };
+    if n != 1 { return 21; }
     0
 }
 #[derive(Drop)]

@@ -1,0 +1,50 @@
+use rokio::fs;
+
+async fn exercise() -> u8 {
+    let mut path = *b"/tmp/rokio-xxxxxxxxxxxxxxxx";
+    let mut bytes = [0u8; 16];
+    if unsafe { os::getrandom(&raw mut bytes as *mut u8, 16, 0) } != 16 { return 1; }
+    let mut a = *b"/tmp/rokio-xxxxxxxxxxxxxxxx/a";
+    let mut b = *b"/tmp/rokio-xxxxxxxxxxxxxxxx/b";
+    let mut i = 0usize;
+    while i < 16 {
+        path[11 + i] = b'a' + bytes[i] % 26;
+        a[11 + i] = path[11 + i];
+        b[11 + i] = path[11 + i];
+        i += 1;
+    }
+    if let Err(e) = fs::create_dir(&path).await { return (-e) as u8; }
+    match fs::try_exists(&a).await { Ok(false) => {}, _ => return 3 }
+    if let Err(_) = fs::create_new(&a, b"abc", 3).await { return 4; }
+    match fs::create_new(&a, b"bad", 3).await { Err(-17) => {}, _ => return 5 }
+    if let Err(_) = fs::append(&a, b"def!", 3).await { return 6; }
+    let mut buf = [0u8; 6];
+    match fs::read(&a, &mut buf).await { Ok(6) => {}, _ => return 7 }
+    if buf[0] != b'a' || buf[5] != b'f' { return 8; }
+    match fs::read(&a, &mut [0u8; 5]).await { Err(-27) => {}, _ => return 9 }
+    match fs::write(&a, b"z", 2).await { Err(-22) => {}, _ => return 10 }
+    if let Err(_) = fs::hard_link(&a, &b).await { return 11; }
+    if let Err(_) = fs::remove_file(&a).await { return 12; }
+    if let Err(_) = fs::rename(&b, &a).await { return 13; }
+    if let Err(_) = fs::symlink(&a, &b).await { return 14; }
+    match fs::try_exists(&b).await { Ok(true) => {}, _ => return 15 }
+    let bytes = [b'X'; 8193];
+    if let Err(_) = fs::write(&a, &bytes, 8193).await { return 16; }
+    let mut big = [0u8; 8194];
+    match fs::read(&b, &mut big).await { Ok(8193) => {}, _ => return 17 }
+    if big[8192] != b'X' || big[8193] != 0 { return 18; }
+    if let Err(_) = fs::write(&a, b"", 0).await { return 19; }
+    match fs::read(&a, &mut []).await { Ok(0) => {}, _ => return 20 }
+    if let Err(_) = fs::remove_file(&a).await { return 21; }
+    match fs::try_exists(&b).await { Ok(false) => {}, _ => return 22 }
+    if let Err(_) = fs::remove_file(&b).await { return 23; }
+    if let Err(_) = fs::remove_dir(&path).await { return 24; }
+    match fs::try_exists(b"a\0b").await { Err(-22) => {}, _ => return 25 }
+    0
+}
+
+fn main() -> u8 {
+    match rokio::block_on(rokio::time::timeout(5000, exercise())) {
+        Ok(Ok(n)) => n, _ => 26,
+    }
+}

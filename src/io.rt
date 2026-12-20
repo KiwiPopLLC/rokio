@@ -1,6 +1,10 @@
 //! Async byte I/O on borrowed arrays. The driver supports one wait per task.
 //! A pending poll must either register its wait or request another turn.
 
+mod numeric;
+pub use numeric::{ReadNumber, WriteNumber};
+mod buffer;
+pub use buffer::{BufReader, BufWriter, FillBuf};
 mod ext;
 pub use ext::{ReadExact, Write, Flush, Shutdown, copy};
 mod util;
@@ -42,39 +46,112 @@ pub trait AsyncWrite {
     }
 }
 
-pub trait AsyncReadExt: AsyncRead {
-    fn read<'a, const N: usize>(&'a mut self, buf: &'a mut [u8; N]) -> Read<'a, Self, N> {
-        Read { reader: self, buf }
-    }
+macro_rules! numeric_read {
+    ($($method:ident $ty:ty, $conv:ident, $size:expr, $little:expr;)+) => {
+        pub trait AsyncReadExt: AsyncRead {
+            fn read<'a, const N: usize>(&'a mut self, buf: &'a mut [u8; N]) -> Read<'a, Self, N> {
+                Read { reader: self, buf }
+            }
 
-    /// Fill the whole array. A canceled or failed read can leave a partial prefix.
-    fn read_exact<'a, const N: usize>(&'a mut self, buf: &'a mut [u8; N]) -> ReadExact<'a, Self, N> {
-        ReadExact { reader: self, buf, filled: 0 }
-    }
+            /// Fill the whole array. A canceled or failed read can leave a partial prefix.
+            fn read_exact<'a, const N: usize>(&'a mut self, buf: &'a mut [u8; N]) -> ReadExact<'a, Self, N> {
+                ReadExact { reader: self, buf, filled: 0 }
+            }
 
-    fn take(self, limit: u64) -> Take<Self> { Take { inner: self, left: limit } }
+            fn take(self, limit: u64) -> Take<Self> { Take { inner: self, left: limit } }
 
-    fn chain<R: AsyncRead>(self, next: R) -> Chain<Self, R> {
-        Chain { first: self, second: next, done: false }
-    }
+            fn chain<R: AsyncRead>(self, next: R) -> Chain<Self, R> {
+                Chain { first: self, second: next, done: false }
+            }
+
+            $(
+                fn $method(&mut self) -> ReadNumber<'_, Self, $ty> {
+                    numeric::read(self, $size, $little, numeric::$conv)
+                }
+            )+
+        }
+    };
+}
+
+numeric_read! {
+    read_u8 u8, u8_value, 1, false;
+    read_i8 i8, i8_value, 1, false;
+    read_u16 u16, u16_value, 2, false;
+    read_u16_le u16, u16_value, 2, true;
+    read_i16 i16, i16_value, 2, false;
+    read_i16_le i16, i16_value, 2, true;
+    read_u32 u32, u32_value, 4, false;
+    read_u32_le u32, u32_value, 4, true;
+    read_i32 i32, i32_value, 4, false;
+    read_i32_le i32, i32_value, 4, true;
+    read_u64 u64, u64_value, 8, false;
+    read_u64_le u64, u64_value, 8, true;
+    read_i64 i64, i64_value, 8, false;
+    read_i64_le i64, i64_value, 8, true;
+    read_u128 u128, u128_value, 16, false;
+    read_u128_le u128, u128_value, 16, true;
+    read_i128 i128, i128_value, 16, false;
+    read_i128_le i128, i128_value, 16, true;
+    read_f32 f32, f32_value, 4, false;
+    read_f32_le f32, f32_value, 4, true;
+    read_f64 f64, f64_value, 8, false;
+    read_f64_le f64, f64_value, 8, true;
 }
 
 impl<R: AsyncRead> AsyncReadExt for R {}
 
-pub trait AsyncWriteExt: AsyncWrite {
-    fn write<'a, const N: usize>(&'a mut self, buf: &'a [u8; N], len: usize) -> Write<'a, Self, N> {
-        Write { writer: self, buf, len }
-    }
+macro_rules! numeric_write {
+    ($($method:ident $ty:ty, $conv:ident, $size:expr, $little:expr;)+) => {
+        pub trait AsyncWriteExt: AsyncWrite {
+            fn write<'a, const N: usize>(&'a mut self, buf: &'a [u8; N], len: usize) -> Write<'a, Self, N> {
+                Write { writer: self, buf, len }
+            }
 
-    fn flush(&mut self) -> Flush<'_, Self> { Flush { writer: self } }
+            fn flush(&mut self) -> Flush<'_, Self> { Flush { writer: self } }
 
-    fn shutdown(&mut self) -> Shutdown<'_, Self> { Shutdown { writer: self } }
+            fn shutdown(&mut self) -> Shutdown<'_, Self> { Shutdown { writer: self } }
 
-    /// Send the first len bytes. Cancellation can leave a prefix already sent.
-    fn write_all<'a, const N: usize>(&'a mut self, buf: &'a [u8; N], len: usize)
-        -> WriteAll<'a, Self, N> {
-        WriteAll { writer: self, buf, len, sent: 0 }
-    }
+            /// Send the first len bytes. Cancellation can leave a prefix already sent.
+            fn write_all<'a, const N: usize>(&'a mut self, buf: &'a [u8; N], len: usize)
+                -> WriteAll<'a, Self, N> {
+                WriteAll { writer: self, buf, len, sent: 0 }
+            }
+
+            $(
+                fn $method(&mut self, value: $ty) -> WriteNumber<'_, Self> {
+                    numeric::write(self, numeric_write!(@bits $conv, value), $size, $little)
+                }
+            )+
+        }
+    };
+    (@bits unsigned, $value:ident) => { $value as u128 };
+    (@bits signed, $value:ident) => { numeric::signed($value as i128) };
+    (@bits float, $value:ident) => { $value.to_bits() as u128 };
+}
+
+numeric_write! {
+    write_u8 u8, unsigned, 1, false;
+    write_i8 i8, signed, 1, false;
+    write_u16 u16, unsigned, 2, false;
+    write_u16_le u16, unsigned, 2, true;
+    write_i16 i16, signed, 2, false;
+    write_i16_le i16, signed, 2, true;
+    write_u32 u32, unsigned, 4, false;
+    write_u32_le u32, unsigned, 4, true;
+    write_i32 i32, signed, 4, false;
+    write_i32_le i32, signed, 4, true;
+    write_u64 u64, unsigned, 8, false;
+    write_u64_le u64, unsigned, 8, true;
+    write_i64 i64, signed, 8, false;
+    write_i64_le i64, signed, 8, true;
+    write_u128 u128, unsigned, 16, false;
+    write_u128_le u128, unsigned, 16, true;
+    write_i128 i128, signed, 16, false;
+    write_i128_le i128, signed, 16, true;
+    write_f32 f32, float, 4, false;
+    write_f32_le f32, float, 4, true;
+    write_f64 f64, float, 8, false;
+    write_f64_le f64, float, 8, true;
 }
 
 impl<W: AsyncWrite> AsyncWriteExt for W {}

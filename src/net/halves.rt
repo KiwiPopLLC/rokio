@@ -1,0 +1,75 @@
+//! One reader and one writer. Borrowed halves release the borrow without
+//! shutdown. Owned halves can live in separate tasks.
+use super::{Socket, TcpStream, UnixStream};
+use crate::io::{AsyncRead, AsyncWrite};
+
+#[derive(Drop)]
+pub struct ReadHalf<'a> { socket: &'a Socket }
+#[derive(Drop)]
+pub struct WriteHalf<'a> { socket: &'a Socket }
+#[derive(Drop)]
+pub struct OwnedReadHalf { socket: Socket }
+pub struct OwnedWriteHalf { socket: Socket }
+
+impl Drop for OwnedWriteHalf {
+    fn drop(&mut self) {
+        // The read half may still be open. Deliver EOF to the peer now.
+        unsafe { os::shutdown(self.socket.fd, 1); }
+    }
+}
+
+impl TcpStream {
+    pub fn split(&mut self) -> (ReadHalf<'_>, WriteHalf<'_>) {
+        (ReadHalf { socket: &self.socket }, WriteHalf { socket: &self.socket })
+    }
+
+    pub fn into_split(self) -> Result<(OwnedReadHalf, OwnedWriteHalf), isize> {
+        // Two independent descriptor lifetimes on one open file description.
+        let n = unsafe { os::fcntl_dupfd_cloexec(self.socket.fd, 1030, 0) };
+        if n < 0 { return Err(n); }
+        Ok((OwnedReadHalf { socket: self.socket }, OwnedWriteHalf { socket: Socket { fd: n as u32 } }))
+    }
+}
+
+impl UnixStream {
+    pub fn split(&mut self) -> (ReadHalf<'_>, WriteHalf<'_>) { self.inner.split() }
+    pub fn into_split(self) -> Result<(OwnedReadHalf, OwnedWriteHalf), isize> { self.inner.into_split() }
+}
+
+macro_rules! reader {
+    ($name:ident $(<$a:lifetime>)? $(, $inner:ident)?) => {
+        impl $(<$a>)? AsyncRead for $name $(<$a>)? {
+            fn poll_read<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; N])
+                -> Poll<Result<usize, isize>> {
+                self.poll_read_range(cx, buf, 0, N)
+            }
+            fn poll_read_range<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; N],
+                                               offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+                self$(.$inner)?.socket.poll_read_range(cx, buf, offset, len)
+            }
+        }
+    };
+}
+
+macro_rules! writer {
+    ($name:ident $(<$a:lifetime>)? $(, $inner:ident)?) => {
+        impl $(<$a>)? AsyncWrite for $name $(<$a>)? {
+            fn poll_write<const N: usize>(&mut self, cx: &mut Context<'_>, buf: &[u8; N],
+                                          offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+                self$(.$inner)?.socket.poll_write(cx, buf, offset, len)
+            }
+            fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+                self$(.$inner)?.socket.poll_shutdown(cx)
+            }
+        }
+    };
+}
+
+reader!(TcpStream);
+writer!(TcpStream);
+reader!(UnixStream, inner);
+writer!(UnixStream, inner);
+reader!(ReadHalf<'a>);
+writer!(WriteHalf<'a>);
+reader!(OwnedReadHalf);
+writer!(OwnedWriteHalf);

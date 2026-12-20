@@ -1,5 +1,5 @@
 //! Bounded multi-producer, single-consumer channels.
-use core::{UnsafeCell, Copy};
+use core::{UnsafeCell, Option};
 use super::shared::Shared;
 use super::{Semaphore, SemaphorePermit, TryAcquireError, AcquireError};
 
@@ -15,16 +15,15 @@ pub mod error {
 }
 use error::{SendError, TrySendError, TryRecvError, RecvError};
 
-#[derive(Copy, Drop)]
-enum Entry<T> { Empty, Value(T) }
-
 #[derive(Drop)]
 struct Ring<T, const N: usize> {
-    entries: [Entry<T>; N],
+    entries: [Option<T>; N],
     head: usize,
     len: usize,
     senders: usize,
     closed: bool,
+    discarded: bool,
+    reserved: usize,
 }
 
 #[derive(Drop)]
@@ -32,6 +31,7 @@ struct Channel<T, const N: usize> {
     ring: UnsafeCell<Ring<T, N>>,
     spaces: Semaphore,
     items: Semaphore,
+    closed: super::Notify,
 }
 
 #[derive(Drop)]
@@ -42,11 +42,11 @@ impl<T, const N: usize> Storage<T, N> {
 }
 
 pub struct Sender<'a, T, const N: usize> { channel: Shared<'a, Channel<T, N>> }
-pub struct Receiver<'a, T, const N: usize> { channel: Shared<'a, Channel<T, N>> }
+pub struct Receiver<'a, T: Drop, const N: usize> { channel: Shared<'a, Channel<T, N>> }
 
 /// The array and both event descriptors stay in storage until reuse or drop.
 /// The endpoint lifetimes prevent reinitialization while either is live.
-pub fn channel<'a, T: Copy + Drop, const N: usize>(storage: &'a mut Storage<T, N>)
+pub fn channel<'a, T: Drop, const N: usize>(storage: &'a mut Storage<T, N>)
     -> Result<(Sender<'a, T, N>, Receiver<'a, T, N>), isize> {
     storage.channel = match create::<T, N>() { Ok(c) => Ok(c), Err(e) => return Err(e) };
     match &storage.channel {
@@ -55,20 +55,33 @@ pub fn channel<'a, T: Copy + Drop, const N: usize>(storage: &'a mut Storage<T, N
     }
 }
 
-fn create<T: Copy + Drop, const N: usize>() -> Result<Channel<T, N>, isize> {
+fn create<T: Drop, const N: usize>() -> Result<Channel<T, N>, isize> {
     if N == 0 { return Err(-22); }
     let spaces = match Semaphore::new(N) { Ok(s) => s, Err(e) => return Err(e) };
     let items = match Semaphore::new(0) { Ok(s) => s, Err(e) => return Err(e) };
-    let ring = Ring { entries: [Entry::Empty; N], head: 0, len: 0, senders: 1, closed: false };
-    Ok(Channel { ring: UnsafeCell::new(ring), spaces, items })
+    let ring = Ring { entries: core::mem::empty_slots(), head: 0, len: 0, senders: 1, closed: false, discarded: false, reserved: 0 };
+    Ok(Channel { ring: UnsafeCell::new(ring), spaces, items, closed: super::Notify::new() })
 }
 
 /// A shared allocation keeps the channel alive across spawned tasks.
-pub fn owned_channel<T: Copy + Drop + 'static, const N: usize>()
+pub fn owned_channel<T: Drop + 'static, const N: usize>()
     -> Result<(Sender<'static, T, N>, Receiver<'static, T, N>), isize> {
     let inner = match create::<T, N>() { Ok(v) => v, Err(e) => return Err(e) };
     let channel = match Shared::owned(inner) { Ok(c) => c, Err(e) => return Err(e) };
     Ok((Sender { channel: channel.clone() }, Receiver { channel }))
+}
+
+// Avoid forming head + offset until the sum is known to fit.
+#[total]
+fn advance(head: usize, offset: usize, capacity: usize) -> usize
+    requires { head < capacity }
+    requires { offset ≤ capacity }
+    ensures { result < capacity }
+    ensures { head + offset < capacity → result ≡ head + offset }
+    ensures { capacity ≤ head + offset → result + capacity ≡ head + offset }
+{
+    let remaining = capacity - head;
+    if offset < remaining { head + offset } else { offset - remaining }
 }
 
 // Ring accesses run synchronously on the one driver thread. They never
@@ -76,28 +89,30 @@ pub fn owned_channel<T: Copy + Drop + 'static, const N: usize>()
 impl<T, const N: usize> Channel<T, N> {
     fn close(&self) {
         let ring = unsafe { &mut *self.ring.get() };
+        if ring.closed { return; }
         ring.closed = true;
+        let _ = self.closed.notify_waiters();
         self.spaces.close();
-        if ring.len == 0 { self.items.close(); }
+        if ring.len == 0 && ring.reserved == 0 { self.items.close(); }
     }
 
     fn pop(&self, permit: SemaphorePermit<'_>) -> Result<T, isize> {
         let ring = unsafe { &mut *self.ring.get() };
         if ring.len == 0 { return Err(-22); }
-        let slot = core::mem::replace(&mut ring.entries[ring.head], Entry::Empty);
-        let value = match slot { Entry::Value(v) => v, _ => return Err(-22) };
-        ring.head = (ring.head + 1) % N;
+        let slot = core::mem::replace(&mut ring.entries[ring.head], Option::None);
+        let value = match slot { Option::Some(v) => v, _ => return Err(-22) };
+        ring.head = advance(ring.head, 1, N);
         ring.len -= 1;
         permit.forget();
         self.spaces.add_permits(1);
-        if ring.len == 0 && (ring.closed || ring.senders == 0) { self.items.close(); }
+        if ring.len == 0 && ring.reserved == 0 && (ring.closed || ring.senders == 0) { self.items.close(); }
         Ok(value)
     }
 
     fn push(&self, value: T, permit: SemaphorePermit<'_>) where T: Drop {
         let ring = unsafe { &mut *self.ring.get() };
-        let index = (ring.head + ring.len) % N;
-        ring.entries[index] = Entry::Value(value);
+        let index = advance(ring.head, ring.len, N);
+        ring.entries[index] = Option::Some(value);
         ring.len += 1;
         permit.forget();
         self.items.add_permits(1);
@@ -114,6 +129,35 @@ impl<'a, T, const N: usize> Sender<'a, T, N> {
     pub fn is_closed(&self) -> bool { self.channel.spaces.is_closed() }
     pub fn capacity(&self) -> usize { self.channel.spaces.available_permits() }
     pub fn max_capacity(&self) -> usize { N }
+
+    pub fn strong_count(&self) -> usize { unsafe { (*self.channel.ring.get()).senders } }
+
+    pub fn same_channel(&self, other: &Sender<'_, T, N>) -> bool {
+        core::mem::addr(self.channel.ring.get()) == core::mem::addr(other.channel.ring.get())
+    }
+
+    pub async fn closed(&self) -> Result<(), isize> {
+        if self.is_closed() { return Ok(()); }
+        self.channel.closed.notified().await
+    }
+
+    pub fn try_reserve(&self) -> Result<Permit<'_, T, N>, TrySendError<()>> {
+        match self.channel.spaces.try_acquire() {
+            Ok(space) => Ok(Permit::new(&*self.channel, space)),
+            Err(TryAcquireError::NoPermits) => Err(TrySendError::Full(())),
+            Err(TryAcquireError::Closed) => Err(TrySendError::Closed(())),
+            Err(TryAcquireError::Io(code)) => Err(TrySendError::Io((), code)),
+        }
+    }
+
+    pub async fn reserve(&self) -> Result<Permit<'_, T, N>, SendError<()>> {
+        match self.channel.spaces.acquire().await {
+            Ok(space) => Ok(Permit::new(&*self.channel, space)),
+            Err(AcquireError::Closed) => Err(SendError::Closed(())),
+            Err(AcquireError::Capacity) => Err(SendError::Capacity(())),
+            Err(AcquireError::Io(code)) => Err(SendError::Io((), code)),
+        }
+    }
 
     pub fn try_send(&self, value: T) -> Result<(), TrySendError<T>> where T: Drop {
         match self.channel.spaces.try_acquire() {
@@ -142,7 +186,7 @@ impl<'a, T, const N: usize> Drop for Sender<'a, T, N> {
     }
 }
 
-impl<'a, T, const N: usize> Receiver<'a, T, N> {
+impl<'a, T: Drop, const N: usize> Receiver<'a, T, N> {
     pub fn close(&mut self) { self.channel.close(); }
     pub fn is_closed(&self) -> bool {
         let ring = unsafe { &*self.channel.ring.get() };
@@ -162,6 +206,28 @@ impl<'a, T, const N: usize> Receiver<'a, T, N> {
         }
     }
 
+    /// Fill up to limit slots. Only the first item can suspend. A zero
+    /// return for a positive limit means the channel has drained and closed.
+    pub async fn recv_many<const M: usize>(&mut self, out: &mut [Option<T>; M], limit: usize)
+        -> Result<usize, isize> {
+        if limit > M { return Err(-22); }
+        if limit == 0 { return Ok(0); }
+        out[0] = match self.recv().await {
+            Ok(value) => Option::Some(value),
+            Err(RecvError::Disconnected) => return Ok(0),
+            Err(RecvError::Io(e)) => return Err(e),
+        };
+        let mut n = 1usize;
+        while n < limit {
+            match self.try_recv() {
+                Ok(value) => out[n] = Option::Some(value),
+                Err(_) => break,
+            }
+            n += 1;
+        }
+        Ok(n)
+    }
+
     pub async fn recv(&mut self) -> Result<T, RecvError> {
         match self.channel.items.acquire().await {
             Ok(p) => match self.channel.pop(p) { Ok(v) => Ok(v), Err(e) => Err(RecvError::Io(e)) },
@@ -172,6 +238,44 @@ impl<'a, T, const N: usize> Receiver<'a, T, N> {
     }
 }
 
-impl<'a, T, const N: usize> Drop for Receiver<'a, T, N> {
-    fn drop(&mut self) { self.channel.close(); }
+impl<'a, T: Drop, const N: usize> Drop for Receiver<'a, T, N> {
+    fn drop(&mut self) {
+        self.channel.close();
+        unsafe { (*self.channel.ring.get()).discarded = true; }
+        // A payload destructor may access another endpoint. Move each value
+        // out through try_recv so its drop runs after the ring borrow ends.
+        while let Ok(_) = self.try_recv() {}
+    }
+}
+
+// A held reservation keeps the receive side open after Receiver::close.
+// Sending consumes space before this guard runs. Dropping returns space.
+struct Reservation<'a, T, const N: usize> { channel: &'a Channel<T, N> }
+
+impl<'a, T, const N: usize> Drop for Reservation<'a, T, N> {
+    fn drop(&mut self) {
+        let ring = unsafe { &mut *self.channel.ring.get() };
+        ring.reserved -= 1;
+        if ring.closed && ring.reserved == 0 && ring.len == 0 { self.channel.items.close(); }
+    }
+}
+
+#[derive(Drop)]
+pub struct Permit<'a, T, const N: usize> {
+    reservation: Reservation<'a, T, N>,
+    space: SemaphorePermit<'a>,
+}
+
+impl<'a, T, const N: usize> Permit<'a, T, N> {
+    fn new(channel: &'a Channel<T, N>, space: SemaphorePermit<'a>) -> Self {
+        unsafe { (*channel.ring.get()).reserved += 1; }
+        Permit { reservation: Reservation { channel }, space }
+    }
+
+    pub fn send(self, value: T) where T: Drop {
+        let Permit { reservation, space } = self;
+        if !unsafe { (*reservation.channel.ring.get()).discarded } {
+            reservation.channel.push(value, space);
+        }
+    }
 }

@@ -202,6 +202,22 @@ detaches the worker. The worker may finish after the runtime exits.
 including Rokio tasks, channels, locks or the runtime. Pass owned numeric
 values. Use `MultiThread` for jobs that need their own async driver.
 
+### Filesystem operations
+
+`fs::read(path, &mut bytes).await` returns the number of bytes in a whole
+file. A file larger than the array returns `-EFBIG`. Use
+`fs::write(path, &bytes, len)` to create or truncate, `append` to extend,
+and `create_new` for exclusive creation. Also available are `try_exists`,
+`create_dir`, `remove_dir`, `remove_file`, `rename`, `hard_link` and
+`symlink`. Each path is a byte array of up to 4,095 bytes without NUL.
+
+Each call starts a dedicated thread with its own inputs and a Unix socket
+pair for the result. Limit concurrent calls and keep buffers small enough
+for the async task's stack. Canceling the future closes the receiving
+socket. A launched job can finish after cancellation, including modifications
+to files. Use these helpers for regular files in trusted directories.
+Successful writes do not imply durable storage.
+
 ### Inline concurrency
 
 ```rattle
@@ -216,12 +232,12 @@ async fn incoming(first: &TcpListener, second: &TcpListener) -> bool {
 }
 ```
 
-- `rokio::join!(a, b)` polls two futures in declaration order. Each result
-  stays in the task while the other branch finishes. The pair is returned
+- `rokio::join!(a, b, ...)` polls the futures in declaration order. Each result
+  stays in the task while the other branch finishes. The tuple is returned
   in argument order. Completed frames drop in place.
-- `rokio::try_join!(a, b)` accepts two results with the same error type.
+- `rokio::try_join!(a, b, ...)` accepts results with the same error type.
   The first observed error cancels the other branch and drops cached values.
-- `rokio::select!` accepts two branches with identifiers or `_`. It uses
+- `rokio::select!` accepts two or more branches with identifiers or `_`. It uses
   a clock sample to pick the first poll order. `biased;` always starts with
   the first branch. There is no starvation guarantee. Losing futures drop
   before the handler runs. A partial I/O operation may already have side effects.
@@ -231,8 +247,9 @@ These macros await inline. To compose a future before awaiting it, use
 `future::select(a, b, biased)`. Selection returns `future::Either`.
 A combined wait supports up to 16 distinct descriptors and the earliest
 live deadline. Exceeding that limit returns `-28` from the runtime.
-Two-branch syntax, fixed join order and a single driver thread are current
-limits. Guards and refutable patterns are unsupported.
+Macros compose pairs recursively on one driver. Selection without
+`biased;` samples each pair separately, so the probability of winning
+can differ by position. Guards and refutable patterns are unsupported.
 
 ### Synchronization
 
@@ -267,6 +284,31 @@ acquisitions or a full queue yield `AcquireError::Capacity`. The
 [tests](tests/sync/main.rt) exercise closing, cancellation at the queue
 head, permit accounting, mutual exclusion across yields and writer order.
 
+### Notifications and barriers
+
+`sync::Notify::new()` creates a single-driver notifier. Await
+`notify.notified()` for `Result<(), isize>`. Use `notify_one()` for the
+oldest registered waiter and `notify_last()` for the newest. When none
+are waiting, repeated single wakes store one permit. Dropping a waiter
+with an assigned single wake forwards it. `notify_waiters()` broadcasts
+to all existing futures, even before their first poll, and stores no
+new permit. Each send returns a signed OS error on failure.
+
+Call `enable()` on a mutable notification future to register before
+checking shared state. `Ok(true)` means the wake has already been
+consumed. Up to 16 registered futures hold one eventfd each until they
+complete or are canceled. An additional registration returns `-28`.
+
+`sync::Barrier::new(n)` supports up to 16 participants on one driver.
+Zero acts as one. Await `wait()` and check `is_leader()` on the successful
+result. The last arrival releases the group and leads that round.
+Canceling a pending arrival withdraws it. The next round starts
+immediately. See the [synchronization tests](tests/sync/notify.rt).
+
+The focused theorem and typing checks for `sync-notify-position` and
+`sync-notify-participants` cover scan direction, index bounds and the
+zero-participant rule. Wake delivery and cancellation are tested separately.
+
 ### Channels
 
 Use `channel` for caller-owned storage in all four channel families. A channel borrows
@@ -286,7 +328,7 @@ async fn deliver() -> bool {
 }
 ```
 
-- `sync::mpsc` uses a fixed ring of copyable values. Clone a sender to
+- `sync::mpsc` uses a fixed ring of owned values, including non-copyable payloads. Clone a sender to
   add a producer. `send` waits for space and `try_send` returns the value
   on failure. `recv` waits for an item and `try_recv` reports `Empty`
   when senders are still live. On `close`, new sends fail and blocked
@@ -294,6 +336,13 @@ async fn deliver() -> bool {
   reads report `Disconnected`. Dropping the last sender also lets the
   receiver drain. Cancellation while waiting drops a pending send's
   value and leaves an unread message in place for a pending receive.
+- `reserve().await` and `try_reserve()` return a borrowed permit. Dropping
+  it releases the slot. `permit.send(value)` commits without waiting, even
+  after an explicit receiver close. The receiver waits for held permits
+  before reporting disconnection. Dropping it releases buffered values.
+  Use `recv_many(&mut slots, limit)` to wait for one message and then take
+  available messages up to the limit. It overwrites the returned prefix.
+  Senders can await `closed()` and inspect `strong_count` and `same_channel`.
 - `sync::oneshot` transports one owned value, including non-copyable
   values with a destructor. Use `oneshot::Storage::<T>::new()` and
   `oneshot::channel(&mut storage)`. `send(value)` consumes the sender
@@ -416,7 +465,34 @@ on the write half. `io::copy` uses an 8 KiB buffer, yields between chunks,
 and flushes at EOF. Canceling a copy can lose buffered bytes. `io::empty`,
 `repeat` and `sink` supply in-memory sources and a discard writer.
 
+### Buffered and numeric I/O
+
+Wrap a stream with `io::BufReader::<_, 4096>::new(stream)`. Await
+`fill_buf()` for the available count, inspect the half-open range
+returned by `buffer()` as `(data, start, end)`, then call `consume(n)`.
+Zero available bytes after a successful fill means EOF. A zero-capacity
+reader forwards ordinary reads and returns `-22` from `fill_buf`.
+
+`read_until(delimiter, &mut out, &mut used)` appends through the delimiter
+and returns the number appended. `read_line` uses LF and returns raw bytes.
+Both preserve the count on cancellation and leave the first byte beyond
+a full destination unread on `-28`. Use `skip_until` to discard bytes.
+With `io::BufWriter<W, B>`, await `flush` or `shutdown` before extracting
+the stream. A canceled flush retains the unsent suffix for retry. Dropping
+either wrapper or calling `into_inner` discards any buffered data.
+
+`AsyncReadExt` and `AsyncWriteExt` cover signed and unsigned 8 through
+128-bit integers and IEEE f32 and f64. Multi-byte methods use big endian
+by default. Pair `write_i32_le` with `read_i32_le` for little endian.
+Canceling a numeric operation can consume or send part of the value.
+See the [short I/O and cancellation tests](tests/io/buffered.rt).
+
 ### Sockets
+
+`SocketAddr::parse(b"[fe80::1%2]:5432")` accepts bracketed IPv6 with an
+optional numeric scope or an IPv4 address with a port. Use
+`SocketAddr::parse_ip(&bytes, len, port)` for a bare address, including
+IPv4-mapped IPv6. Errors report a byte offset. Neither method does DNS.
 
 `TcpStream` and `UdpSocket` expose `peer_addr`, `readable`, `writable`
 and `peek`. Readiness is a hint. The next operation can still return
@@ -429,6 +505,21 @@ A short receive buffer discards the excess unless the call peeks.
 Use `peek_from` to inspect the sender before consuming a message.
 See the [socket tests](tests/sockets/main.rt) for examples of changing
 TTL, TCP_NODELAY, reuse and buffer settings before or after binding.
+
+### Unix sockets and stream halves
+
+`UnixListener::bind(path)`, `UnixStream::connect(path).await` and
+`UnixDatagram::bind(path)` take byte arrays. A leading zero selects a
+Linux abstract name up to 108 bytes including that zero. Pathnames take
+up to 107 bytes without a terminator. The caller removes filesystem
+entries. A full stream backlog can return `-EAGAIN`. Use `pair()` on
+either stream or datagram sockets for unnamed local communication.
+See the [socket tests](tests/sockets/unix.rt) for address handling and cancellation.
+
+TCP and Unix streams support borrowed `split()` and owned `into_split()`.
+The owned form duplicates a descriptor and can fail. Dropping the owned
+writer shuts down the write side while the reader can still receive.
+Borrowed halves leave the stream open when their borrows end.
 
 ## Clocks and deadlines
 
@@ -502,9 +593,10 @@ Set `manifest` to the desired test file before building.
 | [crates-time](crates-time) | Intervals, nested deadlines and shared acceptors |
 | [crates-owned](crates-owned) | Spawned producers and consumers, shutdown and owned channel cleanup |
 | [crates-channels](crates-channels) | Bounded queues, one-shot ownership, watch updates, broadcast lag and closure |
-| [crates-sync](crates-sync) | Semaphore queues and scoped lock guards |
+| [crates-sync](crates-sync) | Notification order, barrier reuse, semaphore queues and scoped lock guards |
 | [crates-join](crates-join) | Inline joins, error propagation, polling order and owned result cleanup |
 | [crates-select](crates-select) | Simultaneous socket waits, deadlines and reuse of canceled acceptors |
+| [crates-fs](crates-fs) | Whole-file reads, limits, creation, truncation, links and removal in a temporary directory |
 | [crates-io](crates-io) | Partial reads and writes, EOF, flush, shutdown, adapters and copy |
 | [crates-net](crates-net) | Generic I/O, TCP acceptance and refusal |
 | [crates-workers](crates-workers) | Stealing while a driver is blocked, pinned children, queue draining and 1–16 workers |

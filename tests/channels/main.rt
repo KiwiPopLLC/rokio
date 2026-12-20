@@ -64,6 +64,7 @@ async fn drain() -> u8 {
 }
 
 fn main() -> u8 {
+    match rokio::block_on(timeout(2000, reservations())) { Ok(Ok(0)) => {}, Ok(Ok(n)) => return n, _ => return 51 }
     let code = broadcast::run();
     if code != 0 { return code; }
     let code = watch::run();
@@ -83,4 +84,44 @@ fn main() -> u8 {
         Ok(Ok(0)) => {}, Ok(Ok(n)) => return n, _ => return 23,
     }
     match rokio::block_on(timeout(2000, drain())) { Ok(Ok(n)) => n, _ => 24 }
+}
+
+async fn reservations() -> u8 {
+    use rokio::sync::{mpsc, oneshot};
+    use core::Option::{Some, None};
+    let (tx, mut rx) = match mpsc::owned_channel::<oneshot::Sender<'static, u32>, 2>() {
+        Ok(pair) => pair, _ => return 31,
+    };
+    let other = tx.clone();
+    if tx.strong_count() != 2 || !tx.same_channel(&other) { return 32; }
+    let permit = match tx.reserve().await { Ok(p) => p, _ => return 33 };
+    {
+        let _held = match tx.try_reserve() { Ok(p) => p, _ => return 34 };
+        if tx.capacity() != 0 { return 35; }
+        if let Ok(_) = timeout(2, tx.reserve()).await { return 36; }
+    }
+    if tx.capacity() != 1 { return 37; }
+    rx.close();
+    if let Err(_) = tx.closed().await { return 38; }
+    if let Ok(_) = timeout(2, rx.recv()).await { return 39; }
+    let (answer, response) = match oneshot::owned_channel::<u32>() { Ok(p) => p, _ => return 40 };
+    permit.send(answer);
+    let mut buf = [None, None];
+    match rx.recv_many(&mut buf, 2).await { Ok(1) => {}, _ => return 41 }
+    match core::mem::replace(&mut buf[0], None) {
+        Some(v) => if let Err(_) = v.send(99) { return 42; },
+        _ => return 43,
+    }
+    match response.await { Ok(99) => {}, _ => return 44 }
+    match rx.recv_many(&mut buf, 1).await { Ok(0) => {}, _ => return 45 }
+    let (second, reply) = match oneshot::owned_channel::<u32>() { Ok(p) => p, _ => return 46 };
+    let sender = {
+        let (tx, _rx) = match mpsc::owned_channel::<oneshot::Sender<'static, u32>, 1>() {
+            Ok(pair) => pair, _ => return 47,
+        };
+        if let Err(_) = tx.try_send(second) { return 48; }
+        tx
+    };
+    if !sender.is_closed() { return 49; }
+    match reply.await { Err(_) => 0, _ => 50 }
 }
