@@ -219,3 +219,6 @@ macro_rules! double {
 double!(rename, Rename);
 double!(hard_link, Link);
 double!(symlink, Symlink);
+
+mod file;
+pub use file::{File, OpenOptions, Metadata, metadata, symlink_metadata};

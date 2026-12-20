@@ -1,0 +1,420 @@
+//! A worker owns the file descriptor until close or loss of its control
+//! stream. The driver keeps the logical position and one operation in flight.
+use crate::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, SeekFrom};
+use crate::net::UnixStream;
+use core::mem;
+use super::Path;
+
+const IDLE: u8 = 0;
+const READ: u8 = 1;
+const WRITE: u8 = 2;
+const STAT: u8 = 3;
+const TRUNCATE: u8 = 4;
+const SYNC: u8 = 5;
+const DATA: u8 = 6;
+const CLOSE: u8 = 7;
+const LIMIT: u64 = 9223372036854775807;
+
+// Frames carry an operation, two little-endian words and a private 4 KiB
+// payload. Only the worker and driver endpoints can produce these frames.
+fn put(frame: &mut [u8; 4113], start: usize, mut value: u64)
+    requires { start ≤ 4105 }
+{
+    let mut i = 0usize;
+    while i < 8 { frame[start+i] = (value % 256) as u8; value >>= 8; i += 1; }
+}
+
+fn word(frame: &[u8; 4113], start: usize) -> u64
+    requires { start ≤ 4105 }
+{
+    let mut i = 0usize;
+    let mut n = 0u64;
+    while i < 8 {
+        n = (n << 8) | frame[start + (7 - i)] as u64;
+        i += 1;
+    }
+    n
+}
+
+#[total]
+fn chunk(len: usize) -> usize
+    ensures { result ≤ len }
+    ensures { result ≤ 4096 }
+    ensures { len ≤ 4096 → result ≡ len }
+    ensures { 4096 < len → result ≡ 4096 }
+{
+    if len > 4096 { 4096 } else { len }
+}
+
+#[derive(Copy, Drop)]
+pub struct Metadata { size: u64, mode: u32, inode: u64 }
+
+impl Metadata {
+    pub fn len(&self) -> u64 { self.size }
+    pub fn is_empty(&self) -> bool { self.size == 0 }
+    pub fn mode(&self) -> u32 { self.mode }
+    pub fn ino(&self) -> u64 { self.inode }
+    pub fn is_file(&self) -> bool { self.mode & 61440 == 32768 }
+    pub fn is_symlink(&self) -> bool { self.mode & 61440 == 40960 }
+    pub fn is_dir(&self) -> bool { self.mode & 61440 == 16384 }
+}
+
+#[derive(Drop)]
+pub struct OpenOptions {
+    read: bool, write: bool, append: bool, truncate: bool, create: bool, exclusive: bool,
+}
+
+impl OpenOptions {
+    pub fn new() -> Self {
+        OpenOptions { read: false, write: false, append: false, truncate: false, create: false, exclusive: false }
+    }
+    pub fn read(&mut self, yes: bool) -> &mut Self { self.read = yes; self }
+    pub fn write(&mut self, yes: bool) -> &mut Self { self.write = yes; self }
+    pub fn create(&mut self, yes: bool) -> &mut Self { self.create = yes; self }
+    pub fn create_new(&mut self, yes: bool) -> &mut Self { self.exclusive = yes; self }
+    pub fn truncate(&mut self, yes: bool) -> &mut Self { self.truncate = yes; self }
+    pub fn append(&mut self, yes: bool) -> &mut Self { self.append = yes; self }
+
+    fn flags(&self) -> Result<u32, isize> {
+        let writing = self.write || self.append;
+        if !writing && (!self.read || self.create || self.truncate || self.exclusive) { return Err(-22); }
+        if self.append && self.truncate && !self.exclusive { return Err(-22); }
+        let mut flags = if self.read { if writing { 2u32 } else { 0u32 } } else { 1u32 };
+        if self.append { flags |= 1024; }
+        if self.exclusive { flags |= 192; }
+        else {
+            if self.create { flags |= 64; }
+            if self.truncate { flags |= 512; }
+        }
+        Ok(flags)
+    }
+
+    pub async fn open<const N: usize>(&self, path: &[u8; N]) -> Result<File, isize> {
+        let flags = match self.flags() { Ok(v) => v, Err(e) => return Err(e) };
+        self.open_flags(path, flags).await
+    }
+
+    async fn open_flags<const N: usize>(&self, path: &[u8; N], flags: u32) -> Result<File, isize> {
+        let name = match Path::new(path) { Ok(p) => p, Err(e) => return Err(e) };
+        let (mut socket, reply) = match UnixStream::pair() { Ok(v) => v, Err(e) => return Err(e) };
+        // The mapping is page aligned, large enough for a single Launch.
+        let p = unsafe { mem::map_pages(pages()) } as *mut Launch;
+        if mem::addr(p) == 0 { return Err(-12); }
+        unsafe { mem::store(p, Launch { name, flags, reply }); }
+        if !unsafe { core::spawn_thread(worker, p, 0) } {
+            unsafe { release(p); }
+            return Err(-11);
+        }
+        match socket.read_i64().await {
+            Ok(0) => Ok(File { socket, frame: [0u8; 4113], sent: 0, received: 0,
+                pending: IDLE, pos: 0, failed: 0, readable: self.read, writable: self.write || self.append }),
+            Ok(e) => Err(e as isize), Err(e) => Err(e),
+        }
+    }
+}
+
+#[derive(Drop)]
+struct Launch { name: Path, flags: u32, reply: UnixStream }
+
+fn pages() -> usize { ((mem::size_of::<Launch>() + 4095) / 4096) * 4096 }
+
+unsafe fn release(p: *mut Launch) {
+    // Only the worker or the failed launch path owns this mapping.
+    unsafe { mem::drop_in_place(p); mem::unmap_pages(p as *mut u8, pages()); }
+}
+
+unsafe fn worker(p: *mut Launch) {
+    // No driver-side references to the mapping survive thread creation.
+    let _ = crate::block_on(serve(unsafe { &mut *p }));
+    unsafe { release(p); }
+}
+
+struct Descriptor { fd: u32, open: bool }
+impl Descriptor {
+    fn close(&mut self) -> isize {
+        self.open = false;
+        // Exactly one close, even if Linux reports a delayed I/O error.
+        unsafe { os::close(self.fd) }
+    }
+}
+impl Drop for Descriptor {
+    fn drop(&mut self) { if self.open { self.close(); } }
+}
+
+async fn serve(job: &mut Launch) {
+    let n = job.name.open(job.flags);
+    if n < 0 { let _ = job.reply.write_i64(n as i64).await; return; }
+    let mut file = Descriptor { fd: n as u32, open: true };
+    if let Err(_) = job.reply.write_i64(0).await { return; }
+    let mut frame = [0u8; 4113];
+    while file.open {
+        if let Err(_) = job.reply.read_exact(&mut frame).await { return; }
+        let result = if frame[0] == CLOSE { file.close() }
+            else { operate(file.fd, job.flags & 1024 != 0, &mut frame) };
+        frame[0] = if result < 0 { 1 } else { 0 };
+        put(&mut frame, 1, if result < 0 { (-result) as u64 } else { result as u64 });
+        if let Err(_) = job.reply.write_all(&frame, 4113).await { return; }
+    }
+}
+
+fn operate(fd: u32, append: bool, frame: &mut [u8; 4113]) -> isize {
+    let offset = word(frame, 1);
+    let len = word(frame, 9) as usize;
+    if len > 4096 || offset > LIMIT { return -22; }
+    let mut sent = 0usize;
+    loop {
+        // The frame is worker-local. The payload has room for up to 4096
+        // bytes, including the 144-byte Linux x86-64 stat structure.
+        let result = unsafe {
+            match frame[0] {
+                STAT => os::fstat(fd, &raw mut frame[17]),
+                TRUNCATE => os::ftruncate(fd, offset as usize),
+                SYNC => os::fsync(fd),
+                DATA => os::fdatasync(fd),
+                READ => os::pread64(fd, &raw mut frame[17], len, offset as usize),
+                WRITE => {
+                    if sent >= len { return -22; }
+                    if append { os::write(fd, &raw const frame[17+sent], len - sent) }
+                    else {
+                        if sent as u64 > LIMIT - offset { return -75; }
+                        os::pwrite64(fd, &raw const frame[17+sent], len - sent, offset as usize + sent)
+                    }
+                }
+                _ => return -22,
+            }
+        };
+        if result == -4 { continue; }
+        if frame[0] != WRITE || result < 0 { return result; }
+        if result == 0 || result as usize > len - sent { return -5; }
+        sent += result as usize;
+        if sent < len { continue; }
+        if append {
+            // O_APPEND places the write atomically. Obtain its actual end.
+            let end = unsafe { os::lseek(fd, 0, 1) };
+            if end < 0 { return end; }
+            put(frame, 9, end as u64);
+        } else { put(frame, 9, offset + sent as u64); }
+        return sent as isize;
+    }
+}
+
+#[derive(Drop)]
+pub struct File {
+    socket: UnixStream,
+    frame: [u8; 4113],
+    sent: usize,
+    received: usize,
+    pending: u8,
+    pos: u64,
+    failed: isize,
+    readable: bool,
+    writable: bool,
+}
+
+impl File {
+    pub fn options() -> OpenOptions { OpenOptions::new() }
+
+    pub async fn open<const N: usize>(name: &[u8; N]) -> Result<File, isize> {
+        let mut options = Self::options();
+        options.read(true).open(name).await
+    }
+    pub async fn create<const N: usize>(name: &[u8; N]) -> Result<File, isize> {
+        let mut options = Self::options();
+        options.write(true).create(true).truncate(true).open(name).await
+    }
+    pub async fn create_new<const N: usize>(name: &[u8; N]) -> Result<File, isize> {
+        let mut options = Self::options();
+        options.read(true).write(true).create_new(true).open(name).await
+    }
+
+    fn begin(&mut self, op: u8, arg: u64, len: usize) {
+        self.pending = op;
+        self.sent = 0;
+        self.received = 0;
+        self.frame[0] = op;
+        put(&mut self.frame, 1, arg);
+        put(&mut self.frame, 9, len as u64);
+    }
+
+    fn fail(&mut self, e: isize) -> Poll<Result<usize, isize>> {
+        self.failed = e;
+        Poll::Ready(Err(e))
+    }
+
+    // Keep both offsets on the handle so dropping any future mid-frame
+    // cannot cause a second request to consume the first one's reply.
+    fn drive(&mut self, cx: &mut Context<'_>) -> Poll<Result<usize, isize>> {
+        if self.failed != 0 { return Poll::Ready(Err(self.failed)); }
+        if self.pending == IDLE { return Poll::Ready(Ok(0)); }
+        if self.sent < 4113 {
+            let n = 4113 - self.sent;
+            match self.socket.poll_write(cx, &self.frame, self.sent, n) {
+                Poll::Ready(Ok(k)) => {
+                    if k == 0 || k > n { return self.fail(-32); }
+                    self.sent += k;
+                }
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(e)) => return self.fail(e),
+            }
+            // Yield after submission even when a very fast worker has
+            // already replied. Reads commit the offset only on delivery.
+            cx.wake_by_ref();
+            return Poll::Pending;
+        }
+        let n = 4113 - self.received;
+        match self.socket.poll_read_range(cx, &mut self.frame, self.received, n) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return self.fail(e),
+            Poll::Ready(Ok(k)) => {
+                if k == 0 || k > n { return self.fail(-32); }
+                self.received += k;
+            }
+        }
+        if self.received != 4113 { cx.wake_by_ref(); return Poll::Pending; }
+        let op = self.pending;
+        self.pending = IDLE;
+        let value = word(&self.frame, 1);
+        if self.frame[0] != 0 {
+            if value == 0 || value > 4095 { return self.fail(-5); }
+            return Poll::Ready(Err(-(value as isize)));
+        }
+        if value > 4096 { return self.fail(-5); }
+        if op == WRITE { self.pos = word(&self.frame, 9); }
+        Poll::Ready(Ok(value as usize))
+    }
+
+    async fn control(&mut self, op: u8, arg: u64) -> Result<(), isize> {
+        if let Err(e) = self.flush().await { return Err(e); }
+        self.begin(op, arg, 0);
+        self.flush().await
+    }
+
+    pub async fn sync_all(&mut self) -> Result<(), isize> { self.control(SYNC, 0).await }
+    pub async fn sync_data(&mut self) -> Result<(), isize> { self.control(DATA, 0).await }
+    pub async fn set_len(&mut self, size: u64) -> Result<(), isize> {
+        if size > LIMIT { return Err(-22); }
+        self.control(TRUNCATE, size).await
+    }
+
+    pub async fn metadata(&mut self) -> Result<Metadata, isize> {
+        if let Err(e) = self.control(STAT, 0).await { return Err(e); }
+        // Linux x86-64 struct stat starts at frame[17]. st_ino is at
+        // offset 8, st_mode at 24 and st_size at 48.
+        Ok(Metadata { size: word(&self.frame, 65), mode: (word(&self.frame, 41) & 4294967295) as u32,
+            inode: word(&self.frame, 25) })
+    }
+
+    pub async fn seek(&mut self, target: SeekFrom) -> Result<u64, isize> {
+        if let Err(e) = self.flush().await { return Err(e); }
+        let next = match target {
+            SeekFrom::Start(n) => if n > LIMIT { return Err(-22); } else { n },
+            SeekFrom::Current(n) => match shifted(self.pos, n) { Ok(v) => v, Err(e) => return Err(e) },
+            SeekFrom::End(n) => {
+                let m = match self.metadata().await { Ok(v) => v, Err(e) => return Err(e) };
+                match shifted(m.len(), n) { Ok(v) => v, Err(e) => return Err(e) }
+            }
+        };
+        self.pos = next;
+        Ok(next)
+    }
+
+    pub async fn stream_position(&mut self) -> Result<u64, isize> {
+        match self.flush().await { Ok(()) => Ok(self.pos), Err(e) => Err(e) }
+    }
+    pub async fn rewind(&mut self) -> Result<(), isize> {
+        match self.seek(SeekFrom::Start(0)).await { Ok(_) => Ok(()), Err(e) => Err(e) }
+    }
+    pub async fn close(mut self) -> Result<(), isize> { self.control(CLOSE, 0).await }
+}
+
+fn shifted(base: u64, delta: i64) -> Result<u64, isize> {
+    if base > LIMIT { return Err(-22); }
+    if delta < 0 {
+        let distance = (-(delta + 1)) as u64 + 1;
+        if distance > base { return Err(-22); }
+        Ok(base - distance)
+    } else {
+        if delta as u64 > LIMIT - base { return Err(-22); }
+        Ok(base + delta as u64)
+    }
+}
+
+impl AsyncRead for File {
+    fn poll_read<const N: usize>(&mut self, cx: &mut Context<'_>, out: &mut [u8; N])
+        -> Poll<Result<usize, isize>> {
+        self.poll_read_range(cx, out, 0, N)
+    }
+
+    fn poll_read_range<const N: usize>(&mut self, cx: &mut Context<'_>, out: &mut [u8; N],
+        offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+        if offset > N || len > N - offset { return Poll::Ready(Err(-22)); }
+        if len == 0 { return Poll::Ready(Ok(0)); }
+        if !self.readable { return Poll::Ready(Err(-9)); }
+        if self.pending != READ {
+            match self.poll_flush(cx) { Poll::Ready(Ok(())) => {}, Poll::Ready(Err(e)) => return Poll::Ready(Err(e)), _ => return Poll::Pending }
+            self.begin(READ, self.pos, chunk(len));
+        }
+        match self.drive(cx) {
+            Poll::Ready(Ok(n)) => {
+                // A retry can use a smaller buffer. pread leaves the
+                // descriptor cursor untouched, so the suffix can be reread.
+                let take = if n < len { n } else { len };
+                if take > 4096 || self.pos > LIMIT - take as u64 { return self.fail(-75); }
+                let mut i = 0usize;
+                while i < take { out[offset+i] = self.frame[17+i]; i += 1; }
+                self.pos += take as u64;
+                Poll::Ready(Ok(take))
+            }
+            other => other,
+        }
+    }
+}
+
+impl AsyncWrite for File {
+    fn poll_write<const N: usize>(&mut self, cx: &mut Context<'_>, bytes: &[u8; N],
+        offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+        if offset > N || len > N - offset { return Poll::Ready(Err(-22)); }
+        if len == 0 { return Poll::Ready(Ok(0)); }
+        if !self.writable { return Poll::Ready(Err(-9)); }
+        match self.drive(cx) {
+            Poll::Ready(Ok(_)) => {}, other => return other,
+        }
+        let n = chunk(len);
+        let mut i = 0usize;
+        while i < n { self.frame[17+i] = bytes[offset+i]; i += 1; }
+        self.begin(WRITE, self.pos, n);
+        // Accept one owned chunk. Flush reports delayed errors.
+        let mut wait = core::Wait::Dormant;
+        match self.drive(&mut Context(&mut wait)) {
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            _ => Poll::Ready(Ok(n)),
+        }
+    }
+
+    fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        match self.drive(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Ready(Ok(_)) => Poll::Ready(Ok(())),
+        }
+    }
+}
+
+// O_PATH avoids opening a pipe or device for reading. O_NOFOLLOW returns
+// information about the link itself even when the target does not exist.
+async fn inspect<const N: usize>(path: &[u8; N], flags: u32) -> Result<Metadata, isize> {
+    let options = OpenOptions::new();
+    let mut handle = match options.open_flags(path, flags).await {
+        Ok(f) => f, Err(e) => return Err(e),
+    };
+    let metadata = handle.metadata().await;
+    if let Err(e) = handle.close().await { return Err(e); }
+    metadata
+}
+
+pub async fn metadata<const N: usize>(path: &[u8; N]) -> Result<Metadata, isize> {
+    inspect(path, 2097152).await
+}
+pub async fn symlink_metadata<const N: usize>(path: &[u8; N]) -> Result<Metadata, isize> {
+    inspect(path, 2097152 | 131072).await
+}

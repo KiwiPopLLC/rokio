@@ -218,6 +218,46 @@ socket. A launched job can finish after cancellation, including modifications
 to files. Use these helpers for regular files in trusted directories.
 Successful writes do not imply durable storage.
 
+#### Open files
+
+`fs::File::open` opens for reading. `File::create` opens for writing and
+truncates. `File::create_new` opens for reading and writing with exclusive
+creation. For other combinations use `File::options()` or
+`fs::OpenOptions::new()`. Each handle keeps one dedicated thread, a
+control socket pair and a private 4 KiB transfer buffer. Limit the number
+of concurrent handles. Use regular files on Linux x86-64.
+
+```rattle
+use rokio::fs::File;
+use rokio::io::{AsyncReadExt, AsyncWriteExt, SeekFrom};
+
+async fn update() -> Result<u64, isize> {
+    let mut options = File::options();
+    let mut file = match options.read(true).write(true).open(b"counter.bin").await {
+        Ok(f) => f, Err(e) => return Err(e),
+    };
+    if let Err(e) = file.seek(SeekFrom::End(0)).await { return Err(e); }
+    if let Err(e) = file.write_u64_le(42).await { return Err(e); }
+    if let Err(e) = file.sync_data().await { return Err(e); }
+    if let Err(e) = file.seek(SeekFrom::End(-8)).await { return Err(e); }
+    file.read_u64_le().await
+}
+```
+
+Each successful write can leave one accepted chunk in flight. Await
+`flush` to observe delayed write errors, `sync_data` or `sync_all` for
+disk synchronization, and `close` to observe close errors. Shutdown
+flushes. Drop disconnects the worker without waiting. A canceled open,
+write or truncation may still modify the file. A canceled pending read
+leaves the logical position intact. The next read can use a smaller
+buffer. Seek and `stream_position` drain any earlier operation.
+`set_len` preserves the position.
+
+`file.metadata()` follows the open descriptor across rename and unlink.
+`fs::metadata(&path)` follows a symlink and `fs::symlink_metadata(&path)`
+inspects the link itself. The result exposes byte length, file kind,
+mode and inode. See the [file tests](tests/fs.rt).
+
 ### Inline concurrency
 
 ```rattle
@@ -617,7 +657,7 @@ Set `manifest` to the desired test file before building.
 | [crates-sync](crates-sync) | Notification order, barrier reuse, semaphore queues and scoped lock guards |
 | [crates-join](crates-join) | Inline joins, error propagation, polling order and owned result cleanup |
 | [crates-select](crates-select) | Simultaneous socket waits, deadlines and reuse of canceled acceptors |
-| [crates-fs](crates-fs) | Whole-file reads, limits, creation, truncation, links and removal in a temporary directory |
+| [crates-fs](crates-fs) | Whole-file operations, file handles, seeking, cancellation, metadata, synchronization and links |
 | [crates-io](crates-io) | Partial reads and writes, EOF, flush, shutdown, adapters and copy |
 | [crates-net](crates-net) | Generic I/O, TCP acceptance and refusal |
 | [crates-workers](crates-workers) | Stealing while a driver is blocked, pinned children, queue draining and 1–16 workers |
