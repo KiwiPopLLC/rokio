@@ -1,6 +1,7 @@
 //! Linux directory traversal. Resolve descendants relative to a live directory
 //! descriptor and never follow a final symlink, including a symlink at the root.
 use super::Path;
+use os::rt::Option::{Some, None};
 
 const CWD: u32 = 4294967196;
 const DIRECTORY: u32 = 65536;
@@ -73,23 +74,37 @@ fn contents(fd: u32, depth: usize) -> isize {
         if rc > 4096 { return -5; }
         let mut pos = 0usize;
         while pos < rc as usize {
-            let left = rc as usize - pos;
-            if left < 20 { return -5; }
-            let size = batch[pos + 16] as usize + 256 * batch[pos + 17] as usize;
-            if !record_fits(size, left) { return -5; }
-            let start = pos + 19;
-            pos += size;
-            let mut end = start;
-            while end < pos && batch[end] != 0 {
-                if batch[end] == b'/' { return -5; }
-                end += 1;
-            }
-            if end == pos || end == start { return -5; }
-            if batch[start] == b'.' && (end - start == 1 ||
-                (end - start == 2 && batch[start + 1] == b'.')) { continue; }
+            let (start, end) = match next_name(&batch, rc as usize, &mut pos) {
+                Ok(Some(bounds)) => bounds, Ok(None) => break, Err(e) => return e,
+            };
             // No refills until entry returns. It borrows only this terminated name.
             let result = unsafe { entry(fd, &raw const batch[start], end - start + 1, depth) };
             if result < 0 && result != -2 { return result; }
         }
     }
+}
+
+// Return a validated non-dot name, excluding the checked trailing NUL.
+// The record header begins 19 bytes before start. Callers retain the batch.
+pub(super) fn next_name(batch: &[u8; 4096], len: usize, pos: &mut usize)
+    -> Result<os::rt::Option<(usize, usize)>, isize> {
+    if len > 4096 || *pos > len { return Err(-5); }
+    while *pos < len {
+        let left = len - *pos;
+        if left < 20 { return Err(-5); }
+        let size = batch[*pos + 16] as usize + 256 * batch[*pos + 17] as usize;
+        if !record_fits(size, left) { return Err(-5); }
+        let start = *pos + 19;
+        *pos += size;
+        let mut end = start;
+        while end < *pos && batch[end] != 0 {
+            if batch[end] == b'/' { return Err(-5); }
+            end += 1;
+        }
+        if end == *pos || end == start { return Err(-5); }
+        if batch[start] == b'.' && (end - start == 1 ||
+            (end - start == 2 && batch[start + 1] == b'.')) { continue; }
+        return Ok(Some((start, end)));
+    }
+    Ok(None)
 }

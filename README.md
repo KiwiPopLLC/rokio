@@ -278,6 +278,15 @@ and returns the length of the valid prefix on success. Ignore the buffer on
 failure. Match `TextError::Io(code)` or `TextError::InvalidUtf8 { valid_up_to }`
 to distinguish a signed OS error from the first invalid sequence.
 
+`read_dir(path).await` opens a directory. Call `dir.next_entry().await`
+until `Ok(None)`. Each entry owns its raw name. Use the first `len()`
+bytes of `file_name()` without assuming UTF-8. Names longer than 255
+bytes return `-ENAMETOOLONG`. The `file_type()` hint may be
+`EntryType::Unknown`. Dot and dot-dot are skipped. Order and concurrent
+changes follow the filesystem. Each 4 KiB refill owns the directory
+descriptor on one blocking worker. Cancelling a pending receive retains
+the refill for the next call. Drop the iterator to abandon the traversal.
+
 `remove_dir_all(path)` walks up to 64 directory levels using file
 descriptors. A symlink at the root or inside the tree is unlinked without
 following its target. Ancestors of the supplied path must be trusted.
