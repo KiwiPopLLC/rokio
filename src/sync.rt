@@ -53,3 +53,4 @@ pub mod watch;
 pub mod broadcast;
 mod notify;
 pub use notify::{Notify, Notified, Barrier, BarrierWaitResult};
+pub(crate) mod pipe;

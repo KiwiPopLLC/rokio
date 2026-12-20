@@ -1,0 +1,164 @@
+//! Single-driver byte streams. Each direction has one reader and one writer.
+//! Never hold a lock across a poll return or call user code under the lock.
+use super::{Mutex, Signal};
+use super::shared::Shared;
+use super::mpsc::advance;
+use crate::io::{AsyncRead, AsyncWrite};
+
+#[derive(Drop)]
+struct Ring<const N: usize> {
+    data: [u8; N],
+    head: usize,
+    used: usize,
+    eof: bool,
+    broken: bool,
+}
+
+#[derive(Drop)]
+struct Pipe<const N: usize> {
+    state: Mutex<Ring<N>>,
+    readable: Signal,
+    writable: Signal,
+}
+
+pub struct PipeReader<const N: usize> { pipe: Shared<'static, Pipe<N>> }
+pub struct PipeWriter<const N: usize> { pipe: Shared<'static, Pipe<N>> }
+
+pub fn simplex<const N: usize>() -> Result<(PipeReader<N>, PipeWriter<N>), isize> {
+    if N == 0 { return Err(-22); }
+    let ring = Ring { data: [0u8; N], head: 0, used: 0, eof: false, broken: false };
+    let state = match Mutex::new(ring) { Ok(s) => s, Err(e) => return Err(e) };
+    let readable = match Signal::new() { Ok(s) => s, Err(e) => return Err(e) };
+    let writable = match Signal::new() { Ok(s) => s, Err(e) => return Err(e) };
+    let pipe = match Shared::owned(Pipe { state, readable, writable }) {
+        Ok(s) => s, Err(e) => return Err(e),
+    };
+    Ok((PipeReader { pipe: pipe.clone() }, PipeWriter { pipe }))
+}
+
+impl<const N: usize> Drop for PipeReader<N> {
+    fn drop(&mut self) {
+        if let Ok(mut r) = self.pipe.state.try_lock() {
+            r.broken = true;
+            self.pipe.writable.set(true);
+        }
+    }
+}
+
+impl<const N: usize> PipeWriter<N> {
+    fn close(&mut self) -> Result<(), isize> {
+        let mut r = match self.pipe.state.try_lock() { Ok(v) => v, Err(_) => return Err(-16) };
+        if r.eof { return Ok(()); }
+        if let Err(e) = self.pipe.readable.set(true) { return Err(e); }
+        r.eof = true;
+        Ok(())
+    }
+}
+
+impl<const N: usize> Drop for PipeWriter<N> {
+    fn drop(&mut self) { self.close(); }
+}
+
+#[total]
+fn count(limit: usize, available: usize) -> usize
+    ensures { result ≤ limit }
+    ensures { result ≤ available }
+    ensures { result ≡ limit ⊎ result ≡ available }
+{
+    if limit < available { limit } else { available }
+}
+
+// Clear stale notifications only after checking the ring. No other task can
+// change it between the check and installing the level-triggered wait.
+fn park(signal: &Signal, cx: &mut Context<'_>) -> Poll<Result<usize, isize>> {
+    if let Err(e) = signal.set(false) { return Poll::Ready(Err(e)); }
+    signal.wait(cx);
+    Poll::Pending
+}
+
+impl<const N: usize> AsyncRead for PipeReader<N> {
+    fn poll_read<const M: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; M])
+        -> Poll<Result<usize, isize>> {
+        self.poll_read_range(cx, buf, 0, M)
+    }
+    fn poll_read_range<const M: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; M],
+        offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+        if offset > M || len > M - offset { return Poll::Ready(Err(-22)); }
+        if len == 0 { return Poll::Ready(Ok(0)); }
+        let mut r = match self.pipe.state.try_lock() { Ok(v) => v, Err(_) => return Poll::Ready(Err(-16)) };
+        if r.used == 0 {
+            if r.eof { return Poll::Ready(Ok(0)); }
+            return park(&self.pipe.readable, cx);
+        }
+        if r.used == N {
+            if let Err(e) = self.pipe.writable.set(true) { return Poll::Ready(Err(e)); }
+        }
+        let n = count(len, r.used);
+        let mut i = 0usize;
+        while i < n {
+            buf[offset+i] = r.data[advance(r.head, i, N)];
+            i += 1;
+        }
+        r.head = advance(r.head, n, N);
+        r.used -= n;
+        Poll::Ready(Ok(n))
+    }
+}
+
+impl<const N: usize> AsyncWrite for PipeWriter<N> {
+    fn poll_write<const M: usize>(&mut self, cx: &mut Context<'_>, buf: &[u8; M],
+        offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+        if offset > M || len > M - offset { return Poll::Ready(Err(-22)); }
+        if len == 0 { return Poll::Ready(Ok(0)); }
+        let mut r = match self.pipe.state.try_lock() { Ok(v) => v, Err(_) => return Poll::Ready(Err(-16)) };
+        if r.eof || r.broken { return Poll::Ready(Err(-32)); }
+        if r.used == N { return park(&self.pipe.writable, cx); }
+        if r.used == 0 {
+            if let Err(e) = self.pipe.readable.set(true) { return Poll::Ready(Err(e)); }
+        }
+        let n = count(len, N - r.used);
+        let mut i = 0usize;
+        while i < n {
+            let index = advance(r.head, r.used + i, N);
+            r.data[index] = buf[offset+i];
+            i += 1;
+        }
+        r.used += n;
+        Poll::Ready(Ok(n))
+    }
+    fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        Poll::Ready(self.close())
+    }
+}
+
+#[derive(Drop)]
+pub struct DuplexStream<const N: usize> { read: PipeReader<N>, write: PipeWriter<N> }
+
+pub fn duplex<const N: usize>() -> Result<(DuplexStream<N>, DuplexStream<N>), isize> {
+    let (a, b) = match simplex::<N>() { Ok(p) => p, Err(e) => return Err(e) };
+    let (c, d) = match simplex::<N>() { Ok(p) => p, Err(e) => return Err(e) };
+    Ok((DuplexStream { read: a, write: d }, DuplexStream { read: c, write: b }))
+}
+
+impl<const N: usize> DuplexStream<N> {
+    pub fn into_split(self) -> (PipeReader<N>, PipeWriter<N>) { (self.read, self.write) }
+}
+
+impl<const N: usize> AsyncRead for DuplexStream<N> {
+    fn poll_read<const M: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; M])
+        -> Poll<Result<usize, isize>> { self.read.poll_read(cx, buf) }
+    fn poll_read_range<const M: usize>(&mut self, cx: &mut Context<'_>, buf: &mut [u8; M],
+        offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+        self.read.poll_read_range(cx, buf, offset, len)
+    }
+}
+
+impl<const N: usize> AsyncWrite for DuplexStream<N> {
+    fn poll_write<const M: usize>(&mut self, cx: &mut Context<'_>, buf: &[u8; M],
+        offset: usize, len: usize) -> Poll<Result<usize, isize>> {
+        self.write.poll_write(cx, buf, offset, len)
+    }
+    fn poll_shutdown(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        self.write.poll_shutdown(cx)
+    }
+}

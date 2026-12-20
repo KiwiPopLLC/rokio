@@ -3,6 +3,8 @@ use rokio::io::{AsyncReadExt, AsyncWriteExt};
 use rokio::time::timeout;
 
 pub async fn check() -> u8 {
+    let proxy = relay().await;
+    if proxy != 0 { return proxy; }
     if let Ok(_) = UnixAddr::new(b"") { return 121; }
     if let Ok(_) = UnixAddr::new(b"a\0b") { return 122; }
     if let Ok(_) = UnixAddr::new(&[b'x'; 108]) { return 123; }
@@ -44,3 +46,24 @@ pub async fn check() -> u8 {
 }
 
 fn release<T: Drop>(value: T) {}
+
+// Fill both directions before starting the relay. Each stream must be
+// half-closed independently, including when a transfer exceeds its buffer.
+async fn relay() -> u8 {
+    let (mut a, mut x) = match UnixStream::pair() { Ok(v) => v, _ => return 161 };
+    let (mut b, mut y) = match UnixStream::pair() { Ok(v) => v, _ => return 162 };
+    if let Err(_) = a.write_all(&[42u8; 10001], 10001).await { return 163; }
+    if let Err(_) = b.write_all(b"pong", 4).await { return 164; }
+    if let Err(_) = a.shutdown().await { return 165; }
+    if let Err(_) = b.shutdown().await { return 166; }
+    match timeout(1000, rokio::io::copy_bidirectional(&mut x, &mut y)).await {
+        Ok(Ok((10001, 4))) => {}, _ => return 167,
+    }
+    let mut out = [0u8; 10001];
+    if let Err(_) = b.read_exact(&mut out).await { return 168; }
+    let mut i = 0usize;
+    while i < 10001 { if out[i] != 42 { return 169; } i += 1; }
+    match b.read(&mut out).await { Ok(0) => {}, _ => return 170 }
+    match a.read(&mut out).await { Ok(4) => if out[3] != b'g' { return 171; }, _ => return 172 }
+    match a.read(&mut out).await { Ok(0) => 0, _ => 173 }
+}

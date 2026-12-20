@@ -487,6 +487,27 @@ by default. Pair `write_i32_le` with `read_i32_le` for little endian.
 Canceling a numeric operation can consume or send part of the value.
 See the [short I/O and cancellation tests](tests/io/buffered.rt).
 
+### In-memory streams and relays
+
+`io::simplex::<N>()` returns a reader and a writer with room for N bytes.
+`io::duplex::<N>()` returns two streams with that much space in each
+direction. Both constructors are fallible and reject zero capacity with
+`-22`. A pipe owns a page-backed ring and uses Linux event descriptors
+for wakeups. Keep the endpoints on the same driver. Use `into_split()` to
+move the halves of a duplex stream to separate tasks on that driver.
+
+A full pipe parks the writer. Dropping the reader wakes it with `-32`.
+After writer shutdown or drop, reads drain queued bytes before EOF.
+Canceling a pending single read or write leaves the queue unchanged.
+
+`io::copy_bidirectional(&mut a, &mut b).await` returns the two byte counts
+in A-to-B and B-to-A order. Each direction flushes after a chunk and
+shuts down its destination on EOF while the reverse side continues.
+The default uses 8192 bytes per direction. Use
+`copy_bidirectional_with_sizes::<_, _, 512, 1024>` to change those
+capacities. Cancellation or the first I/O error can discard unsent bytes.
+See the [pipe tests](tests/io/duplex.rt) and [socket relay](tests/sockets/unix.rt).
+
 ### Sockets
 
 `SocketAddr::parse(b"[fe80::1%2]:5432")` accepts bracketed IPv6 with an

@@ -1,6 +1,9 @@
 //! Async byte I/O on borrowed arrays. The driver supports one wait per task.
 //! A pending poll must either register its wait or request another turn.
 
+pub use crate::sync::pipe::{simplex, duplex, PipeReader, PipeWriter, DuplexStream};
+mod relay;
+pub use relay::{CopyBidirectional, copy_bidirectional, copy_bidirectional_with_sizes};
 mod numeric;
 pub use numeric::{ReadNumber, WriteNumber};
 mod buffer;

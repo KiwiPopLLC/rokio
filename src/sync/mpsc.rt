@@ -73,7 +73,7 @@ pub fn owned_channel<T: Drop + 'static, const N: usize>()
 
 // Avoid forming head + offset until the sum is known to fit.
 #[total]
-fn advance(head: usize, offset: usize, capacity: usize) -> usize
+pub(super) fn advance(head: usize, offset: usize, capacity: usize) -> usize
     requires { head < capacity }
     requires { offset ≤ capacity }
     ensures { result < capacity }
