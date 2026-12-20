@@ -1,0 +1,157 @@
+name: Rattle preview
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      PROJECT: ${{ github.event.repository.name }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: project
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: anthropics/rattle
+          ref: 3237c1496bb7566637d2bacf51c67d8c984d4e56
+          path: rattle
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        if: env.PROJECT == 'rastro' || env.PROJECT == 'rokio-postgres' || env.PROJECT == 'raxum'
+        with:
+          repository: KiwiPopLLC/rokio
+          ref: 1c499316a8bff46acf2dcf260dd71753ddcc12b3
+          path: rokio
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        if: env.PROJECT == 'ravel-json' || env.PROJECT == 'raxum'
+        with:
+          repository: KiwiPopLLC/ravel
+          ref: e1e3e79a76574301f8eb74301f30d86766c6ea35
+          path: ravel
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        if: env.PROJECT == 'raxum'
+        with:
+          repository: KiwiPopLLC/ravel-json
+          ref: 9838ec4c547d5e627a5082fc20f496d43ef14759
+          path: ravel-json
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        if: env.PROJECT == 'raxum'
+        with:
+          repository: KiwiPopLLC/rokio-postgres
+          ref: 12ea102e9dff90bd6cba4d838fe672d5404adc57
+          path: rokio-postgres
+          persist-credentials: false
+      - name: Verify the precompiled Linux toolchain
+        shell: bash
+        run: |
+          grep -qw avx2 /proc/cpuinfo
+          cd "$RUNNER_TEMP"
+          archive=rattle-3237c1496-x86_64-linux.tar.gz
+          curl -fsSL --retry 3 -o "$archive" "https://github.com/Abreto/rattle-prebuilt/releases/download/build-3237c1496/$archive"
+          echo "5839afeabfed76712ef7ad3cb74ba0469b19f2681ea384dd570c9beedfcd43fc  $archive" | sha256sum -c -
+          mkdir compiler
+          tar -xzf "$archive" -C compiler
+          echo 'f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0  compiler/rattle' | sha256sum -c -
+          echo "$PWD/compiler" >> "$GITHUB_PATH"
+      - name: Compile and run Rattle tests
+        shell: bash
+        run: |
+          cd project
+          manifests=(crates)
+          case "$PROJECT" in
+            rokio) manifests+=(crates-workers crates-join-set crates-sync crates-channels crates-time crates-io crates-sockets crates-select crates-spawn crates-net crates-owned crates-blocking crates-join crates-echo-test) ;;
+            raxum) manifests+=(crates-json crates-service) ;;
+          esac
+          for manifest in "${manifests[@]}"; do
+            echo "Testing $manifest"
+            libs=core
+            if grep -q '^os ' "$manifest"; then libs=core,os; fi
+            mapfile -t inputs < <(sed 's/ /=/;s/ /,/g' "$manifest")
+            rattle build --unproved --crate-name app --library-crates "$libs" --output "$RUNNER_TEMP/test" "${inputs[@]}"
+            timeout 60 "$RUNNER_TEMP/test" </dev/null
+          done
+      - name: Check pinned AnTT logic
+        shell: bash
+        run: |
+          export LC_ALL=C
+          cd rattle/rattle
+          source <(sed -n '84,117p' bootstrap/steps.sh)
+          write_call_table build/call-table/src
+          sed -En '/name = "(compiler_logic|stated_logic|logic)"/,/^\)/ s|.*"//(.*)": "(.*)",|\1 \2|p' bazel/BUILD.bazel |
+           sed 's|^antt:std|antt/lib|; s|^antt:native|antt/lib/native|; s|^antt:reals|antt/lib/reals|; s|^antt:text|antt/lib/native-text|; s|^antt:|antt/port/|;s|^logic/linux/table|build/call-table|' > ../libs
+          > ../hashes
+          > ../args
+          while read -r folder library; do
+           files=$(find -L "$folder/src" -name '*.antt' -printf '%P\n' | sort)
+           bash bazel/hash_library.sh "$library" "$folder/src" $files >> ../hashes
+           echo "--logic $library=$PWD/$folder/src" >>../args
+          done < ../libs
+          cd ..
+          rattle logic --crate-name app --threads 4 --output "$PWD"/checked --logic-hashes "$PWD"/hashes $(cat args)
+      - name: Generate contracts and check theorem and typing
+        shell: bash
+        run: |
+          base=$GITHUB_WORKSPACE
+          repo=project
+          manifest=crates
+          target=${PROJECT//-/_}
+          if [[ "$target" == rokio_postgres ]]; then manifest=crates-native; fi
+          libs=core
+          if grep -q '^os ' "$repo/$manifest"; then libs=core,os; fi
+          cd rattle
+          common=(--threads 4 --checked-logic "$PWD/checked" --logic-hashes "$PWD/hashes" $(cat args) --untracked --max-type-depth 12)
+          below=()
+          while read -r name root deps; do
+           [[ "$name" != app ]] || break
+           file="$base/$repo/$root"
+           if [[ "$name" == core && "$root" == ../rattle/* ]]; then
+             core_dir="$GITHUB_WORKSPACE/rattle/rattle/library/core"
+             antt=()
+             for path in $(cd "$core_dir/specs"; find . ../proofs/Impls.antt ../proofs/Impls -name '*.antt'); do
+               antt+=(--antt "${path#./}=$core_dir/specs/$path")
+             done
+             rattle interface --crate-name core --library-crates core --codegen-output core.rtc --output core.rti "$file"
+             rattle contracts "${common[@]}" --crate-name core --library-crates core "${antt[@]}" --output core.contracts "$file"
+             below+=(--contracts core.contracts)
+             continue
+           fi
+           params=(--crate-name "$name" --library-crates "$libs")
+           interfaces=()
+           direct=()
+           for dep in $deps; do
+            interfaces+=(--interface "$dep.rti" --codegen-interface "$dep.rtc")
+            direct+=(--contracts "$dep.contracts")
+           done
+           rattle interface "${params[@]}" "${interfaces[@]}" --codegen-output "$name.rtc" --output "$name.rti" "$file"
+           rattle contracts "${params[@]}" "${interfaces[@]}" "${common[@]}" "${direct[@]}" --output "$name.contracts" "$file"
+           if [[ "$name" == "$target" || "$name" == rokio_postgres_native ]]; then
+            tactic="$base/$repo/proofs/Lib.antt"
+            focus=()
+            case "$name" in
+              rift) focus=(--only can_append --only parse_u32 --only downcast-);;
+              rally) focus=(--only separator --only label);;
+              rastro) focus=(--only impl-Memory-N-len --only field-impl-Fields-len --only subscriber-equal);;
+              raxum) focus=(--only http-token --only http-lower --only extract-nibble);;
+              rokio) focus=(--only runtime-workers-rotation --only sync-pipe-count --only io-relay-can_add --only io-numeric-position --only io-buffer-amount --only net-parse- --only fs-path_size --only sync-mpsc-advance --only net-unix-fits --only sync-notify-position --only sync-notify-participants);;
+              rokio_postgres) focus=(--only types-array-element_fits --only session- --only wire-sqlstate --only config-parse- --only wire-valid_text --only pipeline-fits --only local_target);;
+              rokio_postgres_native) tactic="$base/$repo/native/proofs/Lib.antt"; focus=(--only mechanism);;
+            esac
+            if [[ "$name" == ravel ]]; then focus=(--only borrowed-Borrowed --only borrowed-unique_keys --only dynamic_map-same --only exact-floating --only exact-impl-Decimal --only standard- --only visit- --only fields-read_record --only fields-claimed --only fields-impl-Names --only fields-impl-FieldSpec --only number- --only float-parse-); fi
+            rattle theorem "${params[@]}" "${interfaces[@]}" "${common[@]}" "${direct[@]}" --contracts "$name.contracts" --antt Lib.antt="$tactic" "${focus[@]}" --output "$name.theorem" "$file"
+            rattle typing "${params[@]}" "${common[@]}" "${below[@]}" --output "$name.typed" "$name.theorem"
+           fi
+           below+=(--contracts "$name.contracts")
+          done < "$base/$repo/$manifest"
+          test -s "$target.typed"
+          if [[ "$target" == rokio_postgres ]]; then test -s rokio_postgres_native.typed; fi
