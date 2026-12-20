@@ -1,0 +1,123 @@
+//! Fixed-width binary values. Poll at most one transport operation per turn.
+use super::{AsyncRead, AsyncWrite};
+
+pub struct ReadNumber<'a, R, T> {
+    input: &'a mut R,
+    bytes: [u8; 16],
+    len: usize,
+    filled: usize,
+    little: bool,
+    convert: fn(u128) -> T,
+}
+
+impl<'a, R, T> Drop for ReadNumber<'a, R, T> { fn drop(&mut self) {} }
+
+pub(super) fn read<R, T>(input: &mut R, len: usize, little: bool, convert: fn(u128) -> T)
+    -> ReadNumber<'_, R, T> {
+    ReadNumber { input, bytes: [0u8; 16], len, filled: 0, little, convert }
+}
+
+impl<'a, R: AsyncRead, T> Future for ReadNumber<'a, R, T> {
+    type Output = Result<T, isize>;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if self.len > 16 || self.filled >= self.len { return Poll::Ready(Err(-22)); }
+        let left = self.len - self.filled;
+        match self.input.poll_read_range(cx, &mut self.bytes, self.filled, left) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(0)) => return Poll::Ready(Err(-61)),
+            Poll::Ready(Ok(n)) => {
+                if n > left { return Poll::Ready(Err(-22)); }
+                self.filled += n;
+            }
+        }
+        if self.filled < self.len { cx.wake_by_ref(); return Poll::Pending; }
+        let mut word = 0u128;
+        let mut i = 0usize;
+        while i < self.len {
+            let j = position(i, self.len, self.little);
+            word = (word << 8) | self.bytes[j] as u128;
+            i += 1;
+        }
+        Poll::Ready(Ok((self.convert)(word)))
+    }
+    fn finish(pin self) {}
+}
+
+#[total]
+fn position(i: usize, width: usize, reverse: bool) -> usize
+    requires { i < width }
+    ensures { result < width }
+    ensures { reverse ≡ true → result + i + 1 ≡ width }
+    ensures { reverse ≡ false → result ≡ i }
+{
+    if reverse { width - 1 - i } else { i }
+}
+
+pub struct WriteNumber<'a, W> {
+    output: &'a mut W,
+    bytes: [u8; 16],
+    len: usize,
+    sent: usize,
+}
+
+impl<'a, W> Drop for WriteNumber<'a, W> { fn drop(&mut self) {} }
+
+pub(super) fn write<W>(output: &mut W, mut bits: u128, len: usize, little: bool) -> WriteNumber<'_, W>
+    requires { len ≤ 16 }
+{
+    let mut bytes = [0u8; 16];
+    let mut i = 0usize;
+    while i < len {
+        bytes[position(i, len, !little)] = (bits & 255) as u8;
+        bits >>= 8;
+        i += 1;
+    }
+    WriteNumber { output, bytes, len, sent: 0 }
+}
+
+impl<'a, W: AsyncWrite> Future for WriteNumber<'a, W> {
+    type Output = Result<(), isize>;
+    fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if self.sent >= self.len { return Poll::Ready(Ok(())); }
+        let left = self.len - self.sent;
+        match self.output.poll_write(cx, &self.bytes, self.sent, left) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+            Poll::Ready(Ok(0)) => return Poll::Ready(Err(-32)),
+            Poll::Ready(Ok(n)) => {
+                if n > left { return Poll::Ready(Err(-22)); }
+                self.sent += n;
+            }
+        }
+        if self.sent == self.len { return Poll::Ready(Ok(())); }
+        cx.wake_by_ref();
+        Poll::Pending
+    }
+    fn finish(pin self) {}
+}
+
+// Sign conversion is explicit because checked casts reject negative inputs.
+const FULL: u128 = 340282366920938463463374607431768211455;
+
+pub(super) fn signed(n: i128) -> u128 {
+    if n < 0 { FULL - (-(n + 1)) as u128 } else { n as u128 }
+}
+
+macro_rules! decoded {
+    ($get:ident, $unsigned:ty, $signed_get:ident, $signed:ty, $mask:expr) => {
+        pub(super) fn $get(bits: u128) -> $unsigned { (bits & $mask) as $unsigned }
+        pub(super) fn $signed_get(bits: u128) -> $signed {
+            let word = bits & $mask;
+            if word <= $mask / 2 { word as $signed }
+            else { -1 - (($mask - word) as $signed) }
+        }
+    };
+}
+decoded!(u8_value, u8, i8_value, i8, 255u128);
+decoded!(u16_value, u16, i16_value, i16, 65535u128);
+decoded!(u32_value, u32, i32_value, i32, 4294967295u128);
+decoded!(u64_value, u64, i64_value, i64, 18446744073709551615u128);
+decoded!(u128_value, u128, i128_value, i128, FULL);
+pub(super) fn f32_value(bits: u128) -> f32 { f32::from_bits(u32_value(bits)) }
+pub(super) fn f64_value(bits: u128) -> f64 { f64::from_bits(u64_value(bits)) }

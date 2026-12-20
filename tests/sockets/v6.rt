@@ -24,3 +24,24 @@ pub async fn check() -> u8 {
     match y.send(b"y", 1).await { Ok(1) => {}, _ => return 108 }
     match x.recv(&mut buf).await { Ok(1) => if buf[0] == b'y' { 0 } else { 109 }, _ => 110 }
 }
+
+pub fn addresses() -> u8 {
+    let a = match SocketAddr::parse(b"127.0.0.1:65535") { Ok(v) => v, _ => return 161 };
+    if !a.same_endpoint(&SocketAddr::new([127, 0, 0, 1], 65535)) { return 162; }
+    let a = match SocketAddr::parse(b"[2001:db8::AB%19]:443") { Ok(v) => v, _ => return 163 };
+    let b = match SocketAddr::parse(b"[2001:db8:0:0:0:0:0:ab%19]:443") { Ok(v) => v, _ => return 164 };
+    if !a.same_endpoint(&b) || a.scope_id() != 19 || a.port() != 443 { return 165; }
+    let a = match SocketAddr::parse(b"[::ffff:192.0.2.1]:0") { Ok(v) => v, _ => return 166 };
+    let b = match SocketAddr::parse(b"[::ffff:c000:201]:0") { Ok(v) => v, _ => return 167 };
+    if !a.same_endpoint(&b) { return 168; }
+    if let Ok(_) = SocketAddr::parse(b"[1::2::3]:1") { return 169; }
+    if let Ok(_) = SocketAddr::parse(b"[1:2:3:4:5:6:7::8]:1") { return 170; }
+    if let Ok(_) = SocketAddr::parse(b"255.0.0.01:0") { return 171; }
+    if let Ok(_) = SocketAddr::parse(b"255.0.0.256:0") { return 172; }
+    if let Ok(_) = SocketAddr::parse(b"[::1]:65536") { return 173; }
+    if let Ok(_) = SocketAddr::parse(b"[::%4294967296]:80") { return 174; }
+    if let Ok(_) = SocketAddr::parse(b"[127.0.0.1]:80") { return 175; }
+    if let Ok(_) = SocketAddr::parse(b"::1:80") { return 176; }
+    if let Ok(_) = SocketAddr::parse(b"[:::]:80") { return 177; }
+    0
+}

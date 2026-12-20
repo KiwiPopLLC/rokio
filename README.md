@@ -465,7 +465,34 @@ on the write half. `io::copy` uses an 8 KiB buffer, yields between chunks,
 and flushes at EOF. Canceling a copy can lose buffered bytes. `io::empty`,
 `repeat` and `sink` supply in-memory sources and a discard writer.
 
+### Buffered and numeric I/O
+
+Wrap a stream with `io::BufReader::<_, 4096>::new(stream)`. Await
+`fill_buf()` for the available count, inspect the half-open range
+returned by `buffer()` as `(data, start, end)`, then call `consume(n)`.
+Zero available bytes after a successful fill means EOF. A zero-capacity
+reader forwards ordinary reads and returns `-22` from `fill_buf`.
+
+`read_until(delimiter, &mut out, &mut used)` appends through the delimiter
+and returns the number appended. `read_line` uses LF and returns raw bytes.
+Both preserve the count on cancellation and leave the first byte beyond
+a full destination unread on `-28`. Use `skip_until` to discard bytes.
+With `io::BufWriter<W, B>`, await `flush` or `shutdown` before extracting
+the stream. A canceled flush retains the unsent suffix for retry. Dropping
+either wrapper or calling `into_inner` discards any buffered data.
+
+`AsyncReadExt` and `AsyncWriteExt` cover signed and unsigned 8 through
+128-bit integers and IEEE f32 and f64. Multi-byte methods use big endian
+by default. Pair `write_i32_le` with `read_i32_le` for little endian.
+Canceling a numeric operation can consume or send part of the value.
+See the [short I/O and cancellation tests](tests/io/buffered.rt).
+
 ### Sockets
+
+`SocketAddr::parse(b"[fe80::1%2]:5432")` accepts bracketed IPv6 with an
+optional numeric scope or an IPv4 address with a port. Use
+`SocketAddr::parse_ip(&bytes, len, port)` for a bare address, including
+IPv4-mapped IPv6. Errors report a byte offset. Neither method does DNS.
 
 `TcpStream` and `UdpSocket` expose `peer_addr`, `readable`, `writable`
 and `peek`. Readiness is a hint. The next operation can still return

@@ -1,0 +1,144 @@
+//! Numeric address parsing. Errors are byte positions in the input.
+use super::SocketAddr;
+
+#[total]
+fn nibble(b: u8) -> u16
+    ensures { result ≤ 16 }
+    ensures { result < 16 ↔ ((48 ≤ b) × (b ≤ 57)) ⊎ ((65 ≤ b) × (b ≤ 70)) ⊎ ((97 ≤ b) × (b ≤ 102)) }
+{
+    if b >= 48 && b <= 57 { (b - 48) as u16 }
+    else if b >= 65 && b <= 70 { (b - 55) as u16 }
+    else if b >= 97 && b <= 102 { (b - 87) as u16 }
+    else { 16 }
+}
+
+fn decimal<const N: usize>(bytes: &[u8; N], start: usize, end: usize, max: u32) -> Result<u32, usize> {
+    if end > N || start >= end { return Err(start); }
+    let mut i = start;
+    let mut n = 0u32;
+    while i < end {
+        let digit = nibble(bytes[i]) as u32;
+        if digit >= 10 || digit > max || n > (max - digit) / 10 { return Err(i); }
+        n = n * 10 + digit;
+        i += 1;
+    }
+    Ok(n)
+}
+
+fn ipv4<const N: usize>(bytes: &[u8; N], start: usize, end: usize) -> Result<[u8; 4], usize> {
+    if end > N || start >= end { return Err(start); }
+    let mut ip = [0u8; 4];
+    let mut at = start;
+    let mut part = 0usize;
+    while part < 4 {
+        let first = at;
+        while at < end && bytes[at] != b'.' { at += 1; }
+        if first >= at || first >= N { return Err(first); }
+        if at - first > 1 && bytes[first] == b'0' { return Err(first + 1); }
+        ip[part] = match decimal(bytes, first, at, 255) { Ok(v) => if v <= 255 { v as u8 } else { return Err(first); }, Err(i) => return Err(i) };
+        if part < 3 {
+            if at >= end { return Err(at); }
+            at += 1;
+        }
+        part += 1;
+    }
+    if at != end { return Err(at); }
+    Ok(ip)
+}
+
+fn ip<const N: usize>(bytes: &[u8; N], start: usize, end: usize, port: u16) -> Result<SocketAddr, usize> {
+    if end > N || start >= end { return Err(start); }
+    let mut stop = start;
+    let mut v6 = false;
+    while stop < end && bytes[stop] != b'%' {
+        if bytes[stop] == b':' { v6 = true; }
+        stop += 1;
+    }
+    if !v6 {
+        return match ipv4(bytes, start, end) {
+            Ok(a) => Ok(SocketAddr::new(a, port)), Err(i) => Err(i),
+        };
+    }
+    if stop > end || stop <= start { return Err(start); }
+    let scope = if stop < end {
+        match decimal(bytes, stop + 1, end, 4294967295) { Ok(v) => v, Err(i) => return Err(i) }
+    } else { 0 };
+    let mut raw = [0u8; 16];
+    let mut used = 0usize;
+    let mut gap = 17usize;
+    let mut at = start;
+    if bytes[at] == b':' {
+        at += 1;
+        if at >= stop || bytes[at] != b':' { return Err(at); }
+        gap = 0;
+        at += 1;
+    }
+    while at < stop {
+        if used > 14 { return Err(at); }
+        let first = at;
+        let mut word = 0u16;
+        while at < stop && bytes[at] != b':' && bytes[at] != b'.' {
+            let digit = nibble(bytes[at]);
+            if at < first || at - first >= 4 || word > 4095 || digit >= 16 { return Err(at); }
+            word = word * 16 + digit;
+            at += 1;
+        }
+        if first == at { return Err(at); }
+        if at < stop && bytes[at] == b'.' {
+            if used > 12 { return Err(first); }
+            let tail = match ipv4(bytes, first, stop) { Ok(a) => a, Err(i) => return Err(i) };
+            let mut i = 0usize;
+            while i < 4 { raw[used + i] = tail[i]; i += 1; }
+            used += 4;
+            break;
+        }
+        raw[used] = (word / 256) as u8;
+        raw[used + 1] = (word % 256) as u8;
+        used += 2;
+        if at < stop {
+            at += 1;
+            if at >= stop { return Err(at); }
+            if bytes[at] == b':' {
+                if gap != 17 { return Err(at); }
+                gap = used;
+                at += 1;
+            }
+        }
+    }
+    if gap != 17 {
+        if used >= 16 { return Err(stop); }
+        let mut dest = 16usize;
+        while used > gap {
+            if used > 16 || dest == 0 || dest > 16 { return Err(stop); }
+            used -= 1;
+            dest -= 1;
+            raw[dest] = raw[used];
+            raw[used] = 0;
+        }
+    } else if used != 16 { return Err(stop); }
+    Ok(SocketAddr::new_v6(raw, port, scope))
+}
+
+impl SocketAddr {
+    pub fn parse_ip<const N: usize>(bytes: &[u8; N], len: usize, port: u16) -> Result<Self, usize> {
+        if len > N { return Err(N); }
+        ip(bytes, 0, len, port)
+    }
+
+    /// IPv4:port or [IPv6%scope]:port. Scope IDs are optional and numeric.
+    pub fn parse<const N: usize>(bytes: &[u8; N]) -> Result<Self, usize> {
+        if N == 0 { return Err(0); }
+        let bracket = bytes[0] == b'[';
+        let start = if bracket { 1usize } else { 0usize };
+        let mut at = start;
+        let delim = if bracket { b']' } else { b':' };
+        while at < N && bytes[at] != delim { at += 1; }
+        let end = at;
+        if bracket && at < N { at += 1; }
+        if at >= N || bytes[at] != b':' { return Err(at); }
+        let port = match decimal(bytes, at + 1, N, 65535) { Ok(n) => if n <= 65535 { n as u16 } else { return Err(at + 1); }, Err(i) => return Err(i) };
+        let addr = match ip(bytes, start, end, port) { Ok(a) => a, Err(i) => return Err(i) };
+        if bracket != addr.is_ipv6() { return Err(start); }
+        Ok(addr)
+    }
+}

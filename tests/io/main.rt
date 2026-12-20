@@ -1,3 +1,4 @@
+mod buffered;
 use rokio::io::{AsyncRead, AsyncWrite, AsyncReadExt, AsyncWriteExt, copy, empty, repeat, sink};
 
 #[derive(Drop)]
@@ -43,6 +44,8 @@ impl AsyncWrite for Writer {
 }
 
 async fn exercise() -> u8 {
+    let code = buffered::check().await;
+    if code != 0 { return code; }
     let mut reader = ShortReader { next: 0, pause: true };
     let mut bytes = [255u8; 5];
     match reader.read_exact(&mut bytes).await { Ok(5) => {}, _ => return 1 }

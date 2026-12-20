@@ -67,6 +67,8 @@ async fn tcp() -> u8 {
 }
 
 fn main() -> u8 {
+    let code = v6::addresses();
+    if code != 0 { return code; }
     match Runtime::new().block_on(timeout(1000, unix::check())) {
         Ok(Ok(0)) => {}, Ok(Ok(n)) => return n, _ => return 120,
     }

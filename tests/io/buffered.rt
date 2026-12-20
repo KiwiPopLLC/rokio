@@ -1,0 +1,104 @@
+use rokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
+use rokio::time::timeout;
+
+#[derive(Drop)]
+struct Tape {
+    bytes: [u8; 128], pos: usize, end: usize, pause: usize, chunk: usize, closed: bool,
+}
+
+fn tape() -> Tape { Tape { bytes: [0u8; 128], pos: 0, end: 0, pause: 129, chunk: 1, closed: false } }
+
+impl AsyncRead for Tape {
+    fn poll_read<const N: usize>(&mut self, _cx: &mut Context<'_>, buf: &mut [u8; N])
+        -> Poll<Result<usize, isize>> {
+        if self.pos == self.pause { return Poll::Pending; }
+        let mut n = 0usize;
+        while n < N && n < self.chunk && self.pos < self.end {
+            buf[n] = self.bytes[self.pos];
+            self.pos += 1;
+            n += 1;
+        }
+        Poll::Ready(Ok(n))
+    }
+}
+
+impl AsyncWrite for Tape {
+    fn poll_write<const N: usize>(&mut self, _cx: &mut Context<'_>, buf: &[u8; N], pos: usize, len: usize)
+        -> Poll<Result<usize, isize>> {
+        if self.end == self.pause { return Poll::Pending; }
+        if self.end >= 128 || pos >= N || self.closed { return Poll::Ready(Err(-32)); }
+        if len == 0 { return Poll::Ready(Ok(0)); }
+        self.bytes[self.end] = buf[pos];
+        self.end += 1;
+        Poll::Ready(Ok(1))
+    }
+
+    fn poll_shutdown(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), isize>> {
+        self.closed = true;
+        Poll::Ready(Ok(()))
+    }
+}
+
+pub async fn check() -> u8 {
+    let mut writer = BufWriter::<Tape, 8>::new(tape());
+    if let Err(_) = writer.write_all(b"abc\nxyz", 7).await { return 31; }
+    if writer.buffered() != 7 || writer.get_ref().end != 0 { return 32; }
+    writer.get_mut().pause = 2;
+    if let Ok(_) = timeout(5, writer.flush()).await { return 33; }
+    if writer.buffered() != 5 || writer.get_ref().end != 2 { return 34; }
+    writer.get_mut().pause = 129;
+    if let Err(_) = writer.write_all(b"\nend", 4).await { return 35; }
+    if let Err(_) = writer.shutdown().await { return 36; }
+    let mut input = writer.into_inner();
+    if !input.closed || input.end != 11 { return 37; }
+    input.chunk = 7;
+    let mut r = BufReader::<Tape, 7>::new(input);
+    match r.fill_buf().await { Ok(7) => {}, _ => return 38 }
+    let mut line = [0u8; 5];
+    let mut used = 1usize;
+    match r.read_line(&mut line, &mut used).await { Ok(4) => {}, _ => return 39 }
+    if used != 5 || line[1] != b'a' || line[4] != 10 || r.available() != 3 { return 40; }
+    match r.skip_until(10).await { Ok(4) => {}, _ => return 41 }
+    let mut small = [0u8; 2];
+    used = 0;
+    match r.read_until(10, &mut small, &mut used).await { Err(-28) => {}, _ => return 42 }
+    if used != 2 || small[0] != b'e' || small[1] != b'n' { return 43; }
+    match r.read_u8().await { Ok(100) => {}, _ => return 44 }
+    match r.read_u16().await { Err(-61) => {}, _ => return 45 }
+    let mut raw = r.into_inner();
+    raw.pos = 0;
+    raw.pause = 2;
+    raw.chunk = 1;
+    let mut reader = BufReader::<Tape, 4>::new(raw);
+    used = 0;
+    if let Ok(_) = timeout(5, reader.read_line(&mut line, &mut used)).await { return 46; }
+    if used != 2 || line[1] != b'b' { return 47; }
+    reader.get_mut().pause = 129;
+    match reader.read_line(&mut line, &mut used).await { Ok(2) => {}, _ => return 48 }
+    if used != 4 || line[2] != b'c' || line[3] != 10 { return 49; }
+    numbers().await
+}
+
+async fn numbers() -> u8 {
+    let mut io = tape();
+    let min = -170141183460469231731687303715884105727i128 - 1;
+    let max = 340282366920938463463374607431768211455u128;
+    if let Err(_) = io.write_u16(258).await { return 50; }
+    if let Err(_) = io.write_u32_le(16909060).await { return 51; }
+    if let Err(_) = io.write_i8(-128).await { return 52; }
+    if let Err(_) = io.write_i32_le(-2147483647 - 1).await { return 53; }
+    if let Err(_) = io.write_i128(min).await { return 54; }
+    if let Err(_) = io.write_u128_le(max).await { return 55; }
+    if let Err(_) = io.write_f32(f32::from_bits(2147483648)).await { return 56; }
+    if let Err(_) = io.write_f64_le(f64::from_bits(9221120237041090561)).await { return 57; }
+    if io.bytes[0] != 1 || io.bytes[1] != 2 || io.bytes[2] != 4 || io.bytes[5] != 1 { return 58; }
+    match io.read_u16().await { Ok(258) => {}, _ => return 59 }
+    match io.read_u32_le().await { Ok(16909060) => {}, _ => return 60 }
+    match io.read_i8().await { Ok(v) => if v != -128 { return 61; }, _ => return 62 }
+    match io.read_i32_le().await { Ok(v) => if v != -2147483647 - 1 { return 63; }, _ => return 64 }
+    match io.read_i128().await { Ok(v) => if v != min { return 65; }, _ => return 66 }
+    match io.read_u128_le().await { Ok(v) => if v != max { return 67; }, _ => return 68 }
+    match io.read_f32().await { Ok(v) => if v.to_bits() != 2147483648 { return 69; }, _ => return 70 }
+    match io.read_f64_le().await { Ok(v) => if v.to_bits() != 9221120237041090561 { return 71; }, _ => return 72 }
+    0
+}
