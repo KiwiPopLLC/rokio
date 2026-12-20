@@ -1,0 +1,80 @@
+//! Lazy asynchronous initialization for tasks on one driver.
+use super::{AcquireError, Semaphore, TryAcquireError};
+use os::rt::{Option, UnsafeCell, mem};
+use os::rt::Option::{Some, None};
+
+#[derive(Drop)]
+pub struct OnceCell<T> {
+    value: UnsafeCell<Option<T>>,
+    gate: Semaphore,
+}
+
+#[derive(Drop)]
+pub enum SetError<T> {
+    AlreadyInitialized(T),
+    Initializing(T),
+    Io(T, isize),
+}
+
+#[derive(Drop)]
+pub enum InitError<E> { Acquire(AcquireError), Initializer(E) }
+
+impl<T: Drop> OnceCell<T> {
+    pub fn new() -> Result<Self, isize> {
+        let gate = match Semaphore::new(1) { Ok(g) => g, Err(e) => return Err(e) };
+        Ok(OnceCell { value: UnsafeCell::new(None), gate })
+    }
+
+    pub fn get(&self) -> Option<&T> {
+        // A shared borrow can only change None to Some. No reference
+        // escapes the empty case, and Some is immutable until &mut self.
+        match unsafe { &*self.value.get() } {
+            Some(v) => Some(v), None => None,
+        }
+    }
+
+    pub fn initialized(&self) -> bool { match self.get() { Some(_) => true, None => false } }
+
+    pub fn get_mut(&mut self) -> Option<&mut T> {
+        match self.value.get_mut() { Some(v) => Some(v), None => None }
+    }
+
+    pub fn take(&mut self) -> Option<T> { mem::replace(self.value.get_mut(), None) }
+    pub fn into_inner(self) -> Option<T> { self.value.into_inner() }
+
+    pub fn set(&self, value: T) -> Result<(), SetError<T>> {
+        if self.initialized() { return Err(SetError::AlreadyInitialized(value)); }
+        let permit = match self.gate.try_acquire() {
+            Ok(p) => p,
+            Err(TryAcquireError::Io(e)) => return Err(SetError::Io(value, e)),
+            Err(_) => return Err(SetError::Initializing(value)),
+        };
+        // No suspension or user callback between inspection and publish.
+        unsafe { *self.value.get() = Some(value); }
+        Ok(())
+    }
+
+    pub async fn get_or_init<F: Future<Output = T> + Drop>(&self, init: F) -> Result<&T, AcquireError> {
+        if let Some(v) = self.get() { return Ok(v); }
+        let permit = match self.gate.acquire().await { Ok(p) => p, Err(e) => return Err(e) };
+        if let Some(v) = self.get() { return Ok(v); }
+        let value = init.await;
+        // Only the permit holder can publish. Cancellation drops the permit.
+        unsafe { *self.value.get() = Some(value); }
+        match self.get() { Some(v) => Ok(v), None => Err(AcquireError::Io(-5)) }
+    }
+
+    pub async fn get_or_try_init<E: Drop, F: Future<Output = Result<T, E>> + Drop>(
+        &self, init: F,
+    ) -> Result<&T, InitError<E>> {
+        if let Some(v) = self.get() { return Ok(v); }
+        let permit = match self.gate.acquire().await {
+            Ok(p) => p, Err(e) => return Err(InitError::Acquire(e)),
+        };
+        if let Some(v) = self.get() { return Ok(v); }
+        let value = match init.await { Ok(v) => v, Err(e) => return Err(InitError::Initializer(e)) };
+        // The permit is still held. Errors leave the option empty.
+        unsafe { *self.value.get() = Some(value); }
+        match self.get() { Some(v) => Ok(v), None => Err(InitError::Acquire(AcquireError::Io(-5))) }
+    }
+}

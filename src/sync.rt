@@ -55,3 +55,5 @@ pub mod broadcast;
 mod notify;
 pub use notify::{Notify, Notified, Barrier, BarrierWaitResult};
 pub(crate) mod pipe;
+pub mod once_cell;
+pub use once_cell::OnceCell;

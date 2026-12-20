@@ -76,7 +76,7 @@ jobs:
           manifests=(crates)
           if [[ -f crates-standard ]]; then manifests+=(crates-standard); fi
           case "$PROJECT" in
-            rokio) manifests+=(crates-fs crates-fs-standard crates-signal crates-signal-standard crates-workers crates-join-set crates-sync crates-channels crates-time crates-io crates-sockets crates-select crates-spawn crates-net crates-owned crates-blocking crates-blocking-standard crates-join crates-echo-test) ;;
+            rokio) manifests+=(crates-fs crates-fs-standard crates-signal crates-signal-standard crates-workers crates-join-set crates-sync crates-sync-standard crates-channels crates-time crates-io crates-sockets crates-select crates-spawn crates-net crates-owned crates-blocking crates-blocking-standard crates-join crates-echo-test) ;;
             raxum) manifests+=(crates-json crates-service crates-http) ;;
           esac
           for manifest in "${manifests[@]}"; do

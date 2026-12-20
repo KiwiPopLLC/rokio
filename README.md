@@ -403,6 +403,19 @@ waits for every permit. Subsequent readers queue behind it. Guards borrow
 the lock, dereference to the protected value and release on drop. Exclusive
 access to a lock also supports `get_mut` and `into_inner`.
 
+`sync::OnceCell::<T>::new()` creates an empty cell. Pass an unpolled
+future to `cell.get_or_init(load())` or `cell.get_or_try_init(try_load())`.
+Only one initializer runs at a time. Waiters borrow its result. If the
+initializer fails or is cancelled, a waiter can initialize the cell.
+`once_cell::InitError` distinguishes acquisition failures from application
+errors. An initializer must never await initialization of its own cell.
+
+`get()` borrows the stored value without waiting. `set(value)` returns
+the original value on contention or duplicate initialization. Use
+`get_mut()` or `take()` under an exclusive borrow, or consume the cell
+with `into_inner()`. See the [cancellation and retry tests](tests/sync/once.rt).
+The focused synchronization proofs do not cover cell initialization.
+
 Use these types only on the single driver thread. Each lock or semaphore
 owns a nonblocking Linux eventfd. Constructors return a signed OS error
 on failure. Each queue allows 32 outstanding waiters. A semaphore holds
