@@ -1,0 +1,82 @@
+use rokio::io::{AsyncReadExt, AsyncWriteExt, BufWriter, DuplexStream, PipeWriter, PipeReader,
+    copy_bidirectional, copy_bidirectional_with_sizes, duplex, simplex};
+use rokio::time::timeout;
+
+fn discard<T: Drop>(_v: T) {}
+
+async fn simple() -> u8 {
+    match simplex::<0>() { Err(-22) => {}, _ => return 121 }
+    let (mut r, mut w) = match simplex::<3>() { Ok(pair) => pair, _ => return 122 };
+    let mut out = [0u8; 3];
+    if let Ok(_) = timeout(2, r.read(&mut out)).await { return 123; }
+    match w.write(b"abcd", 4).await { Ok(3) => {}, _ => return 124 }
+    if let Ok(_) = timeout(2, w.write(b"x", 1)).await { return 125; }
+    match r.read_u16().await { Ok(24930) => {}, _ => return 126 }
+    if let Err(_) = w.write_all(b"de", 2).await { return 127; }
+    if let Err(_) = w.shutdown().await { return 128; }
+    if let Err(_) = w.shutdown().await { return 129; }
+    match w.write(b"x", 1).await { Err(-32) => {}, _ => return 130 }
+    match r.read(&mut out).await { Ok(3) => {}, _ => return 131 }
+    if out[0] != b'c' || out[1] != b'd' || out[2] != b'e' { return 132; }
+    match r.read(&mut out).await { Ok(0) => {}, _ => return 133 }
+    0
+}
+
+async fn close_reader(r: PipeReader<1>) {
+    rokio::task::yield_now().await;
+    discard(r);
+}
+
+async fn close_writer(w: PipeWriter<1>) {
+    rokio::task::yield_now().await;
+    discard(w);
+}
+
+async fn closes() -> u8 {
+    let (mut a, b) = match duplex::<1>() { Ok(pair) => pair, _ => return 134 };
+    let (r, w) = b.into_split();
+    let (sent, _) = rokio::join!(a.write_all(b"abc", 3), close_reader(r));
+    match sent { Err(-32) => {}, _ => return 135 }
+    let (read, _) = rokio::join!(a.read(&mut [0u8; 1]), close_writer(w));
+    match read { Ok(0) => 0, _ => 136 }
+}
+
+async fn client(mut a: DuplexStream<1>) -> u8 {
+    if let Err(_) = a.write_all(b"hello", 5).await { return 137; }
+    if let Err(_) = a.shutdown().await { return 138; }
+    let mut out = [0u8; 2];
+    match a.read_exact(&mut out).await { Ok(2) => {}, _ => return 139 }
+    if out[0] != b'o' || out[1] != b'k' { return 140; }
+    match a.read(&mut out).await { Ok(0) => 0, _ => 141 }
+}
+
+async fn server(mut b: DuplexStream<2>) -> u8 {
+    let mut out = [0u8; 5];
+    match b.read_exact(&mut out).await { Ok(5) => {}, _ => return 142 }
+    if out[0] != b'h' || out[2] != b'l' || out[4] != b'o' { return 143; }
+    match b.read(&mut out).await { Ok(0) => {}, _ => return 144 }
+    match b.write_all(b"ok", 2).await { Ok(()) => 0, _ => 145 }
+}
+
+async fn proxy() -> u8 {
+    let (a, mut x) = match duplex::<1>() { Ok(pair) => pair, _ => return 146 };
+    let (b, y) = match duplex::<2>() { Ok(pair) => pair, _ => return 147 };
+    let mut y = BufWriter::<_, 8>::new(y);
+    if let Ok(_) = timeout(2, copy_bidirectional(&mut x, &mut y)).await { return 148; }
+    match copy_bidirectional_with_sizes::<_, _, 0, 1>(&mut x, &mut y).await {
+        Err(-22) => {}, _ => return 149,
+    }
+    let (left, counts, right) = rokio::join!(client(a),
+        copy_bidirectional_with_sizes::<_, _, 3, 4>(&mut x, &mut y), server(b));
+    if left != 0 { return left; }
+    if right != 0 { return right; }
+    match counts { Ok((5, 2)) => 0, _ => 150 }
+}
+
+pub async fn check() -> u8 {
+    let n = simple().await;
+    if n != 0 { return n; }
+    let n = closes().await;
+    if n != 0 { return n; }
+    proxy().await
+}
