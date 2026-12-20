@@ -1,0 +1,46 @@
+use rokio::net::{UnixAddr, UnixStream, UnixListener, UnixDatagram};
+use rokio::io::{AsyncReadExt, AsyncWriteExt};
+use rokio::time::timeout;
+
+pub async fn check() -> u8 {
+    if let Ok(_) = UnixAddr::new(b"") { return 121; }
+    if let Ok(_) = UnixAddr::new(b"a\0b") { return 122; }
+    if let Ok(_) = UnixAddr::new(&[b'x'; 108]) { return 123; }
+    if let Err(_) = UnixAddr::new(&[0u8; 108]) { return 124; }
+    let id = unsafe { os::gettid() } as u32;
+    let name = [0u8, b'r', b'o', b'k', 0, (id & 255) as u8, ((id >> 8) & 255) as u8, (id >> 16) as u8];
+    let listener = match UnixListener::bind(&name) { Ok(v) => v, _ => return 125 };
+    match listener.local_addr() { Ok(v) => if !v.is_abstract() { return 126; }, _ => return 127 }
+    if let Ok(_) = timeout(2, listener.accept()).await { return 128; }
+    let mut client = match UnixStream::connect(&name).await { Ok(v) => v, _ => return 129 };
+    let (server, addr) = match listener.accept().await { Ok(v) => v, _ => return 130 };
+    if !addr.is_unnamed() { return 131; }
+    let mut buf = [0u8; 3];
+    let (mut rx, mut tx) = client.split();
+    if let Err(_) = tx.write_all(b"abc", 3).await { return 132; }
+    let (mut read, mut write) = match server.into_split() { Ok(v) => v, _ => return 133 };
+    if let Err(_) = read.read_exact(&mut buf).await { return 134; }
+    if buf[2] != b'c' { return 135; }
+    if let Err(_) = write.write_all(&buf, 3).await { return 136; }
+    release(write);
+    if let Err(_) = rx.read_exact(&mut buf).await { return 137; }
+    match rx.read(&mut buf).await { Ok(0) => {}, _ => return 138 }
+    if let Err(_) = tx.write_all(b"hi", 2).await { return 139; }
+    match read.read(&mut buf).await { Ok(2) => {}, _ => return 140 }
+    let (mut a, mut b) = match UnixStream::pair() { Ok(v) => v, _ => return 141 };
+    if let Err(_) = a.shutdown().await { return 142; }
+    match b.read(&mut buf).await { Ok(0) => {}, _ => return 143 }
+    let (mut x, mut y) = match UnixDatagram::pair() { Ok(v) => v, _ => return 144 };
+    match x.send(b"", 0).await { Ok(0) => {}, _ => return 145 }
+    match y.recv(&mut buf).await { Ok(0) => {}, _ => return 146 }
+    let mut dest = match UnixDatagram::bind(&name) { Ok(v) => v, _ => return 147 };
+    let mut sender = match UnixDatagram::unbound() { Ok(v) => v, _ => return 148 };
+    if let Ok(_) = timeout(2, dest.recv_from(&mut buf)).await { return 149; }
+    if let Err(_) = sender.send_to(b"abcd", 4, &name).await { return 150; }
+    match dest.recv_from(&mut buf).await { Ok((3, a)) => if !a.is_unnamed() { return 151; }, _ => return 152 }
+    if let Err(_) = sender.connect(&name) { return 153; }
+    if let Err(_) = sender.send(b"ok", 2).await { return 154; }
+    match dest.recv(&mut buf).await { Ok(2) => 0, _ => 155 }
+}
+
+fn release<T: Drop>(value: T) {}

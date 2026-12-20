@@ -113,6 +113,30 @@ unsafe fn retype<From, To>(value: From) -> To;
 pub unsafe fn pin_place<T>(reference: &mut T) -> &pin mut T { unsafe { retype(reference) } }
 
 pub mod mem {
+    #[lang = "maybe_uninit"]
+    struct MaybeUninit<T>;
+    #[intrinsic = "uninit"]
+    unsafe fn uninit<Room>() -> Room;
+    #[intrinsic = "with_addr"]
+    fn with_addr<T>(pointer: *const T, address: usize) -> *mut T;
+
+    /// Initialize each slot separately, including when T is not Copy.
+    pub fn empty_slots<T, const N: usize>() -> [crate::Option<T>; N] {
+        // Fresh storage has the array's size and alignment. Write each
+        // element once, then move out the whole initialized array.
+        unsafe {
+            let mut room: MaybeUninit<[crate::Option<T>; N]> = uninit();
+            let base = &raw mut room as *mut crate::Option<T>;
+            let mut i = 0usize;
+            while i < N {
+                let slot = with_addr(base, addr(base) + i * size_of::<crate::Option<T>>());
+                store(slot, crate::Option::None);
+                i += 1;
+            }
+            load(base as *const [crate::Option<T>; N])
+        }
+    }
+
     #[intrinsic = "size_of"]
     pub fn size_of<T>() -> usize;
     #[intrinsic = "align_of"]

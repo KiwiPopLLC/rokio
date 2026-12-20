@@ -311,7 +311,7 @@ async fn deliver() -> bool {
 }
 ```
 
-- `sync::mpsc` uses a fixed ring of copyable values. Clone a sender to
+- `sync::mpsc` uses a fixed ring of owned values, including non-copyable payloads. Clone a sender to
   add a producer. `send` waits for space and `try_send` returns the value
   on failure. `recv` waits for an item and `try_recv` reports `Empty`
   when senders are still live. On `close`, new sends fail and blocked
@@ -319,6 +319,13 @@ async fn deliver() -> bool {
   reads report `Disconnected`. Dropping the last sender also lets the
   receiver drain. Cancellation while waiting drops a pending send's
   value and leaves an unread message in place for a pending receive.
+- `reserve().await` and `try_reserve()` return a borrowed permit. Dropping
+  it releases the slot. `permit.send(value)` commits without waiting, even
+  after an explicit receiver close. The receiver waits for held permits
+  before reporting disconnection. Dropping it releases buffered values.
+  Use `recv_many(&mut slots, limit)` to wait for one message and then take
+  available messages up to the limit. It overwrites the returned prefix.
+  Senders can await `closed()` and inspect `strong_count` and `same_channel`.
 - `sync::oneshot` transports one owned value, including non-copyable
   values with a destructor. Use `oneshot::Storage::<T>::new()` and
   `oneshot::channel(&mut storage)`. `send(value)` consumes the sender
@@ -454,6 +461,21 @@ A short receive buffer discards the excess unless the call peeks.
 Use `peek_from` to inspect the sender before consuming a message.
 See the [socket tests](tests/sockets/main.rt) for examples of changing
 TTL, TCP_NODELAY, reuse and buffer settings before or after binding.
+
+### Unix sockets and stream halves
+
+`UnixListener::bind(path)`, `UnixStream::connect(path).await` and
+`UnixDatagram::bind(path)` take byte arrays. A leading zero selects a
+Linux abstract name up to 108 bytes including that zero. Pathnames take
+up to 107 bytes without a terminator. The caller removes filesystem
+entries. A full stream backlog can return `-EAGAIN`. Use `pair()` on
+either stream or datagram sockets for unnamed local communication.
+See the [socket tests](tests/sockets/unix.rt) for address handling and cancellation.
+
+TCP and Unix streams support borrowed `split()` and owned `into_split()`.
+The owned form duplicates a descriptor and can fail. Dropping the owned
+writer shuts down the write side while the reader can still receive.
+Borrowed halves leave the stream open when their borrows end.
 
 ## Clocks and deadlines
 
