@@ -4,7 +4,7 @@ Start from a current `main` branch. For vulnerabilities follow [SECURITY.md](SEC
 For a bug report give the commit, compiler revision, manifest, platform,
 expected result and a small Rattle example using synthetic data.
 
-1. Follow the [installation guide](https://github.com/KiwiPopLLC/raxum/tree/v0.1.0-preview.1/docs) and [repository conventions](AGENTS.md).
+1. Follow the [installation guide](https://github.com/KiwiPopLLC/raxum/tree/main/docs) and [repository conventions](AGENTS.md).
    Keep adapters optional and put executable examples and tests in Rattle.
 2. Cover the successful path, a boundary and a failure. Preserve typed errors
    and document capacity, ownership and any new unsafe assumptions.

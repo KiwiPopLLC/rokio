@@ -1,0 +1,8 @@
+Rattle
+Copyright 2026 Anthropic PBC
+
+This product includes software developed at Anthropic PBC.
+
+bootstrap/core/lib.rt adapts the Future and Drop proof interfaces
+from the Rattle core library, licensed under the Apache License, Version 2.0.
+https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/library/core
