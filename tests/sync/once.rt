@@ -1,0 +1,53 @@
+use rokio::sync::OnceCell;
+use rokio::sync::once_cell::{InitError, SetError};
+use rokio::future::join;
+use rokio::time::{sleep, timeout};
+use os::rt::Option::{Some, None};
+
+async fn slow(value: u32) -> u32 { sleep(15).await; value }
+async fn fail() -> Result<u32, u8> { Err(42) }
+async fn succeed() -> Result<u32, u8> { Ok(27) }
+async fn counted(calls: &mut u32) -> u32 { *calls += 1; 33 }
+
+async fn compete(cell: &OnceCell<u32>) -> u8 {
+    match cell.set(4) { Err(SetError::Initializing(4)) => {}, _ => return 61 }
+    let mut calls = 0u32;
+    match cell.get_or_init(counted(&mut calls)).await {
+        Ok(value) => if *value != 9 || calls != 0 { return 62; },
+        _ => return 63,
+    }
+    0
+}
+
+async fn check(cell: &OnceCell<u32>) -> u8 {
+    if let Some(_) = cell.get() { return 64; }
+    match cell.get_or_try_init(fail()).await { Err(InitError::Initializer(42)) => {}, _ => return 65 }
+    if cell.initialized() { return 66; }
+    let (cancelled, retry) = join(timeout(2, cell.get_or_init(slow(5))), cell.get_or_try_init(succeed())).await;
+    match (cancelled, retry) {
+        (Err(_), Ok(v)) => if *v != 27 { return 67; },
+        _ => return 68,
+    }
+    match cell.set(6) { Err(SetError::AlreadyInitialized(6)) => 0, _ => 69 }
+}
+
+async fn shared(cell: &OnceCell<u32>) -> u8 {
+    match join(cell.get_or_init(slow(9)), compete(cell)).await {
+        (Ok(v), n) => if *v == 9 { n } else { 70 }, _ => 71,
+    }
+}
+
+pub fn run() -> u8 {
+    let mut cell = match OnceCell::<u32>::new() { Ok(c) => c, _ => return 72 };
+    match rokio::block_on(timeout(2000, check(&cell))) {
+        Ok(Ok(0)) => {}, Ok(Ok(n)) => return n, _ => return 73,
+    }
+    match cell.take() { Some(27) => {}, _ => return 74 }
+    match rokio::block_on(timeout(2000, shared(&cell))) {
+        Ok(Ok(0)) => {}, Ok(Ok(n)) => return n, _ => return 75,
+    }
+    match cell.get_mut() { Some(v) => *v += 1, _ => return 76 }
+    match cell.take() { Some(10) => {}, _ => return 77 }
+    if let Err(_) = cell.set(81) { return 78; }
+    match cell.into_inner() { Some(81) => 0, _ => 79 }
+}
