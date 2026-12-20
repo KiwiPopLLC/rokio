@@ -1,4 +1,4 @@
-use rokio::task::spawn_blocking;
+use rokio::task::{spawn_blocking, spawn_blocking_owned};
 
 fn worker(id: u64) -> u64 {
     // This syscall returns the calling thread ID without accessing memory.
@@ -13,6 +13,12 @@ async fn check() -> u8 {
     let b = match unsafe { spawn_blocking(worker, id) } { Ok(t) => t, _ => return 2 };
     match a.await { Ok(18446744073709551615) => {}, _ => return 3 }
     match b.await { Ok(18446744073709551615) => {}, _ => return 4 }
+    let result = typed().await;
+    if result != 0 { return result; }
+    let result = dropped(true).await;
+    if result != 0 { return result; }
+    let result = dropped(false).await;
+    if result != 0 { return result; }
     0
 }
 
@@ -20,4 +26,96 @@ fn main() -> u8 {
     match rokio::block_on(rokio::time::timeout(2000, check())) {
         Ok(Ok(code)) => code, _ => 5,
     }
+}
+
+#[derive(Drop)]
+struct Input { bytes: [u8; 8192], index: usize }
+
+#[derive(Drop)]
+struct Output { value: u8, thread: u64 }
+
+fn select(input: Input) -> Result<Output, usize> {
+    if input.index >= 8192 { return Err(input.index); }
+    Ok(Output { value: input.bytes[input.index], thread: unsafe { os::gettid() } as u64 })
+}
+
+async fn typed() -> u8 {
+    let mut input = Input { bytes: [0u8; 8192], index: 8191 };
+    input.bytes[8191] = 137;
+    let bad = Input { bytes: [0u8; 8192], index: 8192 };
+    // Owned arrays and scalar results have no driver or thread affinity.
+    let a = match unsafe { spawn_blocking_owned(select, input) } { Ok(t) => t, _ => return 6 };
+    let b = match unsafe { spawn_blocking_owned(select, bad) } { Ok(t) => t, _ => return 7 };
+    match a.await {
+        Ok(Ok(v)) => if v.value != 137 || v.thread == unsafe { os::gettid() } as u64 { return 8; },
+        _ => return 9,
+    }
+    match b.await { Ok(Err(8192)) => 0, _ => 10 }
+}
+
+struct Socket { fd: u32 }
+
+impl Drop for Socket {
+    fn drop(&mut self) { unsafe { os::close(self.fd); } }
+}
+
+impl Socket {
+    fn send(&self, marker: u8) -> bool {
+        // One live byte. Suppress SIGPIPE if the test has already timed out.
+        unsafe { os::send(self.fd, &raw const marker, 1, 16384, 0 as *const u8, 0) == 1 }
+    }
+
+    async fn receive(&self) -> u8 {
+        let mut byte = 0u8;
+        loop {
+            // MSG_DONTWAIT on the parent endpoint. Zero denotes EOF.
+            let n = unsafe { os::recvfrom_no_address(self.fd, &raw mut byte, 1, 64, 0) };
+            if n == 1 { return byte; }
+            if n == 0 { return 0; }
+            if n != -11 && n != -4 { return 255; }
+            rokio::time::sleep(1).await;
+        }
+    }
+}
+
+#[derive(Drop)]
+struct Gate { socket: Socket, wait: bool }
+
+struct Receipt { socket: Socket }
+
+impl Drop for Receipt {
+    fn drop(&mut self) { self.socket.send(2); }
+}
+
+fn respond(gate: Gate) -> Receipt {
+    if gate.wait {
+        let mut byte = 0u8;
+        // Only the worker blocks. The parent sends after detaching.
+        unsafe { os::read(gate.socket.fd, &raw mut byte, 1); }
+    }
+    gate.socket.send(1);
+    Receipt { socket: gate.socket }
+}
+
+async fn dropped(wait: bool) -> u8 {
+    let mut pair = [0u32; 2];
+    // A private blocking SOCK_SEQPACKET pair. Each thread owns one end.
+    if unsafe { os::socketpair(1, 524293, 0, &raw mut pair as *mut u8) } < 0 { return 11; }
+    let parent = Socket { fd: pair[0] };
+    let gate = Gate { socket: Socket { fd: pair[1] }, wait };
+    {
+        // Both values own their descriptors. Cleanup is safe on either thread.
+        let task = match unsafe { spawn_blocking_owned(respond, gate) } {
+            Ok(t) => t, _ => return 12,
+        };
+        if !wait {
+            if parent.receive().await != 1 { return 13; }
+            rokio::time::sleep(5).await;
+        }
+    }
+    if wait {
+        if !parent.send(3) || parent.receive().await != 1 { return 14; }
+    }
+    if parent.receive().await != 2 || parent.receive().await != 0 { return 15; }
+    0
 }

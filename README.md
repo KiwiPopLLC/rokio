@@ -222,6 +222,25 @@ detaches the worker. The worker may finish after the runtime exits.
 including Rokio tasks, channels, locks or the runtime. Pass owned numeric
 values. Use `MultiThread` for jobs that need their own async driver.
 
+For owned records and typed errors, use
+`unsafe { task::spawn_blocking_owned(work, input) }`. A function
+`fn(I) -> O` yields an `OwnedBlockingTask<I, O>`. Awaiting it returns
+`Result<O, isize>`, preserving a nested application result separately
+from an OS failure. Both types must implement `Drop` and be `'static`.
+
+**Safety** The caller must also guarantee that both values and their
+destructors can move between threads and run on either one. The bootstrap
+core cannot enforce this. Never pass driver-local handles or borrowed
+state. Dropping the handle detaches the job. An unread result is destroyed
+by the last owner. The mapping holds both values and is rounded up to
+whole pages. Alignment above 4096 fails with `-EOVERFLOW`. Leave stack
+space on both threads for the values passed by move.
+
+The [blocking tests](tests/blocking.rt) cover a multi-page input, a typed
+error, and destructor delivery with an abandoned handle. The focused
+`task-owned-fits` check covers the size and alignment decision. Atomic
+ownership, thread scheduling and user destructors remain outside the proof.
+
 ### Filesystem operations
 
 `fs::read(path, &mut bytes).await` returns the number of bytes in a whole
@@ -697,7 +716,7 @@ Set `manifest` to the desired test file before building.
 | [crates-io](crates-io) | Partial reads and writes, EOF, flush, shutdown, adapters and copy |
 | [crates-net](crates-net) | Generic I/O, TCP acceptance and refusal |
 | [crates-workers](crates-workers) | Stealing while a driver is blocked, pinned children, queue draining and 1–16 workers |
-| [crates-blocking](crates-blocking) | Worker thread IDs and full-width results |
+| [crates-blocking](crates-blocking) | Worker thread IDs, full-width results and owned jobs on both cores |
 | [crates-sockets](crates-sockets) | A and AAAA loopback fixtures, IPv4 and IPv6 TCP and UDP readiness, socket options, half-close and datagrams |
 | [crates-echo-test](crates-echo-test) | The real echo workers, an idle client, backpressure and 100 reconnects |
 | [crates-echo](crates-echo) | Four-worker loopback example. The first line is its port |
