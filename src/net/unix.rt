@@ -3,6 +3,7 @@
 use super::{Socket, TcpListener, TcpStream, UdpSocket, NONBLOCK_CLOEXEC,
             MSG_NOSIGNAL, unit, size};
 
+impl core::clone::Clone for UnixAddr { fn clone(&self) -> Self { *self } }
 #[derive(Copy, Drop)]
 pub struct UnixAddr { raw: [u8; 128], len: u32 }
 

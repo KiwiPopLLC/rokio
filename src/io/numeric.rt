@@ -1,4 +1,5 @@
 //! Fixed-width binary values. Poll at most one transport operation per turn.
+use os::rt::{Context, Poll};
 use super::{AsyncRead, AsyncWrite};
 
 pub struct ReadNumber<'a, R, T> {
@@ -31,7 +32,7 @@ impl<'a, R: AsyncRead, T> Future for ReadNumber<'a, R, T> {
                 self.filled += n;
             }
         }
-        if self.filled < self.len { cx.wake_by_ref(); return Poll::Pending; }
+        if self.filled < self.len { os::rt::set(cx, os::rt::Wait::Runnable); return Poll::Pending; }
         let mut word = 0u128;
         let mut i = 0usize;
         while i < self.len {
@@ -91,7 +92,7 @@ impl<'a, W: AsyncWrite> Future for WriteNumber<'a, W> {
             }
         }
         if self.sent == self.len { return Poll::Ready(Ok(())); }
-        cx.wake_by_ref();
+        os::rt::set(cx, os::rt::Wait::Runnable);
         Poll::Pending
     }
     fn finish(pin self) {}

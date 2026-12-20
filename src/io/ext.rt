@@ -1,3 +1,4 @@
+use os::rt::{Context, Poll};
 use super::{AsyncRead, AsyncWrite, AsyncReadExt, AsyncWriteExt};
 
 pub struct ReadExact<'a, R, const N: usize> {
@@ -24,7 +25,7 @@ impl<'a, R: AsyncRead, const N: usize> Future for ReadExact<'a, R, N> {
             }
         }
         if self.filled == N { return Poll::Ready(Ok(N)); }
-        cx.wake_by_ref();
+        os::rt::set(cx, os::rt::Wait::Runnable);
         Poll::Pending
     }
     fn finish(pin self) {}

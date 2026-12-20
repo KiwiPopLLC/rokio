@@ -1,5 +1,6 @@
 //! A bounded ring with an independent cursor per receiver.
-use core::{Copy, UnsafeCell, mem, Option};
+use os::rt::{Context, Poll};
+use os::rt::{Copy, UnsafeCell, mem, Option};
 use super::shared::Shared;
 use super::subscribers::Subscribers;
 pub use super::subscribers::Closed;
@@ -7,13 +8,16 @@ pub use super::subscribers::Closed;
 pub mod error {
     #[derive(Drop)]
     pub struct SendError<T>(pub T);
+    impl core::clone::Clone for RecvError { fn clone(&self) -> Self { *self } }
     #[derive(Copy, Drop)]
     pub enum RecvError { Closed, Lagged(u64), Io(isize) }
+    impl core::clone::Clone for TryRecvError { fn clone(&self) -> Self { *self } }
     #[derive(Copy, Drop)]
     pub enum TryRecvError { Closed, Empty, Lagged(u64) }
 }
 use error::{SendError, RecvError, TryRecvError};
 
+impl<T: core::marker::Copy> core::clone::Clone for Entry<T> { fn clone(&self) -> Self { *self } }
 #[derive(Copy, Drop)]
 enum Entry<T> { Empty, Value(T) }
 #[derive(Drop)]

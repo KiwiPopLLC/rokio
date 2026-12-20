@@ -1,7 +1,8 @@
 //! Shared bookkeeping for watch and broadcast. Every receiver owns an
 //! independent readiness counter so a fast reader cannot drain another's wake.
+use os::rt::{Context, Poll};
 use super::Signal;
-use core::UnsafeCell;
+use os::rt::UnsafeCell;
 
 #[derive(Drop)]
 struct Slot {

@@ -1,5 +1,5 @@
 //! Bounded multi-producer, single-consumer channels.
-use core::{UnsafeCell, Option};
+use os::rt::{UnsafeCell, Option};
 use super::shared::Shared;
 use super::{Semaphore, SemaphorePermit, TryAcquireError, AcquireError};
 
@@ -59,7 +59,7 @@ fn create<T: Drop, const N: usize>() -> Result<Channel<T, N>, isize> {
     if N == 0 { return Err(-22); }
     let spaces = match Semaphore::new(N) { Ok(s) => s, Err(e) => return Err(e) };
     let items = match Semaphore::new(0) { Ok(s) => s, Err(e) => return Err(e) };
-    let ring = Ring { entries: core::mem::empty_slots(), head: 0, len: 0, senders: 1, closed: false, discarded: false, reserved: 0 };
+    let ring = Ring { entries: os::rt::mem::empty_slots(), head: 0, len: 0, senders: 1, closed: false, discarded: false, reserved: 0 };
     Ok(Channel { ring: UnsafeCell::new(ring), spaces, items, closed: super::Notify::new() })
 }
 
@@ -99,7 +99,7 @@ impl<T, const N: usize> Channel<T, N> {
     fn pop(&self, permit: SemaphorePermit<'_>) -> Result<T, isize> {
         let ring = unsafe { &mut *self.ring.get() };
         if ring.len == 0 { return Err(-22); }
-        let slot = core::mem::replace(&mut ring.entries[ring.head], Option::None);
+        let slot = os::rt::mem::replace(&mut ring.entries[ring.head], Option::None);
         let value = match slot { Option::Some(v) => v, _ => return Err(-22) };
         ring.head = advance(ring.head, 1, N);
         ring.len -= 1;
@@ -133,7 +133,7 @@ impl<'a, T, const N: usize> Sender<'a, T, N> {
     pub fn strong_count(&self) -> usize { unsafe { (*self.channel.ring.get()).senders } }
 
     pub fn same_channel(&self, other: &Sender<'_, T, N>) -> bool {
-        core::mem::addr(self.channel.ring.get()) == core::mem::addr(other.channel.ring.get())
+        os::rt::mem::addr(self.channel.ring.get()) == os::rt::mem::addr(other.channel.ring.get())
     }
 
     pub async fn closed(&self) -> Result<(), isize> {

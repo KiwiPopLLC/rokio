@@ -1,11 +1,14 @@
 //! One owned message in borrowed or owned storage. Waiting never borrows the payload.
+use os::rt::{Context, Poll};
 use super::shared::Shared;
 use super::Signal;
-use core::UnsafeCell;
+use os::rt::UnsafeCell;
 
 pub mod error {
+    impl core::clone::Clone for RecvError { fn clone(&self) -> Self { *self } }
     #[derive(Copy, Drop)]
     pub struct RecvError {}
+    impl core::clone::Clone for TryRecvError { fn clone(&self) -> Self { *self } }
     #[derive(Copy, Drop)]
     pub enum TryRecvError { Empty, Closed }
 }
@@ -88,7 +91,7 @@ impl<'a, T: Drop> Future for Closed<'a, T> {
 impl<T> Channel<T> {
     fn take(&self) -> Result<T, TryRecvError> {
         let state = unsafe { &mut *self.state.get() };
-        match core::mem::replace(&mut state.value, Err(())) {
+        match os::rt::mem::replace(&mut state.value, Err(())) {
             Ok(v) => { state.receiving = false; Ok(v) }
             Err(_) => if state.sending && state.receiving {
                 Err(TryRecvError::Empty)

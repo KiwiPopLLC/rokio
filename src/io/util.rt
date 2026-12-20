@@ -1,3 +1,4 @@
+use os::rt::{Context, Poll};
 use super::{AsyncRead, AsyncWrite};
 
 #[derive(Drop)]

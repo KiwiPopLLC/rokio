@@ -1,0 +1,186 @@
+//! Bridge the standard core's Waker to Rokio's one-driver-per-thread execution.
+//! The current wait belongs to a single poll. Nested polls exchange values
+//! instead of retaining references into parent futures.
+pub use core::task::{Context, Poll};
+pub use core::marker::Copy;
+pub use core::option::Option;
+pub use core::cell::UnsafeCell;
+// A compound wait owns descriptor numbers. No task pointers survive poll.
+#[derive(Drop)]
+pub struct Interests {
+    pub fds: [u32; 16],
+    pub flags: [u32; 16],
+    pub len: usize,
+    pub deadline: u64,
+}
+
+#[derive(Drop)]
+pub enum Wait {
+    Runnable,
+    Io(u32, u32),
+    IoUntil(u32, u32, u64),
+    Many(Interests),
+    Until(u64),
+    Dormant,
+    Failed(isize),
+}
+
+#[intrinsic = "retype"]
+unsafe fn retype<From, To>(value: From) -> To;
+
+/// Safety
+/// The referenced value must stay at this address until it is dropped,
+/// even after this borrow ends. Retyping preserves the exclusive borrow.
+pub unsafe fn pin_place<T>(reference: &mut T) -> &pin mut T { unsafe { retype(reference) } }
+
+#[intrinsic = "spawn"]
+pub unsafe fn spawn_thread<T>(entry: unsafe fn(*mut T), argument: *mut T, stack_size: u64) -> bool;
+
+pub mod mem {
+    pub use core::mem::{replace, align_of, size_of};
+    pub fn empty_slots<T, const N: usize>() -> [Option<T>; N] {
+        core::array::from_fn(|_| None)
+    }
+    #[intrinsic = "addr"]
+    pub fn addr<T>(pointer: *const T) -> usize;
+    #[intrinsic = "map_pages"]
+    pub unsafe fn map_pages(bytes: usize) -> *mut u8;
+    #[intrinsic = "unmap_pages"]
+    pub unsafe fn unmap_pages(start: *mut u8, bytes: usize);
+    #[intrinsic = "drop_in_place"]
+    pub unsafe fn drop_in_place<T: Drop>(target: *mut T);
+    #[intrinsic = "store"]
+    pub unsafe fn store<T>(target: *mut T, value: T);
+}
+
+// Only primitive fields may be zero-initialized as thread locals.
+#[derive(Drop)]
+struct Slot {
+    tag: u8, fd: u32, flags: u32, deadline: u64, code: isize, many: Interests,
+}
+
+#[thread_local]
+static CURRENT: UnsafeCell<Slot>;
+
+pub fn swap(wait: Wait) -> Wait {
+    // No reference escapes this operation or spans a call to user code.
+    let s = unsafe { &mut *CURRENT.get() };
+    let old = match s.tag {
+        1 => Wait::Runnable,
+        2 => Wait::Io(s.fd, s.flags),
+        3 => Wait::IoUntil(s.fd, s.flags, s.deadline),
+        4 => Wait::Until(s.deadline),
+        5 => Wait::Many(Interests { fds: s.many.fds, flags: s.many.flags,
+            len: s.many.len, deadline: s.many.deadline }),
+        6 => Wait::Failed(s.code),
+        _ => Wait::Dormant,
+    };
+    match wait {
+        Wait::Runnable => s.tag = 1,
+        Wait::Io(fd, flags) => { s.tag = 2; s.fd = fd; s.flags = flags; }
+        Wait::IoUntil(fd, flags, end) => { s.tag = 3; s.fd = fd; s.flags = flags; s.deadline = end; }
+        Wait::Until(end) => { s.tag = 4; s.deadline = end; }
+        Wait::Many(set) => { s.tag = 5; s.many = set; }
+        Wait::Failed(code) => { s.tag = 6; s.code = code; }
+        Wait::Dormant => s.tag = 0,
+    }
+    old
+}
+
+pub fn set(_cx: &mut Context<'_>, wait: Wait) { swap(wait); }
+pub fn take(_cx: &mut Context<'_>) -> Wait { swap(Wait::Dormant) }
+pub fn failed(_cx: &mut Context<'_>) -> bool { unsafe { (*CURRENT.get()).tag == 6 } }
+
+// A task owns one eventfd only after a caller clones the standard waker.
+// External clones own duplicated descriptors, never pointers into a future.
+pub struct Wake { fd: isize }
+
+#[thread_local]
+static ACTIVE: UnsafeCell<isize>;
+
+impl Wake {
+    pub fn new() -> Self { Wake { fd: -1 } }
+
+    /// Safety
+    /// Enter once for this task. Call leave on the same object and thread
+    /// before dropping it, returning to the driver, or entering a second task.
+    pub unsafe fn enter(&mut self) {
+        if self.fd >= 0 {
+            let mut value = 0u64;
+            // A read clears all notifications before the new poll. EAGAIN
+            // means that an unrelated descriptor or timer woke this task.
+            loop {
+                let rc = unsafe { crate::read(self.fd as u32, &raw mut value as *mut u8, 8) };
+                if rc != -4 { break; }
+            }
+        }
+        // Rokio rejects nested drivers. Zero denotes no active task and
+        // one denotes a live task that has never exported a waker.
+        unsafe { *ACTIVE.get() = self.fd + 2; }
+    }
+
+    /// Safety
+    /// This task must own the current thread's active poll.
+    pub unsafe fn leave(&mut self) -> Wait {
+        self.fd = unsafe { mem::replace(&mut *ACTIVE.get(), 0) } - 2;
+        if self.fd < 0 { Wait::Dormant } else { Wait::Io(self.fd as u32, 1) }
+    }
+}
+
+impl Drop for Wake {
+    fn drop(&mut self) {
+        if self.fd >= 0 { unsafe { crate::close(self.fd as u32); } }
+    }
+}
+
+// -1 is a poll-local proxy, reachable only via a borrowed Context. Cloning
+// through Task::waker always replaces the proxy with an owned descriptor.
+struct Notification(isize);
+
+impl Drop for Notification {
+    fn drop(&mut self) {
+        if self.0 >= 0 { unsafe { crate::close(self.0 as u32); } }
+    }
+}
+
+impl core::task::Task for Notification {
+    fn wake_by_ref(&self) {
+        if self.0 == -1 {
+            swap(Wait::Runnable);
+            return;
+        }
+        let value = 1u64;
+        // Nonblocking eventfd coalesces wakes. EAGAIN means already readable.
+        while unsafe { crate::write(self.0 as u32, &raw const value as *const u8, 8) } == -4 {}
+    }
+
+    fn waker(&self) -> core::task::Waker {
+        let mut fd = self.0;
+        if fd == -1 {
+            fd = unsafe { *ACTIVE.get() } - 2;
+            if fd == -1 {
+                fd = unsafe { crate::eventfd2(0, 526336) };
+                if fd < 0 { panic!("cannot allocate a wake descriptor"); }
+                unsafe { *ACTIVE.get() = fd + 2; }
+            }
+        }
+        if fd < 0 { panic!("no active task"); }
+        let copy = unsafe { crate::fcntl_dupfd_cloexec(fd as u32, 1030, 0) };
+        if copy < 0 { panic!("cannot duplicate a wake descriptor"); }
+        core::task::Waker::new(Notification(copy))
+    }
+}
+
+pub fn local_waker() -> core::task::Waker { core::task::Waker::new(Notification(-1)) }
+
+#[macro_export]
+macro_rules! with_wait {
+    ($wait:expr, $cx:ident, $work:expr) => {{
+        let previous = $crate::rt::swap($crate::rt::Wait::Dormant);
+        let local = $crate::rt::local_waker();
+        let mut $cx = $crate::rt::Context::from_waker(&local);
+        let outcome = $work;
+        *$wait = $crate::rt::swap(previous);
+        outcome
+    }};
+}

@@ -1,9 +1,10 @@
 //! Whole-file operations run on dedicated threads. A worker owns all input
 //! and one end of a socket pair. Cancellation never invalidates its buffers.
-use core::mem;
+use os::rt::mem;
 use crate::net::UnixStream;
 use crate::io::{AsyncReadExt, AsyncWriteExt};
 
+impl core::clone::Clone for Op { fn clone(&self) -> Self { *self } }
 #[derive(Copy, Drop)]
 enum Op { Read, Write, Append, CreateNew, Exists, Mkdir, Rmdir, RemoveTree, Unlink, Rename, Link, Symlink }
 
@@ -151,7 +152,7 @@ async fn run<const P: usize, const Q: usize, const N: usize, const M: usize>(
     let job = page as *mut Job<N>;
     // The fresh page-aligned mapping fits the entire job, including input.
     unsafe { mem::store(job, Job { op, path, to, data, len, reply }); }
-    if !unsafe { core::spawn_thread(worker::<N>, job, 0) } {
+    if !unsafe { os::rt::spawn_thread(worker::<N>, job, 0) } {
         unsafe { release(job); }
         return Err(-11);
     }

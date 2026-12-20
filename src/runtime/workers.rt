@@ -1,6 +1,7 @@
 //! A pool of thread-local async drivers. Only numeric messages cross
 //! threads. Each future is constructed and pinned on its selected worker.
-use core::{mem, Wait};
+use os::rt::{Context, Poll};
+use os::rt::{mem, Wait};
 use crate::task::{spawn, BlockingTask};
 use crate::task::blocking::{Endpoint, deliver};
 use crate::runtime::Runtime;
@@ -59,7 +60,7 @@ impl<'a> Future for Receive<'a> {
     type Output = Result<([u64; 2], usize), ()>;
     fn poll(&pin mut self, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut msg = [0u64; 2];
-        let mut wait = core::Interests {
+        let mut wait = os::rt::Interests {
             fds: [0u32; 16], flags: [1u32; 16], len: 0, deadline: 18446744073709551615,
         };
         let mut i = 0usize;
@@ -74,7 +75,7 @@ impl<'a> Future for Receive<'a> {
                     else { rotation::advance(index, 1, self.queues.count) };
                 return Poll::Ready(Ok((msg, victim)));
             }
-            if n == -4 { cx.wake_by_ref(); return Poll::Pending; }
+            if n == -4 { os::rt::set(cx, os::rt::Wait::Runnable); return Poll::Pending; }
             if n == -11 {
                 wait.fds[wait.len] = fd;
                 wait.len += 1;
@@ -83,7 +84,7 @@ impl<'a> Future for Receive<'a> {
             i += 1;
         }
         if wait.len == 0 { return Poll::Ready(Err(())); }
-        *cx.0 = Wait::Many(wait);
+        os::rt::set(cx, Wait::Many(wait));
         Poll::Pending
     }
     fn finish(pin self) {}
@@ -139,7 +140,7 @@ impl MultiThread {
             // Only a successful launch transfers ownership to the new thread.
             let p = page as *mut Launch<F>;
             unsafe { mem::store(p, Launch { make, queues }); }
-            if !unsafe { core::spawn_thread(worker::<F>, p, 0) } {
+            if !unsafe { os::rt::spawn_thread(worker::<F>, p, 0) } {
                 unsafe {
                     let _ = mem::replace(&mut (*p).queues, Queues::empty());
                     mem::unmap_pages(page, 4096);

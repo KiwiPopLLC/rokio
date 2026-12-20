@@ -10,3 +10,8 @@ pub mod net;
 pub mod future;
 pub mod sync;
 pub mod fs;
+
+/// Helpers available under both the bootstrap and standard cores.
+pub mod support {
+    pub use os::rt::mem::empty_slots;
+}

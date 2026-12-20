@@ -212,3 +212,16 @@ pub mod process;
 
 #[intrinsic = "spawn"]
 pub unsafe fn spawn_thread<T>(entry: unsafe fn(*mut T), argument: *mut T, stack_size: u64) -> bool;
+
+// Match the standard core's borrowed polling convention for movable futures.
+impl<'a, F: Future + Unpin> Future for &'a mut F {
+    type Output = F::Output;
+    fn poll(&pin mut self, context: &mut Context<'_>) -> Poll<F::Output> {
+        F::poll(&pin mut **self, context)
+    }
+    fn finish(pin self) {}
+}
+pub mod option { pub use crate::Option; }
+pub mod task { pub use crate::{Context, Poll}; }
+pub mod cell { pub use crate::UnsafeCell; }
+pub mod operations { pub use crate::mem::{addr, map_pages, store}; }

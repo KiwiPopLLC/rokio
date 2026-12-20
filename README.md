@@ -10,6 +10,24 @@ while one is idle or slow to read.
 compiler produces an unproved executable. This build has no production
 safety guarantees.
 
+## Using the standard core
+
+Use [crates-standard](crates-standard) with a sibling checkout of Rattle
+at `3237c1496` to link Rokio with libraries that use the standard core,
+including Ravel JSON. Select both `core` and `os` from that manifest and
+pass `--library-crates core,os`. The default manifests still use the
+standalone bootstrap core. Application futures built with the standard
+core import `core::task::{Context, Poll}` and call `cx.waker().wake_by_ref()`.
+
+The standard adapter saves a wait for each nested poll on the driver
+thread. Self-wakes request another turn. The first clone of a task's
+waker allocates a nonblocking eventfd. Each clone owns a duplicate, so
+waking after cancellation cannot reach a freed frame. Close clones by
+dropping them. Cloning is infallible in the core API and panics if the
+process runs out of descriptors. A task that exported a waker reserves
+one of the 16 descriptor interests until completion. Keep one driver per
+thread. The adapter and OS interactions are outside the focused proofs.
+
 ## A scoped runtime
 
 ```rattle

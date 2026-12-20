@@ -1,7 +1,7 @@
 //! Guards own permits and borrow their lock. A queued writer waits for
 //! all permits, so newly arriving readers cannot take its place.
 use core::ops::{Deref, DerefMut};
-use core::UnsafeCell;
+use os::rt::UnsafeCell;
 use super::{Semaphore, SemaphorePermit, AcquireError, TryAcquireError};
 
 #[derive(Drop)]

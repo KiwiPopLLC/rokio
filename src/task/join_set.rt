@@ -1,7 +1,8 @@
 //! A bounded collection of independently scheduled current-thread tasks.
+use os::rt::{Context, Poll};
 use super::{AbortHandle, Id, JoinError, JoinHandle, spawn};
-use core::{Option, Wait, Interests, mem};
-use core::Option::{Some, None};
+use os::rt::{Option, Wait, Interests, mem};
+use os::rt::Option::{Some, None};
 
 pub struct JoinSet<T: Drop> {
     entries: [Option<JoinHandle<T>>; 16],
@@ -75,7 +76,7 @@ impl<T: Drop> JoinSet<T> {
         }
         if let Some(h) = handle {
             let mut wait = Wait::Dormant;
-            match h.poll_result(&mut Context(&mut wait)) {
+            match os::with_wait!(&mut wait, inner, h.poll_result(&mut inner)) {
                 Poll::Ready(Ok(value)) => return Some(Ok((h.id(), value))),
                 Poll::Ready(Err(error)) => return Some(Err(error)),
                 Poll::Pending => {}
@@ -100,7 +101,7 @@ impl<T: Drop> JoinSet<T> {
             if let Some(h) = &self.entries[i] { wait.fds[i] = h.descriptor(); }
             i += 1;
         }
-        *cx.0 = Wait::Many(wait);
+        os::rt::set(cx, Wait::Many(wait));
         Poll::Pending
     }
 
