@@ -5,7 +5,7 @@ use crate::net::UnixStream;
 use crate::io::{AsyncReadExt, AsyncWriteExt};
 
 #[derive(Copy, Drop)]
-enum Op { Read, Write, Append, CreateNew, Exists, Mkdir, Rmdir, Unlink, Rename, Link, Symlink }
+enum Op { Read, Write, Append, CreateNew, Exists, Mkdir, Rmdir, RemoveTree, Unlink, Rename, Link, Symlink }
 
 #[derive(Drop)]
 struct Path { bytes: [u8; 4096], size: usize }
@@ -85,6 +85,7 @@ impl<const N: usize> Job<N> {
         let flags = match self.op {
             Op::Mkdir => return unsafe { os::mkdir(a, 511, n) },
             Op::Rmdir => return unsafe { os::rmdir(a, n) },
+            Op::RemoveTree => return tree::remove(&mut self.path),
             Op::Unlink => return unsafe { os::unlink(a, n) },
             Op::Rename => return unsafe { os::rename(a, b, n, m) },
             Op::Link => return unsafe { os::link(a, b, n, m) },
@@ -222,3 +223,49 @@ double!(symlink, Symlink);
 
 mod file;
 pub use file::{File, OpenOptions, Metadata, metadata, symlink_metadata};
+
+mod tree;
+single!(remove_dir_all, RemoveTree);
+
+/// Error while reading a complete UTF-8 file into caller storage.
+#[derive(Drop)]
+pub enum TextError {
+    Io(isize),
+    InvalidUtf8 { valid_up_to: usize },
+}
+
+#[total]
+fn continuation(byte: u8) -> bool
+    ensures { result ≡ true ↔ (128 ≤ byte) × (byte ≤ 191) }
+{
+    byte >= 128 && byte <= 191
+}
+
+/// Returns the initialized UTF-8 prefix length. Ignore the buffer on error.
+pub async fn read_to_string<const P: usize, const N: usize>(
+    path: &[u8; P], out: &mut [u8; N],
+) -> Result<usize, TextError> {
+    let len = match read(path, out).await {
+        Ok(n) => n,
+        Err(code) => return Err(TextError::Io(code)),
+    };
+    let mut i = 0usize;
+    while i < len {
+        let first = out[i];
+        if first < 128 { i += 1; continue; }
+        let width = if first < 194 || first > 244 { 0usize }
+            else if first < 224 { 2 } else if first < 240 { 3 } else { 4 };
+        if width == 0 || width > len - i { return Err(TextError::InvalidUtf8 { valid_up_to: i }); }
+        let second = out[i + 1];
+        // Reject overlong sequences, UTF-16 surrogates and values above U+10FFFF.
+        if !continuation(second) || (first == 224 && second < 160)
+            || (first == 237 && second >= 160) || (first == 240 && second < 144)
+            || (first == 244 && second > 143)
+            || (width >= 3 && !continuation(out[i + 2]))
+            || (width == 4 && !continuation(out[i + 3])) {
+            return Err(TextError::InvalidUtf8 { valid_up_to: i });
+        }
+        i += width;
+    }
+    Ok(len)
+}

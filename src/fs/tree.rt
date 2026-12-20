@@ -1,0 +1,95 @@
+//! Linux directory traversal. Resolve descendants relative to a live directory
+//! descriptor and never follow a final symlink, including a symlink at the root.
+use super::Path;
+
+const CWD: u32 = 4294967196;
+const DIRECTORY: u32 = 65536;
+const NOFOLLOW: u32 = 131072;
+const CLOEXEC: u32 = 524288;
+const PATH: u32 = 2097152;
+const REMOVEDIR: u32 = 512;
+
+#[total]
+fn record_fits(size: usize, left: usize) -> bool
+    ensures { result ≡ true ↔ (20 ≤ size) × (size ≤ left) }
+{
+    size >= 20 && size <= left
+}
+
+pub(super) fn remove(path: &mut Path) -> isize {
+    let mut end = path.size - 1;
+    if end == 0 { return -2; }
+    while end > 0 && path.bytes[end - 1] == b'/' { end -= 1; }
+    if end == 0 { return -22; }
+    path.bytes[end] = 0;
+    let mut start = end;
+    while start > 0 && path.bytes[start - 1] != b'/' { start -= 1; }
+    if path.bytes[start] == b'.' && (end - start == 1 ||
+        (end - start == 2 && path.bytes[start + 1] == b'.')) { return -22; }
+    // The path owns a terminated name. Pin the parent across traversal and unlink.
+    let mut parent = CWD;
+    if start > 0 {
+        let mut prefix = path.bytes;
+        prefix[start] = 0;
+        let fd = unsafe { os::openat(CWD, &raw const prefix[0], PATH | DIRECTORY | CLOEXEC, 0, start + 1) };
+        if fd < 0 { return fd; }
+        parent = fd as u32;
+    }
+    let rc = unsafe { entry(parent, &raw const path.bytes[start], end - start + 1, 0) };
+    if start > 0 { unsafe { os::close(parent); } }
+    rc
+}
+
+// name points into a live path or dirent with a checked NUL at size - 1.
+unsafe fn entry(parent: u32, name: *const u8, size: usize, depth: usize) -> isize {
+    let fd = unsafe { os::openat(parent, name, DIRECTORY | NOFOLLOW | CLOEXEC, 0, size) };
+    if fd == -20 || fd == -40 {
+        if depth == 0 {
+            // Only a symbolic link may be removed as a non-directory root.
+            let file = unsafe { os::openat(parent, name, PATH | NOFOLLOW | CLOEXEC, 0, size) };
+            if file < 0 { return file; }
+            let mut stat = [0u8; 144];
+            let rc = unsafe { os::fstat(file as u32, &raw mut stat[0]) };
+            unsafe { os::close(file as u32); }
+            if rc < 0 { return rc; }
+            if stat[25] & 240 != 160 { return -20; }
+        }
+        return unsafe { os::unlinkat(parent, name, 0, size) };
+    }
+    if fd < 0 { return fd; }
+    let rc = if depth >= 64 { -40 } else { contents(fd as u32, depth + 1) };
+    unsafe { os::close(fd as u32); }
+    if rc < 0 { return rc; }
+    unsafe { os::unlinkat(parent, name, REMOVEDIR, size) }
+}
+
+fn contents(fd: u32, depth: usize) -> isize {
+    let mut batch = [0u8; 4096];
+    loop {
+        // Linux dirent64 has a 19-byte header followed by a NUL-terminated name.
+        let rc = unsafe { os::getdents64(fd, &raw mut batch[0], 4096) };
+        if rc == -4 { continue; }
+        if rc <= 0 { return rc; }
+        if rc > 4096 { return -5; }
+        let mut pos = 0usize;
+        while pos < rc as usize {
+            let left = rc as usize - pos;
+            if left < 20 { return -5; }
+            let size = batch[pos + 16] as usize + 256 * batch[pos + 17] as usize;
+            if !record_fits(size, left) { return -5; }
+            let start = pos + 19;
+            pos += size;
+            let mut end = start;
+            while end < pos && batch[end] != 0 {
+                if batch[end] == b'/' { return -5; }
+                end += 1;
+            }
+            if end == pos || end == start { return -5; }
+            if batch[start] == b'.' && (end - start == 1 ||
+                (end - start == 2 && batch[start + 1] == b'.')) { continue; }
+            // No refills until entry returns. It borrows only this terminated name.
+            let result = unsafe { entry(fd, &raw const batch[start], end - start + 1, depth) };
+            if result < 0 && result != -2 { return result; }
+        }
+    }
+}
