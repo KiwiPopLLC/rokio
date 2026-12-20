@@ -95,10 +95,10 @@ async fn handles<const N: usize>(a: &[u8; N], b: &[u8; N]) -> u8 {
     match reader.write(b"x", 1).await { Err(-9) => {}, _ => return 62 }
     if let Err(_) = fs::remove_file(b).await { return 63; }
     // Cancel after submitting a read, then retry with a smaller buffer.
-    let mut wait = core::Wait::Dormant;
+    let mut wait = os::rt::Wait::Dormant;
     let mut pending = [0u8; 6];
-    match rokio::io::AsyncRead::poll_read(&mut reader, &mut Context(&mut wait), &mut pending) {
-        Poll::Pending => {}, _ => return 77,
+    match os::with_wait!(&mut wait, cx, rokio::io::AsyncRead::poll_read(&mut reader, &mut cx, &mut pending)) {
+        os::rt::Poll::Pending => {}, _ => return 77,
     }
     match reader.read_u8().await { Ok(42) => {}, _ => return 78 }
     match reader.stream_position().await { Ok(1) => {}, _ => return 79 }
@@ -130,6 +130,8 @@ async fn tree_and_text<const N: usize>(root: &[u8; N]) -> u8 {
     if let Err(_) = fs::create_dir(&nested).await { return 81; }
     if let Err(_) = fs::create_new(&item, b"data", 4).await { return 82; }
     if let Err(_) = fs::symlink(root, &link).await { return 83; }
+    let status = entries(&nested, &item).await;
+    if status != 0 { return status; }
     if let Err(_) = fs::symlink(&folder, &alias).await { return 84; }
     if let Err(_) = fs::remove_dir_all(&alias).await { return 85; }
     match fs::try_exists(&item).await { Ok(true) => {}, _ => return 86 }
@@ -152,4 +154,59 @@ async fn tree_and_text<const N: usize>(root: &[u8; N]) -> u8 {
     }
     if let Err(_) = fs::remove_file(&file).await { return 95; }
     0
+}
+
+async fn entries<const P: usize, const Q: usize>(folder: &[u8; P], item: &[u8; Q]) -> u8 {
+    use os::rt::Option::{Some, None};
+    match fs::read_dir(item).await { Err(-20) => {}, _ => return 100 }
+    // Force multiple batches with long names and a non-UTF-8 suffix.
+    if P != 31 { return 101; }
+    let mut path = [b'x'; 272];
+    let mut i = 0usize;
+    while i < P { path[i] = folder[i]; i += 1; }
+    path[P] = b'/';
+    path[271] = 255;
+    i = 0;
+    while i < 20 {
+        path[P + 1] = b'A' + i as u8;
+        if let Err(_) = fs::create_new(&path, b"", 0).await { return 102; }
+        i += 1;
+    }
+    let mut dir = match fs::read_dir(folder).await { Ok(d) => d, _ => return 103 };
+    let mut seen = [false; 20];
+    let mut count = 0usize;
+    let mut file = false;
+    let mut link = false;
+    loop {
+        // Drop the first receive future on Pending, then resume the same
+        // iterator. An immediately ready entry must still be counted.
+        let first = {
+            let mut future = dir.next_entry();
+            let mut wait = os::rt::Wait::Dormant;
+            os::with_wait!(&mut wait, cx, future.poll(&mut cx))
+        };
+        let result = match first {
+            os::rt::Poll::Pending => dir.next_entry().await,
+            os::rt::Poll::Ready(value) => value,
+        };
+        let entry = match result {
+            Ok(Some(entry)) => entry, Ok(None) => break, Err(_) => return 104,
+        };
+        let name = entry.file_name();
+        if entry.len() == 240 {
+            if name[0] < b'A' || name[0] >= b'U' || name[239] != 255 { return 105; }
+            let at = (name[0] - b'A') as usize;
+            if seen[at] { return 106; }
+            seen[at] = true;
+        } else if entry.len() == 4 && name[0] == b'i' {
+            match entry.file_type() { fs::EntryType::File | fs::EntryType::Unknown => {}, _ => return 107 }
+            file = true;
+        } else if entry.len() == 4 && name[0] == b'l' {
+            match entry.file_type() { fs::EntryType::Symlink | fs::EntryType::Unknown => {}, _ => return 108 }
+            link = true;
+        } else { return 109; }
+        count += 1;
+    }
+    if count != 22 || !file || !link { return 110; }
+    match dir.next_entry().await { Ok(None) => 0, _ => 111 }
 }

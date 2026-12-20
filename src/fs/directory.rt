@@ -1,0 +1,107 @@
+//! Stream directory entries in bounded batches. The iterator retains any
+//! pending refill so cancelling a receive cannot skip a batch.
+use super::{Path, tree};
+use crate::task::{OwnedBlockingTask, spawn_blocking_owned};
+use os::rt::{Option, mem};
+use os::rt::Option::{Some, None};
+
+#[derive(Drop)]
+pub enum EntryType { File, Directory, Symlink, Unknown, Other }
+
+#[derive(Drop)]
+pub struct DirEntry { name: [u8; 255], len: usize, kind: u8 }
+
+impl DirEntry {
+    pub fn file_name(&self) -> &[u8; 255] { &self.name }
+    pub fn len(&self) -> usize { self.len }
+    /// The filesystem may return DT_UNKNOWN. Never follow symlinks here.
+    pub fn file_type(&self) -> EntryType {
+        match self.kind {
+            0 => EntryType::Unknown, 4 => EntryType::Directory, 8 => EntryType::File,
+            10 => EntryType::Symlink, _ => EntryType::Other,
+        }
+    }
+}
+
+struct Directory { fd: u32 }
+
+impl Drop for Directory {
+    fn drop(&mut self) {
+        // The directory is moved into the worker and back, never duplicated.
+        unsafe { os::close(self.fd); }
+    }
+}
+
+#[derive(Drop)]
+struct Batch { dir: Directory, bytes: [u8; 4096], pos: usize, len: usize }
+
+type Refill = OwnedBlockingTask<Directory, Result<Batch, isize>>;
+
+#[derive(Drop)]
+pub struct ReadDir { batch: Option<Batch>, pending: Option<Refill> }
+
+fn open(path: Path) -> Result<Directory, isize> {
+    let fd = path.open(65536);
+    if fd < 0 { return Err(fd); }
+    Ok(Directory { fd: fd as u32 })
+}
+
+fn refill(dir: Directory) -> Result<Batch, isize> {
+    let mut bytes = [0u8; 4096];
+    loop {
+        // One owned directory descriptor and one live exclusive output.
+        let n = unsafe { os::getdents64(dir.fd, &raw mut bytes[0], 4096) };
+        if n == -4 { continue; }
+        if n < 0 { return Err(n); }
+        if n > 4096 { return Err(-5); }
+        return Ok(Batch { dir, bytes, pos: 0, len: n as usize });
+    }
+}
+
+pub async fn read_dir<const N: usize>(path: &[u8; N]) -> Result<ReadDir, isize> {
+    let name = match Path::new(path) { Ok(p) => p, Err(e) => return Err(e) };
+    // The worker owns the path. Its output has no driver-local state.
+    let task = match unsafe { spawn_blocking_owned(open, name) } { Ok(t) => t, Err(e) => return Err(e) };
+    let dir = match task.await { Ok(Ok(d)) => d, Ok(Err(e)) => return Err(e), Err(e) => return Err(e) };
+    let batch = Batch { dir, bytes: [0u8; 4096], pos: 0, len: 0 };
+    Ok(ReadDir { batch: Some(batch), pending: None })
+}
+
+impl ReadDir {
+    pub async fn next_entry(&mut self) -> Result<Option<DirEntry>, isize> {
+        loop {
+            if let Some(task) = &mut self.pending {
+                let result = task.await;
+                self.pending = None;
+                match result {
+                    Ok(Ok(batch)) => {
+                        if batch.len == 0 { return Ok(None); }
+                        self.batch = Some(batch);
+                    },
+                    Ok(Err(e)) => return Err(e),
+                    Err(e) => return Err(e),
+                }
+            }
+            let mut batch = match mem::replace(&mut self.batch, None) { Some(b) => b, None => return Ok(None) };
+            match tree::next_name(&batch.bytes, batch.len, &mut batch.pos) {
+                Err(e) => return Err(e),
+                Ok(Some((start, end))) => {
+                    let len = end - start;
+                    if len > 255 { return Err(-36); }
+                    let mut name = [0u8; 255];
+                    let mut i = 0usize;
+                    while i < len { name[i] = batch.bytes[start + i]; i += 1; }
+                    let kind = batch.bytes[start - 1];
+                    self.batch = Some(batch);
+                    return Ok(Some(DirEntry { name, len, kind }));
+                },
+                Ok(None) => {
+                    // Only the worker owns the descriptor during a refill.
+                    match unsafe { spawn_blocking_owned(refill, batch.dir) } {
+                        Ok(t) => self.pending = Some(t), Err(e) => return Err(e),
+                    }
+                }
+            }
+        }
+    }
+}

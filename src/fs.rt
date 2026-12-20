@@ -226,6 +226,8 @@ mod file;
 pub use file::{File, OpenOptions, Metadata, metadata, symlink_metadata};
 
 mod tree;
+mod directory;
+pub use directory::{read_dir, ReadDir, DirEntry, EntryType};
 single!(remove_dir_all, RemoveTree);
 
 /// Error while reading a complete UTF-8 file into caller storage.
